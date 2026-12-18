@@ -111,7 +111,6 @@ fn titlebar(s: &State, t: Theme, inset: f32) -> El {
                 .color(t.text_secondary)
                 .ml(4.0),
         )
-        .child(el().grow(1.0))
         .children(notice)
         .child(icon_button(
             "hidden",

@@ -282,7 +282,6 @@ fn row_el(s: &State, i: usize, t: Theme, accent: Color, dark: bool) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::app::test_runtime;
     use std::fs;
     use std::path::PathBuf;
