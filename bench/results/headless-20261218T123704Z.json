@@ -1,0 +1,148 @@
+{
+  "schema_version": 1,
+  "benchmark": "headless",
+  "timestamp": "2026-12-18T12:37:04Z",
+  "command": [
+    "scripts/bench-headless.sh"
+  ],
+  "git": {
+    "head": "57a44dac61c8da93042a4df2c6f92a5352087847",
+    "branch": "feat/v0.1",
+    "dirty": true,
+    "porcelain_count": 1
+  },
+  "build": {
+    "cargo_profile": "release",
+    "cargo_features": [],
+    "cargo_features_inferred_from_path": false,
+    "cargo_toml_profile_release": {
+      "opt-level": 3,
+      "lto": "thin",
+      "codegen-units": 1,
+      "panic": "abort",
+      "build-override": {
+        "opt-level": 0
+      }
+    },
+    "cargo_toml_crate_features": {
+      "bench": [
+        "rune/frame-profile"
+      ]
+    },
+    "rune_dependency": {
+      "git": "https://github.com/anomalyco/rune",
+      "rev": "97bf84654829ef1f25c41700daa033b90bfc7c77",
+      "default_features": false,
+      "features": [
+        "full-runtime",
+        "metal-backend",
+        "virtual-list",
+        "desktop-shell",
+        "text-full",
+        "embedded-fonts",
+        "icons",
+        "uber-shaders",
+        "a11y-tree",
+        "accessibility",
+        "macos-standard-menus",
+        "retained-paint",
+        "partial-damage",
+        "cpu-boot",
+        "text-edit",
+        "json"
+      ]
+    }
+  },
+  "machine": {
+    "model": "Mac16,8",
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 25769803776,
+    "memory_gib": 24.0,
+    "macos": {
+      "product_name": "macOS",
+      "version": "27.2.1",
+      "build": "26B131"
+    },
+    "displays": [
+      {
+        "name": "Color LCD",
+        "connection": "spdisplays_internal",
+        "resolution": "1800 x 1169",
+        "refresh_hz": 120.0,
+        "pixels": "3600 x 2338",
+        "main": true,
+        "online": true
+      }
+    ]
+  },
+  "test_command": [
+    "cargo",
+    "test",
+    "--release",
+    "--",
+    "--ignored",
+    "--nocapture"
+  ],
+  "fixture": "/tmp/rune-explorer-fixture-100k",
+  "exit_code": 0,
+  "tests": {
+    "headless_100k_frame_times": {
+      "loaded": {
+        "rows": 101000,
+        "ms": 92.9
+      },
+      "slowest_frame": {
+        "index": 26,
+        "of_frames": 27
+      },
+      "phases": {
+        "load": {
+          "frames": 27,
+          "p50_ms": 1.3,
+          "p95_ms": 4.89,
+          "max_ms": 7.47,
+          "over_8_33_ms": 0
+        },
+        "arrow-down": {
+          "frames": 300,
+          "p50_ms": 0.3,
+          "p95_ms": 0.33,
+          "max_ms": 0.63,
+          "over_8_33_ms": 0
+        },
+        "wheel": {
+          "frames": 300,
+          "p50_ms": 0.15,
+          "p95_ms": 0.35,
+          "max_ms": 0.85,
+          "over_8_33_ms": 0
+        }
+      },
+      "samples": null,
+      "reason": "tests print only summary lines; per-frame/per-batch raw samples are not emitted. src/app.rs's headless_100k_frame_times and src/listing.rs's bench_push_101k would need to print their sample vectors to capture them."
+    },
+    "bench_push_101k": {
+      "results": [
+        {
+          "label": "bench_push_101k",
+          "total_ms": 8.17,
+          "worst_ms": 0.92,
+          "worst_batch": 8192,
+          "len": 101000
+        }
+      ],
+      "samples": null,
+      "reason": "tests print only summary lines; per-frame/per-batch raw samples are not emitted. src/app.rs's headless_100k_frame_times and src/listing.rs's bench_push_101k would need to print their sample vectors to capture them."
+    }
+  },
+  "raw_benchmark_lines": [
+    "bench_push_101k: total=8.17ms worst=0.92ms (batch 8192) len=101000",
+    "loaded 101000 rows in 92.9ms",
+    "load: slowest frame is #26 of 27",
+    "load: frames=27 p50=1.30ms p95=4.89ms max=7.47ms over8.33=0",
+    "arrow-down: frames=300 p50=0.30ms p95=0.33ms max=0.63ms over8.33=0",
+    "wheel: frames=300 p50=0.15ms p95=0.35ms max=0.85ms over8.33=0"
+  ],
+  "samples": null,
+  "reason": "tests print only summary lines; per-frame/per-batch raw samples are not emitted. src/app.rs's headless_100k_frame_times and src/listing.rs's bench_push_101k would need to print their sample vectors to capture them."
+}
