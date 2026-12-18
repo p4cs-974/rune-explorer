@@ -129,7 +129,10 @@ impl Settings {
                 self.prefs.set(HIDDEN, &now.show_hidden)?;
             }
             if before.sort != now.sort {
-                let sort = (column_name(now.sort.column).to_string(), now.sort.descending);
+                let sort = (
+                    column_name(now.sort.column).to_string(),
+                    now.sort.descending,
+                );
                 self.prefs.set(SORT, &sort)?;
             }
             if before.widths != now.widths {

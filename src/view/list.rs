@@ -3,7 +3,10 @@
 use std::borrow::Cow;
 
 use rune::tok::{Theme, radius, type_};
-use rune::{Align, Color, Cursor, Drag, El, GrowthSpec, Icon, Phase, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{
+    Align, Color, Cursor, Drag, El, GrowthSpec, Icon, Phase, ScrollSpec, Tx, col, el, icon, row,
+    text,
+};
 
 use crate::app::State;
 use crate::format;
@@ -325,8 +328,13 @@ mod tests {
             ("header-modified", "modified"),
         ] {
             let (hx, _) = rt.find(header).unwrap();
-            let (cx, _) = rt.find(cell).unwrap_or_else(|| panic!("row {cell} was not rendered"));
-            assert!((hx - cx).abs() <= 1.0, "{header} at x={hx}, row {cell} at x={cx}");
+            let (cx, _) = rt
+                .find(cell)
+                .unwrap_or_else(|| panic!("row {cell} was not rendered"));
+            assert!(
+                (hx - cx).abs() <= 1.0,
+                "{header} at x={hx}, row {cell} at x={cx}"
+            );
         }
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -336,7 +344,9 @@ mod tests {
         let dir = temp_dir("resize");
         let mut rt = test_runtime(dir.clone());
         let before = rt.state.widths.kind;
-        let (x, y) = rt.find("resize-kind").expect("resize-kind was not rendered");
+        let (x, y) = rt
+            .find("resize-kind")
+            .expect("resize-kind was not rendered");
         rt.pointer_down(x, y);
         rt.frame(0.0);
         for step in 1..=4 {

@@ -56,7 +56,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }),
         );
     match &s.overlay {
-        Overlay::Palette(p) => root.child(palette::view(p, s, t)),
+        Overlay::Palette(p) => root.child(palette::view(p, s, t, accent)),
         _ => root,
     }
 }

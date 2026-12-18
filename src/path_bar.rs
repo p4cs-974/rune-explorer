@@ -417,7 +417,9 @@ mod tests {
         fs::create_dir_all(root.join("sub")).unwrap();
         let mut rt = test_runtime(root.join("sub"));
         let crumbs = crumbs_of(&root.join("sub")).len();
-        let (x, y) = rt.find(&format!("crumb-{}", crumbs - 2)).expect("parent crumb");
+        let (x, y) = rt
+            .find(&format!("crumb-{}", crumbs - 2))
+            .expect("parent crumb");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
