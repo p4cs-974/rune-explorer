@@ -2,8 +2,9 @@
 # bundle.sh [--install]
 # Builds the release binary and assembles "Rune Explorer.app" under the cargo target dir
 # (target/ by default), signed with the persistent "Rune Explorer Local Signing" identity from
-# scripts/signing-identity.sh. --install copies it to ~/Applications and registers it with
-# LaunchServices.
+# scripts/signing-identity.sh. --install copies it to ~/Applications, makes it the only copy
+# registered with LaunchServices and turns on its Finder Extension; without it, the bundle in the
+# target dir is left unregistered.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -153,12 +154,36 @@ codesign --verify --strict --deep "$APP"
 codesign -d --entitlements - "$APPEX" 2>&1
 codesign -d -r- "$APP" 2>&1
 
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+
+# Every copy of the app LaunchServices knows, one path per line. Launching by bundle id may pick
+# any of them, so a stale build in some target/ folder can start instead of the installed app.
+registered_copies() {
+  "$LSREGISTER" -dump Bundle 2>/dev/null | awk -v id="$BUNDLE_ID" '
+    /^path: / { path = $0; sub(/^path: +/, "", path); sub(/ \(0x[0-9a-f]+\)$/, "", path) }
+    /^identifier: / && $2 == id { print path }'
+}
+
 if [ "$INSTALL" = 1 ]; then
   DEST_DIR="$HOME/Applications"
   DEST="$DEST_DIR/$APP_NAME.app"
   mkdir -p "$DEST_DIR"
   rm -rf "$DEST"
   /usr/bin/ditto "$APP" "$DEST"
-  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST"
+  "$LSREGISTER" -f "$DEST"
+  registered_copies | while IFS= read -r copy; do
+    if [ "$copy" != "$DEST" ]; then
+      "$LSREGISTER" -u "$copy" || true
+      echo "Unregistered $copy"
+    fi
+  done
+  # Registers the Finder Extension and turns it on, so its menu items need no visit to System
+  # Settings.
+  pluginkit -a "$DEST/Contents/PlugIns/FinderExtension.appex"
+  pluginkit -e use -i "$APPEX_BUNDLE_ID"
   echo "Installed $DEST"
+else
+  # A development bundle must not answer for the installed app (an error here only means it
+  # wasn't registered).
+  "$LSREGISTER" -u "$APP" >/dev/null 2>&1 || true
 fi
