@@ -7,7 +7,7 @@ Rune Explorer has two app icons, both painted in Anomaly's brush style.
 | **Split** (main) | `masters/split.png` | Default app icon, and the logo everywhere else: README, GitHub, T3, the website |
 | **Line** (alternate) | `masters/line.png` | An app icon users can switch to |
 
-Both masters are 1024 px full-bleed squares, generated with Gemini (`gemini-nano-banana-3`). The rest of `dist/` is built from them:
+Both masters are 1024 px full-bleed squares, generated with Gemini (`gemini-nano-banana-3`). Everything else is built from them:
 
 ```sh
 python3 brand/build.py   # needs Pillow; macOS for iconutil
@@ -17,10 +17,9 @@ python3 brand/build.py   # needs Pillow; macOS for iconutil
 | --- | --- |
 | `dist/macos/AppIcon-Split.icns`, `AppIcon-Line.icns` | App icons on Apple's macOS grid: an 824 px squircle tile with a drop shadow on a 1024 px canvas, 16 to 1024 px |
 | `dist/macos/AppIcon-*.png` | The same icons as 1024 px PNGs, used to switch icons at runtime |
-| `dist/web/` | Favicons and touch icons for the website |
-| `dist/social-preview.png` | GitHub's 1280×640 social preview |
+| `../site/public/explorer/` icons, favicons and `social-preview.png` | The website's icons, and the 1280×640 preview it and GitHub use for links |
 
-To change an icon, replace its master and rerun the build. Never edit `dist/` by hand.
+To change an icon, replace its master, rerun the build and commit the output. Never edit the built files by hand.
 
 ## Switching icons in the app
 
@@ -33,13 +32,4 @@ Apply the choice at launch too, because an app update replaces the bundle and dr
 
 ## Website
 
-The site will live at `p4cs.com.br/explorer`. Copy `dist/web/` there and add:
-
-```html
-<link rel="icon" href="/explorer/favicon.ico" sizes="48x48">
-<link rel="icon" href="/explorer/favicon-32.png" type="image/png" sizes="32x32">
-<link rel="apple-touch-icon" href="/explorer/apple-touch-icon.png">
-<meta property="og:image" content="https://p4cs.com.br/explorer/social-preview.png">
-```
-
-Copy `dist/social-preview.png` next to them for link previews.
+`site/` is the page at [p4cs.com.br/explorer](https://p4cs.com.br/explorer): a static-assets Worker, `rune-explorer-site`. Cloudflare Workers Builds deploys it on every push to `main` that touches `site/`, by running `npx wrangler deploy` in `site/`. There is no build step: the icons come from `brand/build.py`, and OpenMono (`OpenMono-Regular.woff2`, SIL OFL 1.1, from [anomalyco/openmono](https://github.com/anomalyco/openmono)) is committed with its `OFL.txt`.

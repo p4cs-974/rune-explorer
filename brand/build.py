@@ -14,6 +14,8 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 BRAND = Path(__file__).resolve().parent
 MASTERS = BRAND / "masters"
 DIST = BRAND / "dist"
+# The website serves these from git, so Cloudflare deploys without a build step.
+SITE = BRAND.parent / "site" / "public" / "explorer"
 
 # Main icon first. The app ships both and lets the user switch.
 ICONS = {"split": "Split", "line": "Line"}
@@ -69,7 +71,6 @@ def write_icns(icon, out):
 
 def web_icons(art, mac, out):
     """Favicons and touch icons for p4cs.com.br/explorer."""
-    out.mkdir(parents=True, exist_ok=True)
     # Browser tabs and README: the rounded tile, so it reads as an app icon.
     trimmed = mac.crop(mac.getbbox())
     trimmed.resize((512, 512), Image.LANCZOS).save(out / "icon-512.png")
@@ -117,11 +118,11 @@ def main():
         mac.save(DIST / "macos" / f"AppIcon-{name}.png")
         write_icns(mac, DIST / "macos" / f"AppIcon-{name}.icns")
         if key == MAIN:
-            web_icons(art, mac, DIST / "web")
-            social_preview(mac, DIST / "social-preview.png")
-    for f in sorted(DIST.rglob("*")):
+            web_icons(art, mac, SITE)
+            social_preview(mac, SITE / "social-preview.png")
+    for f in sorted([*DIST.rglob("*"), *SITE.glob("*.png"), SITE / "favicon.ico"]):
         if f.is_file():
-            print(f.relative_to(BRAND), f.stat().st_size)
+            print(f.relative_to(BRAND.parent), f.stat().st_size)
 
 
 if __name__ == "__main__":
