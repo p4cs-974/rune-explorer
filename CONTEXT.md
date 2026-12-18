@@ -53,5 +53,5 @@ _Avoid_: dialog replacement, open panel override
 ### Intelligence
 
 **Decision Model**:
-A model that, given a question and a fixed set of options, returns a score or probability for each option in one pass, with no generated text. Jev (TypeSafe AI) is the reference example.
+(Shelved: no features use one for now.) A model that, given a question and a fixed set of options, returns a score or probability for each option in one pass, with no generated text. Jev (TypeSafe AI) is the reference example.
 _Avoid_: LLM, AI assistant, chatbot, agent

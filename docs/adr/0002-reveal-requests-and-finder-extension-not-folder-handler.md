@@ -5,4 +5,4 @@ Rune Explorer becomes the Default File Viewer through the `NSFileViewer` default
 ## Consequences
 
 - The Finder Extension must be signed, sandboxed and approved once by the user in System Settings. Without a paid developer account it is signed with the project's persistent self-signed certificate, which keeps its identity stable across rebuilds.
-- Open and Save windows in other apps stay untouched until the Dialog Helper, planned after v0.5.
+- Open and Save windows in other apps stay untouched until the Dialog Helper, planned after v0.4.
