@@ -55,9 +55,137 @@
       letter-spacing: -.065em;
     }
     p {
-      margin: clamp(12px, 2svh, 24px) 0 0;
+      margin: clamp(12px, 2svh, 24px) 0;
       color: #aaa;
       font-size: clamp(15px, 1.4vw, 24px);
+    }
+    a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding-inline: 12px;
+      color: inherit;
+      font-size: clamp(14px, 1.1vw, 18px);
+      text-decoration: none;
+      text-underline-offset: .25em;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      a:hover { text-decoration: underline; }
+    }
+    a:active { opacity: .65; }
+    .sources {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    #benchmarks {
+      --brush: url(/explorer/brush.svg) center / 100% 100% no-repeat;
+      max-width: 960px;
+      margin: auto;
+      padding: 48px 20px;
+      font-size: clamp(14px, 1.1vw, 16px);
+    }
+    h2, h3 {
+      margin: 0;
+      font: 500 28px/1.12 "Helvetica Neue", Helvetica, Arial, sans-serif;
+      letter-spacing: -.04em;
+    }
+    h2 { font-size: clamp(40px, 6vw, 72px); letter-spacing: -.06em; }
+    h3 { font-size: 23px; }
+    .result {
+      display: block;
+      margin-top: 8px;
+      width: fit-content;
+      font: 500 clamp(46px, 5vw, 64px)/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
+      letter-spacing: -.055em;
+    }
+    .result::after {
+      content: "";
+      display: block;
+      height: .22em;
+      margin-top: .06em;
+      background: var(--brush);
+      transform: rotate(-1deg);
+    }
+    figure {
+      align-items: center;
+      display: grid;
+      grid-template-columns: 2fr 3fr;
+      gap: 6%;
+      margin: 32px 0 0;
+      padding-top: 28px;
+      border-top: 1px solid #333;
+    }
+    #benchmarks p { margin: 10px 0 0; font-size: inherit; }
+    .row { display: flex; justify-content: space-between; gap: 8px; }
+    .track {
+      display: flex;
+      position: relative;
+      height: 16px;
+      background: #282828;
+      margin: 6px 0 16px;
+    }
+    .track i { background: var(--tone, white var(--brush)); }
+    .key::before {
+      content: "";
+      display: inline-block;
+      width: .7em;
+      height: .7em;
+      margin-right: .6em;
+      background: var(--tone, white var(--brush));
+    }
+    .muted { --tone: #696969; }
+    .window { --tone: #999; }
+    .budget::after {
+      content: "";
+      position: absolute;
+      inset: -4px auto -4px 8.3333%;
+      width: 2px;
+      background: white;
+      box-shadow: 0 0 0 1px black;
+    }
+    .axis { color: #aaa; margin-top: -10px; }
+    #benchmarks footer {
+      border-top: 1px solid #333;
+      margin-top: 32px;
+      padding-top: 16px;
+      text-align: center;
+    }
+    .sources { margin-top: 8px; }
+    .sources a { text-decoration: underline; text-decoration-color: #666; }
+    @media (hover: hover) and (pointer: fine) {
+      .sources a:hover { text-decoration-color: currentColor; }
+    }
+    #finder, .earlier { margin-top: 40px; }
+    #finder h3, .earlier { font-size: clamp(28px, 4vw, 44px); }
+    #finder h4 {
+      margin: 0;
+      font: 500 24px/1.2 "Helvetica Neue", Helvetica, Arial, sans-serif;
+      letter-spacing: -.035em;
+    }
+    #finder p { max-width: 76ch; }
+    .comparison {
+      border-top: 1px solid #333;
+      margin-top: 28px;
+      padding-top: 24px;
+    }
+    .pairs {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      column-gap: 6%;
+    }
+    .pairs figure { display: block; margin-top: 20px; padding-top: 16px; }
+    .pairs figcaption { margin-bottom: 12px; color: #bbb; }
+    .pairs .track { margin-bottom: 10px; height: 12px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 16px; }
+    th, td { padding: 10px 0; border-bottom: 1px solid #333; text-align: right; }
+    td span { display: block; color: #bbb; }
+    th { font-weight: normal; color: #bbb; }
+    th:first-child { text-align: left; }
+    td { white-space: nowrap; padding-left: 12px; }
+    #finder .sources { justify-content: flex-start; margin-inline: -12px; }
+    @media (max-width: 760px) {
+      .pairs, figure { grid-template-columns: 1fr; gap: 20px; }
     }
   </style>
 </head>
@@ -67,6 +195,173 @@
          sizes="min(58vw, 38svh, 400px)" alt="" width="512" height="512">
     <h1>Rune Explorer</h1>
     <p>A file manager for macOS.</p>
+    <a href="#benchmarks">Benchmarks ↓</a>
   </main>
+  <section id="benchmarks" aria-labelledby="bench-title">
+    <h2 id="bench-title">Benchmarks</h2>
+    <section id="finder" aria-labelledby="finder-title">
+      <h3 id="finder-title">Rune Explorer vs&nbsp;Finder</h3>
+      <strong class="result">11.2× faster</strong>
+      <p>Rune Explorer v0.1 showed entries in a warm 101,000-item folder in 39.6 ms at p50. Finder took 441.9 ms. Both windows were already open.</p>
+      <p>We timed when entries appeared on screen. The full list could still be loading. Each pair starts at zero and uses its own scale. Bars show p50. Numbers show p50 / p95 in ms over 15 runs per app.</p>
+      <div class="comparison">
+        <h4>Inside an open window</h4>
+        <p>Press ⌘↓ to enter the selected folder. Warm means both apps have listed it before. A fresh copy is new to both apps, but disk caches may still be warm.</p>
+        <div class="pairs">
+          <figure>
+            <figcaption>101,000 items · warm</figcaption>
+            <div class="row"><span>Rune Explorer</span>39.6 / 57.6</div>
+            <div class="track" aria-hidden="true"><i style="width:8.9572%"></i></div>
+            <div class="row"><span>Finder</span>441.9 / 450.3</div>
+            <div class="track" aria-hidden="true"><i class="muted" style="width:100.0000%"></i></div>
+          </figure>
+          <figure>
+            <figcaption>101,000 items · fresh copy</figcaption>
+            <div class="row"><span>Rune Explorer</span>36.1 / 56.9</div>
+            <div class="track" aria-hidden="true"><i style="width:2.1888%"></i></div>
+            <div class="row"><span>Finder</span>1,647.4 / 1,744.0</div>
+            <div class="track" aria-hidden="true"><i class="muted" style="width:100.0000%"></i></div>
+          </figure>
+          <figure>
+            <figcaption>134 items · typical · warm</figcaption>
+            <div class="row"><span>Rune Explorer</span>41.5 / 49.9</div>
+            <div class="track" aria-hidden="true"><i style="width:39.5248%"></i></div>
+            <div class="row"><span>Finder</span>105.0 / 116.8</div>
+            <div class="track" aria-hidden="true"><i class="muted" style="width:100.0000%"></i></div>
+          </figure>
+          <figure>
+            <figcaption>134 items · typical · fresh copy</figcaption>
+            <div class="row"><span>Rune Explorer</span>32.2 / 48.4</div>
+            <div class="track" aria-hidden="true"><i style="width:7.9319%"></i></div>
+            <div class="row"><span>Finder</span>406.1 / 422.2</div>
+            <div class="track" aria-hidden="true"><i class="muted" style="width:100.0000%"></i></div>
+          </figure>
+        </div>
+      </div>
+      <div class="comparison">
+        <h4>Opening a new window</h4>
+        <p>The <code>open &lt;dir&gt;</code> command starts a new Rune Explorer process. Finder is already running. Both times include creating the window.</p>
+        <div class="pairs">
+          <figure>
+            <figcaption>101,000 items · warm</figcaption>
+            <div class="row"><span>Rune Explorer</span>179.6 / 207.8</div>
+            <div class="track" aria-hidden="true"><i style="width:32.3906%"></i></div>
+            <div class="row"><span>Finder</span>554.6 / 575.0</div>
+            <div class="track" aria-hidden="true"><i class="muted" style="width:100.0000%"></i></div>
+          </figure>
+          <figure>
+            <figcaption>101,000 items · fresh copy</figcaption>
+            <div class="row"><span>Rune Explorer</span>187.9 / 200.0</div>
+            <div class="track" aria-hidden="true"><i style="width:10.4146%"></i></div>
+            <div class="row"><span>Finder</span>1,804.6 / 2,136.6</div>
+            <div class="track" aria-hidden="true"><i class="muted" style="width:100.0000%"></i></div>
+          </figure>
+          <figure>
+            <figcaption>134 items · typical · warm</figcaption>
+            <div class="row"><span>Rune Explorer</span>179.6 / 196.3</div>
+            <div class="track" aria-hidden="true"><i style="width:64.2340%"></i></div>
+            <div class="row"><span>Finder</span>279.6 / 286.6</div>
+            <div class="track" aria-hidden="true"><i class="muted" style="width:100.0000%"></i></div>
+          </figure>
+          <figure>
+            <figcaption>134 items · typical · fresh copy</figcaption>
+            <div class="row"><span>Rune Explorer</span>187.9 / 200.4</div>
+            <div class="track" aria-hidden="true"><i style="width:33.3925%"></i></div>
+            <div class="row"><span>Finder</span>562.8 / 571.3</div>
+            <div class="track" aria-hidden="true"><i class="muted" style="width:100.0000%"></i></div>
+          </figure>
+        </div>
+      </div>
+      <div class="comparison">
+        <h4>Keyboard and scrolling</h4>
+        <p>Finder reached 120 fps at p50 during continuous phaseless scrolling, compared with 75 fps in Rune Explorer. Finder also had lower p95 arrow-key latency and steadier frame timing with trackpad momentum and the mouse wheel.</p>
+        <p>Warm 101,000-item folder · 10 runs per app · 600 key presses per app. Each row shows p50 then p95. For scrolling, that’s median fps then the p95 gap between frames.</p>
+        <table aria-label="Input performance">
+          <thead>
+            <tr><th scope="col">Measure</th><th scope="col">Explorer</th><th scope="col">Finder</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">Down arrow latency</th><td>13.6 ms<span>24.0 ms</span></td><td>16.6 ms<span>22.0 ms</span></td></tr>
+            <tr><th scope="row">Trackpad + momentum</th><td>119.2 fps<span>10.9 ms</span></td><td>120.3 fps<span>8.8 ms</span></td></tr>
+            <tr><th scope="row">Mouse wheel</th><td>119.9 fps<span>10.8 ms</span></td><td>119.9 fps<span>8.8 ms</span></td></tr>
+            <tr><th scope="row">Continuous phaseless</th><td>75.0 fps<span>17.4 ms</span></td><td>119.9 fps<span>8.8 ms</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="comparison">
+        <h4>How we measured</h4>
+        <p>Apple M4 Pro · macOS 27.2.1 · Built-in 120 Hz display · 18 Dec 2026 · Rune Explorer v0.1 (ad9ac72)</p>
+        <p>An external probe recorded the screen and queried macOS Accessibility. Both apps used list view at the same position. First runs are separate. Finder stayed running throughout these comparisons.</p>
+        <p>Windows measured 960 × 620 points except when opening fresh copies in new windows. Finder used its 920 × 492 default there, leaving Rune Explorer more to draw. For those cases we used the two reruns below.</p>
+        <div class="sources">
+          <a href="/explorer/bench/finder-vs-rune-20261218T125106Z.json">Main run JSON</a>
+          <a href="/explorer/bench/finder-vs-rune-20261218T132555Z.json">Finder rerun JSON</a>
+          <a href="/explorer/bench/finder-vs-rune-20261218T132951Z.json">Rune rerun JSON</a>
+        </div>
+      </div>
+    </section>
+    <h3 class="earlier">Earlier builds</h3>
+    <figure>
+      <figcaption>
+        <h3>Cold start</h3>
+        <strong class="result">108.76 ms</strong>
+        <p>Time to first frame at p50 across 20 launches. Rune Explorer used 16.726 ms of that launch. At p95, startup took 128.45 ms.</p>
+      </figcaption>
+      <div>
+        <div class="row"><span>0 ms</span><span>108.76 ms · p50</span></div>
+        <div class="track" aria-hidden="true">
+          <i class="muted" style="width:calc(100% * 69.686 / 108.76)"></i>
+          <i class="window" style="width:calc(100% * 22.348 / 108.76)"></i>
+          <i style="flex:1"></i>
+        </div>
+        <div class="row"><span class="key muted">AppKit object</span>69.686 ms</div>
+        <div class="row"><span class="key window">AppKit window</span>22.348 ms</div>
+        <div class="row"><span class="key">Rune Explorer</span>16.726 ms</div>
+      </div>
+    </figure>
+    <figure>
+      <figcaption>
+        <h3>Loading 101,000 entries</h3>
+        <strong class="result">7.61 ms</strong>
+        <p>Worst CPU time per frame during loading, navigation and scrolling. Both runs exclude the window’s first frame, covered by cold start.</p>
+      </figcaption>
+      <div>
+        <div class="row"><span>Before · 457 frames</span>94.66 ms</div>
+        <div class="track budget" aria-hidden="true"><i class="muted" style="width:94.660083%"></i></div>
+        <div class="row"><span>Now · 572 frames</span>7.61 ms</div>
+        <div class="track budget" aria-hidden="true"><i style="width:7.612792%"></i></div>
+        <div class="row axis"><span>0 ms</span>100 ms</div>
+        <p>Vertical line · 8.33 ms at 120 Hz</p>
+      </div>
+    </figure>
+    <figure>
+      <figcaption>
+        <h3>Sorting 101,000 names</h3>
+        <strong class="result">4.2× faster</strong>
+        <p>Rune Explorer’s built-in natural-order sort vs. no keys at p50. Each method ran 20 times. Bars show p50, with p50 / p95 in ms.</p>
+      </figcaption>
+      <div>
+        <div class="row"><span>No keys</span>31.06 / 34.23</div>
+        <div class="track" aria-hidden="true"><i class="muted" style="width:calc(100% * 31.0635 / 35)"></i></div>
+        <div class="row"><span>Packed keys</span>6.66 / 7.26</div>
+        <div class="track" aria-hidden="true"><i class="muted" style="width:calc(100% * 6.6622 / 35)"></i></div>
+        <div class="row"><span>Natural packed keys</span>7.44 / 8.13</div>
+        <div class="track" aria-hidden="true"><i style="width:calc(100% * 7.4413 / 35)"></i></div>
+        <div class="row axis"><span>0 ms</span>35 ms</div>
+      </div>
+    </figure>
+    <footer>
+      <p>Apple M4 Pro · macOS 27.2.1 · 18 Dec 2026 · Normal launch · Pre-release dev build (release profile)</p>
+      <p>The earlier run did not record the machine or date.</p>
+      <div class="sources">
+        <a href="/explorer/bench/startup-20261218T045748Z.json">Startup JSON</a>
+        <a href="/explorer/bench/historical/frames-100k.meta.json">Before JSON</a>
+        <a href="/explorer/bench/historical/frames-100k.jsonl">Before JSONL</a>
+        <a href="/explorer/bench/frames-20261218T045809Z.jsonl">Now JSONL</a>
+        <a href="/explorer/bench/frames-20261218T045809Z.json">Now JSON</a>
+        <a href="/explorer/bench/sortkey-20261218T044540Z.json">Sort JSON</a>
+      </div>
+    </footer>
+  </section>
 </body>
 </html>
