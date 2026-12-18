@@ -42,20 +42,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+PRINT_ONLY=0
 case "${1:-}" in
-  --print-sha1)
-    sha="$(cert_sha1 || true)"
-    if [ -z "$sha" ]; then
-      die "no signing identity in $KEYCHAIN; run scripts/signing-identity.sh first"
-    fi
-    printf '%s\n' "$sha"
-    exit 0
-    ;;
-  "")
-    ;;
-  *)
-    die "usage: $0 [--print-sha1]"
-    ;;
+  --print-sha1) PRINT_ONLY=1 ;;
+  "") ;;
+  *) die "usage: $0 [--print-sha1]" ;;
 esac
 
 sha="$(cert_sha1 || true)"
@@ -63,6 +54,7 @@ if [ -n "$sha" ]; then
   printf '%s\n' "$sha"
   exit 0
 fi
+[ "$PRINT_ONLY" = 0 ] || die "no signing identity in $KEYCHAIN; run scripts/signing-identity.sh first"
 
 umask 077
 

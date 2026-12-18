@@ -27,7 +27,6 @@ case "${1:-}" in
 esac
 
 APP_NAME="Rune Explorer"
-IDENTITY_NAME="Rune Explorer Local Signing"
 BUNDLE_ID="br.com.p4cs.RuneExplorer"
 KEYCHAIN="$HOME/Library/Keychains/rune-explorer-signing.keychain-db"
 PASSWORD_FILE="$HOME/Library/Application Support/Rune Explorer/signing/keychain-password"
@@ -40,7 +39,6 @@ esac
 APP="$TARGET_DIR/$APP_NAME.app"
 BIN="$TARGET_DIR/release/rune-explorer"
 
-ERR_LOG=""
 SAVED_SEARCH=()
 SEARCH_CHANGED=0
 
@@ -50,14 +48,7 @@ restore_search_list() {
   fi
   SEARCH_CHANGED=0
 }
-
-cleanup() {
-  restore_search_list
-  if [ -n "$ERR_LOG" ]; then
-    rm -f "$ERR_LOG"
-  fi
-}
-trap cleanup EXIT
+trap restore_search_list EXIT
 
 SHA1="$(scripts/signing-identity.sh --print-sha1 2>/dev/null || true)"
 if [ -z "$SHA1" ]; then
@@ -90,14 +81,13 @@ PW="$(tr -d '\r\n' < "$PASSWORD_FILE")"
 security unlock-keychain -p "$PW" "$KEYCHAIN"
 
 REQUIREMENT="=designated => identifier \"$BUNDLE_ID\" and certificate leaf = H\"$SHA1\""
-ERR_LOG="$(mktemp "${TMPDIR:-/tmp}/rune-explorer-codesign.XXXXXX")"
 
+# Signs by the certificate's SHA-1, so no other certificate with the same name can be picked.
 sign_app() {
-  if codesign --force --sign "$IDENTITY_NAME" --keychain "$KEYCHAIN" \
-      --identifier "$BUNDLE_ID" --requirements "$REQUIREMENT" --timestamp=none "$APP" \
-      2>"$ERR_LOG"; then
-    return 0
-  fi
+  local err
+  err="$(codesign --force --sign "$SHA1" --keychain "$KEYCHAIN" \
+      --identifier "$BUNDLE_ID" --requirements "$REQUIREMENT" --timestamp=none "$APP" 2>&1)" \
+    && return 0
 
   # Some hosts cannot find the identity with --keychain alone: add the dedicated keychain to
   # the user search list just for this codesign call, then restore the previous list.
@@ -116,9 +106,9 @@ sign_app() {
   else
     security list-keychains -d user -s "$KEYCHAIN" >/dev/null
   fi
-  if ! codesign --force --sign "$IDENTITY_NAME" \
+  if ! codesign --force --sign "$SHA1" \
       --identifier "$BUNDLE_ID" --requirements "$REQUIREMENT" --timestamp=none "$APP"; then
-    cat "$ERR_LOG" >&2
+    printf '%s\n' "$err" >&2
     return 1
   fi
   restore_search_list

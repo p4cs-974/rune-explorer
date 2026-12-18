@@ -390,18 +390,13 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Home => {
-            if s.listing.len() > 0 {
-                s.listing.select_row(0);
-                s.reveal_selection(tx);
-            }
+            s.listing.select_row(0);
+            s.reveal_selection(tx);
             true
         }
         Key::End => {
-            let len = s.listing.len();
-            if len > 0 {
-                s.listing.select_row(len - 1);
-                s.reveal_selection(tx);
-            }
+            s.listing.select_row(s.listing.len().saturating_sub(1));
+            s.reveal_selection(tx);
             true
         }
         Key::Enter => {

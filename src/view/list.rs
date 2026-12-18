@@ -72,6 +72,28 @@ fn header(s: &State, t: Theme) -> El {
         .on_press(|s: &mut State, tx: &mut Tx| s.sort_by(Column::Name, tx))
         .cursor(Cursor::Pointer)
         .hover(t.hover);
+    let mut cells = row()
+        .w_full()
+        .h_full()
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .child(name);
+    for (key, label, column, width, end) in [
+        ("header-kind", "Kind", Column::Kind, w.kind, false),
+        ("header-size", "Size", Column::Size, w.size, true),
+        ("header-modified", "Date Modified", Column::Modified, w.modified, true),
+    ] {
+        cells = cells.child(
+            header_label(label, column, sort, end, t)
+                .key(key)
+                .w(width)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.sort_by(column, tx))
+                .cursor(Cursor::Pointer)
+                .hover(t.hover)
+                .child(resize_handle(column, t)),
+        );
+    }
     // Same insets and gaps as a row so each header cell sits over its column exactly.
     row()
         .key("header")
@@ -79,60 +101,7 @@ fn header(s: &State, t: Theme) -> El {
         .h(HEADER_H)
         .px(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.separator)
-        .child(
-            row()
-                .w_full()
-                .h_full()
-                .px(10.0)
-                .gap(10.0)
-                .center_y()
-                .child(name)
-                .child(fixed_header(
-                    "header-kind",
-                    "Kind",
-                    Column::Kind,
-                    w.kind,
-                    false,
-                    sort,
-                    t,
-                ))
-                .child(fixed_header(
-                    "header-size",
-                    "Size",
-                    Column::Size,
-                    w.size,
-                    true,
-                    sort,
-                    t,
-                ))
-                .child(fixed_header(
-                    "header-modified",
-                    "Date Modified",
-                    Column::Modified,
-                    w.modified,
-                    true,
-                    sort,
-                    t,
-                )),
-        )
-}
-
-fn fixed_header(
-    key: &'static str,
-    label: &'static str,
-    column: Column,
-    width: f32,
-    end: bool,
-    sort: Sort,
-    t: Theme,
-) -> El {
-    header_label(label, column, sort, end, t)
-        .key(key)
-        .w(width)
-        .on_press(move |s: &mut State, tx: &mut Tx| s.sort_by(column, tx))
-        .cursor(Cursor::Pointer)
-        .hover(t.hover)
-        .child(resize_handle(column, t))
+        .child(cells)
 }
 
 /// The label row of a header cell, with its sort chevron when `column` is the sorted one.
