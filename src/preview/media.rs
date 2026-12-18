@@ -58,6 +58,17 @@ impl Media {
         matches!(self.player.state(), PlayerState::Failed(_))
     }
 
+    /// Video's displayed pixel dimensions once Rune's player has read them.
+    pub fn dimensions(&self) -> Option<[u32; 2]> {
+        // `rune::Player::natural_size` exposes the upright video size
+        // (crates/rune-media-av/src/video/player.rs:366; re-exported at
+        // crates/rune/src/lib.rs:853).
+        self.player
+            .natural_size()
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| [w, h])
+    }
+
     /// Video frame (or an audio placeholder) plus a play/pause button and position text.
     pub fn el(&self, t: rune::tok::Theme) -> rune::El {
         let stage = if self.audio {
@@ -153,8 +164,10 @@ mod tests {
     fn open_missing_file_does_not_panic() {
         let wake: rune::Waker = Arc::new(|| {});
         let video = Media::open(Path::new("/definitely/missing/preview.mp4"), false, wake.clone());
+        assert_eq!(video.dimensions(), None);
         let _ = video.el(rune::tok::theme(true));
         let audio = Media::open(Path::new("/definitely/missing/preview.mp3"), true, wake);
+        assert_eq!(audio.dimensions(), None);
         let _ = audio.el(rune::tok::theme(true));
     }
 }

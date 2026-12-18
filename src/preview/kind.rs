@@ -51,6 +51,41 @@ pub fn classify(path: &Path, is_folder: bool) -> Kind {
     Kind::Other
 }
 
+/// Whether `path` has an image extension whose pixel dimensions the header probe should read,
+/// including formats Rune does not decode and hands to QuickLook (HEIC, TIFF, AVIF, ...).
+pub fn is_image(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map_or("", |(_, ext)| ext);
+    matches!(
+        ext,
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "heic"
+            | "heif"
+            | "tif"
+            | "tiff"
+            | "avif"
+            | "jxl"
+            | "exr"
+            | "svg"
+            | "svgz"
+            | "icns"
+            | "psd"
+            | "ai"
+            | "eps"
+            | "dng"
+            | "cr2"
+            | "nef"
+            | "arw"
+    )
+}
+
 fn is_text_name(lower: &str, ext: &str) -> bool {
     if ext.is_empty() {
         return matches!(
@@ -143,6 +178,16 @@ mod tests {
             ("mystery.xyzzy", Kind::Text),
         ] {
             assert_eq!(kind_of(name), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn image_names_include_quicklook_formats() {
+        for name in ["photo.png", "photo.JPG", "photo.heic", "scan.TIFF", "pic.avif"] {
+            assert!(is_image(Path::new(name)), "{name}");
+        }
+        for name in ["notes.txt", "report.docx", "song.mp3", "clip.mp4", "noextension"] {
+            assert!(!is_image(Path::new(name)), "{name}");
         }
     }
 
