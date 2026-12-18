@@ -1,0 +1,1161 @@
+{
+  "schema_version": 1,
+  "benchmark": "startup",
+  "timestamp": "2026-12-18T17:24:36Z",
+  "command": [
+    "scripts/bench-startup.sh",
+    "20"
+  ],
+  "git": {
+    "head": "b4f14a2acd447ba501b295113a37a37e37aeb330",
+    "branch": "HEAD",
+    "dirty": false,
+    "porcelain_count": 0
+  },
+  "build": {
+    "cargo_profile": "release",
+    "cargo_features": null,
+    "cargo_features_inferred_from_path": false,
+    "cargo_toml_profile_release": {
+      "opt-level": 3,
+      "lto": "thin",
+      "codegen-units": 1,
+      "panic": "abort",
+      "build-override": {
+        "opt-level": 0
+      }
+    },
+    "cargo_toml_crate_features": {
+      "bench": [
+        "rune/frame-profile"
+      ]
+    },
+    "rune_dependency": {
+      "git": "https://github.com/anomalyco/rune",
+      "rev": "97bf84654829ef1f25c41700daa033b90bfc7c77",
+      "default_features": false,
+      "features": [
+        "full-runtime",
+        "metal-backend",
+        "virtual-list",
+        "desktop-shell",
+        "text-full",
+        "embedded-fonts",
+        "icons",
+        "uber-shaders",
+        "a11y-tree",
+        "accessibility",
+        "macos-standard-menus",
+        "retained-paint",
+        "partial-damage",
+        "cpu-boot",
+        "text-edit",
+        "json"
+      ]
+    },
+    "binary": "<scratch>/tabs-target/release/rune-explorer",
+    "binary_bytes": 26539424,
+    "binary_sha256": "60127476bfe3497ec5bf4bcf549340b21893b66477058dc50ec9fedb9f53f851",
+    "binary_mtime": "2026-12-18T17:23:58Z"
+  },
+  "machine": {
+    "model": "Mac16,8",
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 25769803776,
+    "memory_gib": 24.0,
+    "macos": {
+      "product_name": "macOS",
+      "version": "27.2.1",
+      "build": "26B131"
+    },
+    "displays": [
+      {
+        "name": "Color LCD",
+        "connection": "spdisplays_internal",
+        "resolution": "1800 x 1169",
+        "refresh_hz": 120.0,
+        "pixels": "3600 x 2338",
+        "main": true,
+        "online": true
+      },
+      {
+        "name": "LU28R55",
+        "connection": null,
+        "resolution": "2560 x 1440",
+        "refresh_hz": 60.0,
+        "pixels": "5120 x 2880",
+        "main": false,
+        "online": true
+      }
+    ]
+  },
+  "binary_command": [
+    "<scratch>/tabs-target/release/rune-explorer"
+  ],
+  "settings": {
+    "runs_requested": 20,
+    "warmup_runs": 1,
+    "measured_runs": 19,
+    "path": "$HOME (default)",
+    "window_at": null,
+    "launch": "inactive accessory",
+    "env": {
+      "RUNE_EXPLORER_BENCH": "1",
+      "RUNE_EXPLORER_BENCH_EXIT": "1",
+      "RUNE_EXPLORER_WINDOW_AT": null,
+      "RUNE_EXPLORER_WINDOW_SIZE": null,
+      "RUNE_EXPLORER_BENCH_INACTIVE": "1"
+    },
+    "marks_line": "bench marks {json} from src/bench.rs: rune::marks::marks() in ms since process start, plus metrics and notes",
+    "csv": "startup-20261218T172436Z.csv"
+  },
+  "runs": [
+    {
+      "run": 1,
+      "warmup": true,
+      "first_frame_ms": 119.84,
+      "loaded_ms": 119.83,
+      "wall_ms": 522.081,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 13.222,
+        "gpu.device": 14.196,
+        "loop.built": 57.559,
+        "loop.run": 57.741,
+        "loop.resumed": 69.282,
+        "text.begin": 71.364,
+        "text.fonts": 71.572,
+        "app.setup": 71.706,
+        "app.setup.done": 71.766,
+        "window.create": 81.132,
+        "window.native": 101.764,
+        "window.frame_installed": 101.766,
+        "window.framed": 101.766,
+        "gpu.begin": 102.114,
+        "gpu.surface": 102.68,
+        "renderer.begin": 102.68,
+        "renderer.ready": 102.692,
+        "window.created": 103.025,
+        "frame.first.build": 104.515,
+        "frame.first.encoded": 116.689,
+        "frame.first.presented": 119.799,
+        "text.complete": 119.799
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 5689005,
+        "text.glyphs": 149,
+        "text.raster_ns": 598500
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 57.559,
+        "window_native_ms": 20.632,
+        "appkit_ms": 78.191,
+        "ours_ms": 41.649
+      }
+    },
+    {
+      "run": 2,
+      "warmup": false,
+      "first_frame_ms": 130.81,
+      "loaded_ms": 130.8,
+      "wall_ms": 134.113,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 32.215,
+        "gpu.device": 33.053,
+        "loop.built": 77.443,
+        "loop.run": 77.496,
+        "loop.resumed": 88.982,
+        "text.begin": 90.425,
+        "text.fonts": 90.468,
+        "app.setup": 90.495,
+        "app.setup.done": 90.521,
+        "window.create": 99.003,
+        "window.native": 118.014,
+        "window.frame_installed": 118.015,
+        "window.framed": 118.015,
+        "gpu.begin": 118.281,
+        "gpu.surface": 118.745,
+        "renderer.begin": 118.745,
+        "renderer.ready": 118.747,
+        "window.created": 118.955,
+        "frame.first.build": 120.237,
+        "frame.first.encoded": 127.674,
+        "frame.first.presented": 130.789,
+        "text.complete": 130.789
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4899162,
+        "text.glyphs": 149,
+        "text.raster_ns": 576211
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 77.443,
+        "window_native_ms": 19.011,
+        "appkit_ms": 96.454,
+        "ours_ms": 34.356
+      }
+    },
+    {
+      "run": 3,
+      "warmup": false,
+      "first_frame_ms": 131.37,
+      "loaded_ms": 131.36,
+      "wall_ms": 134.65,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 30.896,
+        "gpu.device": 31.707,
+        "loop.built": 76.257,
+        "loop.run": 76.314,
+        "loop.resumed": 89.525,
+        "text.begin": 90.621,
+        "text.fonts": 90.663,
+        "app.setup": 90.684,
+        "app.setup.done": 90.715,
+        "window.create": 99.606,
+        "window.native": 119.324,
+        "window.frame_installed": 119.326,
+        "window.framed": 119.326,
+        "gpu.begin": 119.604,
+        "gpu.surface": 120.075,
+        "renderer.begin": 120.075,
+        "renderer.ready": 120.077,
+        "window.created": 120.306,
+        "frame.first.build": 121.309,
+        "frame.first.encoded": 128.625,
+        "frame.first.presented": 131.35,
+        "text.complete": 131.35
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4897582,
+        "text.glyphs": 149,
+        "text.raster_ns": 558380
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 76.257,
+        "window_native_ms": 19.718,
+        "appkit_ms": 95.975,
+        "ours_ms": 35.395
+      }
+    },
+    {
+      "run": 4,
+      "warmup": false,
+      "first_frame_ms": 118.02,
+      "loaded_ms": 118.01,
+      "wall_ms": 121.476,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 25.251,
+        "gpu.device": 25.819,
+        "loop.built": 65.042,
+        "loop.run": 65.092,
+        "loop.resumed": 76.063,
+        "text.begin": 77.519,
+        "text.fonts": 77.56,
+        "app.setup": 77.582,
+        "app.setup.done": 77.615,
+        "window.create": 86.267,
+        "window.native": 105.731,
+        "window.frame_installed": 105.733,
+        "window.framed": 105.733,
+        "gpu.begin": 106.001,
+        "gpu.surface": 106.464,
+        "renderer.begin": 106.464,
+        "renderer.ready": 106.466,
+        "window.created": 106.68,
+        "frame.first.build": 107.972,
+        "frame.first.encoded": 115.208,
+        "frame.first.presented": 117.997,
+        "text.complete": 117.997
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4860125,
+        "text.glyphs": 149,
+        "text.raster_ns": 577374
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 65.042,
+        "window_native_ms": 19.464,
+        "appkit_ms": 84.506,
+        "ours_ms": 33.514
+      }
+    },
+    {
+      "run": 5,
+      "warmup": false,
+      "first_frame_ms": 143.24,
+      "loaded_ms": 143.23,
+      "wall_ms": 146.752,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 31.027,
+        "gpu.device": 31.84,
+        "loop.built": 86.054,
+        "loop.run": 86.107,
+        "loop.resumed": 97.859,
+        "text.begin": 99.315,
+        "text.fonts": 99.356,
+        "app.setup": 99.378,
+        "app.setup.done": 99.411,
+        "window.create": 108.363,
+        "window.native": 131.015,
+        "window.frame_installed": 131.016,
+        "window.framed": 131.016,
+        "gpu.begin": 131.278,
+        "gpu.surface": 131.749,
+        "renderer.begin": 131.749,
+        "renderer.ready": 131.751,
+        "window.created": 131.963,
+        "frame.first.build": 133.248,
+        "frame.first.encoded": 140.556,
+        "frame.first.presented": 143.223,
+        "text.complete": 143.223
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4924288,
+        "text.glyphs": 149,
+        "text.raster_ns": 574873
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 86.054,
+        "window_native_ms": 22.652,
+        "appkit_ms": 108.706,
+        "ours_ms": 34.534
+      }
+    },
+    {
+      "run": 6,
+      "warmup": false,
+      "first_frame_ms": 113.3,
+      "loaded_ms": 113.29,
+      "wall_ms": 116.468,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 20.16,
+        "gpu.device": 20.658,
+        "loop.built": 57.671,
+        "loop.run": 57.721,
+        "loop.resumed": 69.919,
+        "text.begin": 71.275,
+        "text.fonts": 71.317,
+        "app.setup": 71.338,
+        "app.setup.done": 71.365,
+        "window.create": 79.984,
+        "window.native": 100.839,
+        "window.frame_installed": 100.841,
+        "window.framed": 100.841,
+        "gpu.begin": 101.113,
+        "gpu.surface": 101.587,
+        "renderer.begin": 101.588,
+        "renderer.ready": 101.589,
+        "window.created": 101.811,
+        "frame.first.build": 102.821,
+        "frame.first.encoded": 110.226,
+        "frame.first.presented": 113.279,
+        "text.complete": 113.279
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4991082,
+        "text.glyphs": 149,
+        "text.raster_ns": 577713
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 57.671,
+        "window_native_ms": 20.855,
+        "appkit_ms": 78.526,
+        "ours_ms": 34.774
+      }
+    },
+    {
+      "run": 7,
+      "warmup": false,
+      "first_frame_ms": 136.2,
+      "loaded_ms": 136.19,
+      "wall_ms": 139.438,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 32.39,
+        "gpu.device": 33.258,
+        "loop.built": 78.753,
+        "loop.run": 78.803,
+        "loop.resumed": 93.342,
+        "text.begin": 94.831,
+        "text.fonts": 94.873,
+        "app.setup": 94.895,
+        "app.setup.done": 94.926,
+        "window.create": 103.735,
+        "window.native": 123.555,
+        "window.frame_installed": 123.556,
+        "window.framed": 123.556,
+        "gpu.begin": 123.831,
+        "gpu.surface": 124.308,
+        "renderer.begin": 124.308,
+        "renderer.ready": 124.31,
+        "window.created": 124.53,
+        "frame.first.build": 125.972,
+        "frame.first.encoded": 133.241,
+        "frame.first.presented": 136.18,
+        "text.complete": 136.18
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4820499,
+        "text.glyphs": 149,
+        "text.raster_ns": 573487
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 78.753,
+        "window_native_ms": 19.82,
+        "appkit_ms": 98.573,
+        "ours_ms": 37.627
+      }
+    },
+    {
+      "run": 8,
+      "warmup": false,
+      "first_frame_ms": 129.45,
+      "loaded_ms": 129.44,
+      "wall_ms": 133.012,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 29.523,
+        "gpu.device": 30.347,
+        "loop.built": 75.112,
+        "loop.run": 75.163,
+        "loop.resumed": 86.529,
+        "text.begin": 87.987,
+        "text.fonts": 88.03,
+        "app.setup": 88.058,
+        "app.setup.done": 88.084,
+        "window.create": 96.737,
+        "window.native": 117.314,
+        "window.frame_installed": 117.315,
+        "window.framed": 117.315,
+        "gpu.begin": 117.586,
+        "gpu.surface": 118.051,
+        "renderer.begin": 118.051,
+        "renderer.ready": 118.052,
+        "window.created": 118.26,
+        "frame.first.build": 119.538,
+        "frame.first.encoded": 126.7,
+        "frame.first.presented": 129.428,
+        "text.complete": 129.428
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4772252,
+        "text.glyphs": 149,
+        "text.raster_ns": 566587
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 75.112,
+        "window_native_ms": 20.577,
+        "appkit_ms": 95.689,
+        "ours_ms": 33.761
+      }
+    },
+    {
+      "run": 9,
+      "warmup": false,
+      "first_frame_ms": 120.81,
+      "loaded_ms": 120.8,
+      "wall_ms": 124.062,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 26.669,
+        "gpu.device": 27.362,
+        "loop.built": 69.037,
+        "loop.run": 69.089,
+        "loop.resumed": 79.962,
+        "text.begin": 81.366,
+        "text.fonts": 81.408,
+        "app.setup": 81.429,
+        "app.setup.done": 81.46,
+        "window.create": 89.947,
+        "window.native": 108.807,
+        "window.frame_installed": 108.808,
+        "window.framed": 108.809,
+        "gpu.begin": 109.072,
+        "gpu.surface": 109.544,
+        "renderer.begin": 109.544,
+        "renderer.ready": 109.546,
+        "window.created": 109.783,
+        "frame.first.build": 110.734,
+        "frame.first.encoded": 118.016,
+        "frame.first.presented": 120.791,
+        "text.complete": 120.791
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4909459,
+        "text.glyphs": 149,
+        "text.raster_ns": 565125
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 69.037,
+        "window_native_ms": 18.86,
+        "appkit_ms": 87.897,
+        "ours_ms": 32.913
+      }
+    },
+    {
+      "run": 10,
+      "warmup": false,
+      "first_frame_ms": 125.52,
+      "loaded_ms": 125.51,
+      "wall_ms": 129.032,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 31.451,
+        "gpu.device": 32.15,
+        "loop.built": 73.821,
+        "loop.run": 73.879,
+        "loop.resumed": 85.334,
+        "text.begin": 86.276,
+        "text.fonts": 86.319,
+        "app.setup": 86.34,
+        "app.setup.done": 86.368,
+        "window.create": 95.16,
+        "window.native": 113.778,
+        "window.frame_installed": 113.78,
+        "window.framed": 113.78,
+        "gpu.begin": 114.047,
+        "gpu.surface": 114.507,
+        "renderer.begin": 114.507,
+        "renderer.ready": 114.509,
+        "window.created": 114.712,
+        "frame.first.build": 115.629,
+        "frame.first.encoded": 122.765,
+        "frame.first.presented": 125.501,
+        "text.complete": 125.501
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4782583,
+        "text.glyphs": 149,
+        "text.raster_ns": 557168
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 73.821,
+        "window_native_ms": 18.618,
+        "appkit_ms": 92.439,
+        "ours_ms": 33.081
+      }
+    },
+    {
+      "run": 11,
+      "warmup": false,
+      "first_frame_ms": 132.01,
+      "loaded_ms": 132.0,
+      "wall_ms": 135.126,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 32.659,
+        "gpu.device": 33.665,
+        "loop.built": 78.323,
+        "loop.run": 78.38,
+        "loop.resumed": 89.705,
+        "text.begin": 91.165,
+        "text.fonts": 91.207,
+        "app.setup": 91.229,
+        "app.setup.done": 91.258,
+        "window.create": 99.783,
+        "window.native": 119.718,
+        "window.frame_installed": 119.719,
+        "window.framed": 119.72,
+        "gpu.begin": 119.979,
+        "gpu.surface": 120.572,
+        "renderer.begin": 120.573,
+        "renderer.ready": 120.574,
+        "window.created": 120.778,
+        "frame.first.build": 121.774,
+        "frame.first.encoded": 128.938,
+        "frame.first.presented": 131.988,
+        "text.complete": 131.988
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4710038,
+        "text.glyphs": 149,
+        "text.raster_ns": 566966
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 78.323,
+        "window_native_ms": 19.935,
+        "appkit_ms": 98.258,
+        "ours_ms": 33.752
+      }
+    },
+    {
+      "run": 12,
+      "warmup": false,
+      "first_frame_ms": 120.47,
+      "loaded_ms": 120.46,
+      "wall_ms": 123.322,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 23.134,
+        "gpu.device": 23.859,
+        "loop.built": 65.925,
+        "loop.run": 65.987,
+        "loop.resumed": 78.722,
+        "text.begin": 79.735,
+        "text.fonts": 79.784,
+        "app.setup": 79.805,
+        "app.setup.done": 79.832,
+        "window.create": 88.836,
+        "window.native": 107.881,
+        "window.frame_installed": 107.883,
+        "window.framed": 107.883,
+        "gpu.begin": 108.169,
+        "gpu.surface": 108.66,
+        "renderer.begin": 108.66,
+        "renderer.ready": 108.662,
+        "window.created": 108.912,
+        "frame.first.build": 109.964,
+        "frame.first.encoded": 117.443,
+        "frame.first.presented": 120.449,
+        "text.complete": 120.449
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4895541,
+        "text.glyphs": 149,
+        "text.raster_ns": 582372
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 65.925,
+        "window_native_ms": 19.045,
+        "appkit_ms": 84.97,
+        "ours_ms": 35.5
+      }
+    },
+    {
+      "run": 13,
+      "warmup": false,
+      "first_frame_ms": 116.58,
+      "loaded_ms": 116.57,
+      "wall_ms": 119.297,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 21.407,
+        "gpu.device": 21.887,
+        "loop.built": 61.334,
+        "loop.run": 61.386,
+        "loop.resumed": 72.643,
+        "text.begin": 74.223,
+        "text.fonts": 74.267,
+        "app.setup": 74.29,
+        "app.setup.done": 74.322,
+        "window.create": 83.318,
+        "window.native": 104.081,
+        "window.frame_installed": 104.083,
+        "window.framed": 104.083,
+        "gpu.begin": 104.344,
+        "gpu.surface": 104.836,
+        "renderer.begin": 104.836,
+        "renderer.ready": 104.838,
+        "window.created": 105.06,
+        "frame.first.build": 106.107,
+        "frame.first.encoded": 113.547,
+        "frame.first.presented": 116.56,
+        "text.complete": 116.56
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4951372,
+        "text.glyphs": 149,
+        "text.raster_ns": 582341
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 61.334,
+        "window_native_ms": 20.763,
+        "appkit_ms": 82.097,
+        "ours_ms": 34.483
+      }
+    },
+    {
+      "run": 14,
+      "warmup": false,
+      "first_frame_ms": 131.89,
+      "loaded_ms": 131.88,
+      "wall_ms": 135.344,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 28.31,
+        "gpu.device": 29.125,
+        "loop.built": 72.859,
+        "loop.run": 72.916,
+        "loop.resumed": 84.132,
+        "text.begin": 85.545,
+        "text.fonts": 85.584,
+        "app.setup": 85.605,
+        "app.setup.done": 85.632,
+        "window.create": 94.156,
+        "window.native": 119.776,
+        "window.frame_installed": 119.777,
+        "window.framed": 119.777,
+        "gpu.begin": 120.036,
+        "gpu.surface": 120.561,
+        "renderer.begin": 120.561,
+        "renderer.ready": 120.563,
+        "window.created": 120.786,
+        "frame.first.build": 121.761,
+        "frame.first.encoded": 128.955,
+        "frame.first.presented": 131.869,
+        "text.complete": 131.869
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4743663,
+        "text.glyphs": 149,
+        "text.raster_ns": 558666
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 72.859,
+        "window_native_ms": 25.62,
+        "appkit_ms": 98.479,
+        "ours_ms": 33.411
+      }
+    },
+    {
+      "run": 15,
+      "warmup": false,
+      "first_frame_ms": 125.93,
+      "loaded_ms": 125.92,
+      "wall_ms": 128.867,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 27.286,
+        "gpu.device": 28.348,
+        "loop.built": 71.715,
+        "loop.run": 71.766,
+        "loop.resumed": 83.074,
+        "text.begin": 84.506,
+        "text.fonts": 84.547,
+        "app.setup": 84.568,
+        "app.setup.done": 84.596,
+        "window.create": 92.97,
+        "window.native": 113.725,
+        "window.frame_installed": 113.726,
+        "window.framed": 113.726,
+        "gpu.begin": 114.005,
+        "gpu.surface": 114.482,
+        "renderer.begin": 114.482,
+        "renderer.ready": 114.483,
+        "window.created": 114.701,
+        "frame.first.build": 115.982,
+        "frame.first.encoded": 123.155,
+        "frame.first.presented": 125.912,
+        "text.complete": 125.913
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4804789,
+        "text.glyphs": 149,
+        "text.raster_ns": 563503
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 71.715,
+        "window_native_ms": 20.755,
+        "appkit_ms": 92.47,
+        "ours_ms": 33.46
+      }
+    },
+    {
+      "run": 16,
+      "warmup": false,
+      "first_frame_ms": 129.7,
+      "loaded_ms": 129.69,
+      "wall_ms": 133.165,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 29.5,
+        "gpu.device": 30.305,
+        "loop.built": 76.45,
+        "loop.run": 76.506,
+        "loop.resumed": 88.07,
+        "text.begin": 89.496,
+        "text.fonts": 89.537,
+        "app.setup": 89.56,
+        "app.setup.done": 89.59,
+        "window.create": 98.079,
+        "window.native": 117.537,
+        "window.frame_installed": 117.538,
+        "window.framed": 117.539,
+        "gpu.begin": 117.815,
+        "gpu.surface": 118.274,
+        "renderer.begin": 118.274,
+        "renderer.ready": 118.276,
+        "window.created": 118.496,
+        "frame.first.build": 119.812,
+        "frame.first.encoded": 126.957,
+        "frame.first.presented": 129.683,
+        "text.complete": 129.683
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4808793,
+        "text.glyphs": 149,
+        "text.raster_ns": 558579
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 76.45,
+        "window_native_ms": 19.458,
+        "appkit_ms": 95.908,
+        "ours_ms": 33.792
+      }
+    },
+    {
+      "run": 17,
+      "warmup": false,
+      "first_frame_ms": 122.4,
+      "loaded_ms": 122.39,
+      "wall_ms": 125.824,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 27.545,
+        "gpu.device": 28.358,
+        "loop.built": 68.688,
+        "loop.run": 68.739,
+        "loop.resumed": 79.777,
+        "text.begin": 81.116,
+        "text.fonts": 81.158,
+        "app.setup": 81.18,
+        "app.setup.done": 81.209,
+        "window.create": 89.798,
+        "window.native": 110.125,
+        "window.frame_installed": 110.127,
+        "window.framed": 110.127,
+        "gpu.begin": 110.384,
+        "gpu.surface": 110.856,
+        "renderer.begin": 110.856,
+        "renderer.ready": 110.857,
+        "window.created": 111.06,
+        "frame.first.build": 112.427,
+        "frame.first.encoded": 119.601,
+        "frame.first.presented": 122.379,
+        "text.complete": 122.379
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4756998,
+        "text.glyphs": 149,
+        "text.raster_ns": 572294
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 68.688,
+        "window_native_ms": 20.327,
+        "appkit_ms": 89.015,
+        "ours_ms": 33.385
+      }
+    },
+    {
+      "run": 18,
+      "warmup": false,
+      "first_frame_ms": 128.96,
+      "loaded_ms": 128.95,
+      "wall_ms": 132.437,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 30.033,
+        "gpu.device": 30.86,
+        "loop.built": 74.694,
+        "loop.run": 74.746,
+        "loop.resumed": 85.962,
+        "text.begin": 87.374,
+        "text.fonts": 87.415,
+        "app.setup": 87.438,
+        "app.setup.done": 87.467,
+        "window.create": 96.207,
+        "window.native": 116.639,
+        "window.frame_installed": 116.641,
+        "window.framed": 116.641,
+        "gpu.begin": 116.907,
+        "gpu.surface": 117.372,
+        "renderer.begin": 117.372,
+        "renderer.ready": 117.374,
+        "window.created": 117.595,
+        "frame.first.build": 118.926,
+        "frame.first.encoded": 126.16,
+        "frame.first.presented": 128.942,
+        "text.complete": 128.942
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4827292,
+        "text.glyphs": 149,
+        "text.raster_ns": 578455
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 74.694,
+        "window_native_ms": 20.432,
+        "appkit_ms": 95.126,
+        "ours_ms": 33.834
+      }
+    },
+    {
+      "run": 19,
+      "warmup": false,
+      "first_frame_ms": 130.71,
+      "loaded_ms": 130.71,
+      "wall_ms": 134.296,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 31.231,
+        "gpu.device": 32.087,
+        "loop.built": 77.183,
+        "loop.run": 77.238,
+        "loop.resumed": 89.447,
+        "text.begin": 90.486,
+        "text.fonts": 90.535,
+        "app.setup": 90.564,
+        "app.setup.done": 90.593,
+        "window.create": 99.471,
+        "window.native": 118.63,
+        "window.frame_installed": 118.631,
+        "window.framed": 118.631,
+        "gpu.begin": 118.904,
+        "gpu.surface": 119.376,
+        "renderer.begin": 119.376,
+        "renderer.ready": 119.378,
+        "window.created": 119.604,
+        "frame.first.build": 120.614,
+        "frame.first.encoded": 127.945,
+        "frame.first.presented": 130.699,
+        "text.complete": 130.699
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4923455,
+        "text.glyphs": 149,
+        "text.raster_ns": 562917
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 77.183,
+        "window_native_ms": 19.159,
+        "appkit_ms": 96.342,
+        "ours_ms": 34.368
+      }
+    },
+    {
+      "run": 20,
+      "warmup": false,
+      "first_frame_ms": 114.9,
+      "loaded_ms": 114.89,
+      "wall_ms": 117.638,
+      "rows_first": 87,
+      "rows_loaded": 87,
+      "marks_ms": {
+        "gpu.adapter": 18.836,
+        "gpu.device": 19.443,
+        "loop.built": 62.01,
+        "loop.run": 62.064,
+        "loop.resumed": 73.332,
+        "text.begin": 74.826,
+        "text.fonts": 74.871,
+        "app.setup": 74.893,
+        "app.setup.done": 74.922,
+        "window.create": 83.559,
+        "window.native": 102.835,
+        "window.frame_installed": 102.836,
+        "window.framed": 102.836,
+        "gpu.begin": 103.094,
+        "gpu.surface": 103.561,
+        "renderer.begin": 103.561,
+        "renderer.ready": 103.563,
+        "window.created": 103.764,
+        "frame.first.build": 104.706,
+        "frame.first.encoded": 111.983,
+        "frame.first.presented": 114.875,
+        "text.complete": 114.875
+      },
+      "metrics": {
+        "text.shaped": 49,
+        "text.shape_ns": 4900586,
+        "text.glyphs": 149,
+        "text.raster_ns": 573998
+      },
+      "notes": {
+        "adapter": "Apple M4 Pro",
+        "uber": "classic"
+      },
+      "appkit_split": {
+        "app_object_ms": 62.01,
+        "window_native_ms": 19.276,
+        "appkit_ms": 81.286,
+        "ours_ms": 33.614
+      }
+    }
+  ],
+  "summary": {
+    "first_frame_ms": {
+      "n": 19,
+      "min": 113.3,
+      "p50": 128.96,
+      "p95": 143.24,
+      "max": 143.24
+    },
+    "loaded_ms": {
+      "n": 19,
+      "min": 113.29,
+      "p50": 128.95,
+      "p95": 143.23,
+      "max": 143.23
+    },
+    "wall_ms": {
+      "n": 19,
+      "min": 116.468,
+      "p50": 132.437,
+      "p95": 146.752,
+      "max": 146.752
+    },
+    "rows": {
+      "first_frame": [
+        87
+      ],
+      "loaded": [
+        87
+      ]
+    },
+    "appkit_split": {
+      "definition": {
+        "app_object": "0 ms (process start) -> loop.built (EventLoop::build finished; on macOS NSApplication.shared)",
+        "window_native": "window.create -> window.native (event_loop.create_window finished; NSWindow + view)",
+        "appkit_ms": "app_object_ms + window_native_ms",
+        "ours_ms": "first_frame_ms - appkit_ms (everything else: pre-main, loop run/resumed, GPU/text/app setup, first frame build/encode/present)"
+      },
+      "app_object_ms": {
+        "n": 19,
+        "min": 57.671,
+        "p50": 73.821,
+        "p95": 86.054,
+        "max": 86.054
+      },
+      "window_native_ms": {
+        "n": 19,
+        "min": 18.618,
+        "p50": 19.82,
+        "p95": 25.62,
+        "max": 25.62
+      },
+      "appkit_ms": {
+        "n": 19,
+        "min": 78.526,
+        "p50": 95.126,
+        "p95": 108.706,
+        "max": 108.706
+      },
+      "ours_ms": {
+        "n": 19,
+        "min": 32.913,
+        "p50": 33.792,
+        "p95": 37.627,
+        "max": 37.627
+      }
+    }
+  }
+}
