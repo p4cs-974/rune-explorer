@@ -406,6 +406,11 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     let target = s.prefs.preview.then(|| s.pane().selected_item()).flatten();
     s.preview.follow(target.as_deref());
     changed |= s.preview.poll();
+    if s.preview.is_playing() {
+        // The position text ("0:12 / 3:45") moves while a preview plays: redraw 4 times a second.
+        tx.wake_after(std::time::Duration::from_millis(250));
+        changed = true;
+    }
     if more {
         tx.wake_after(std::time::Duration::ZERO);
     }

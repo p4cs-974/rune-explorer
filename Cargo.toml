@@ -39,6 +39,10 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "97bf84654829ef1f25c41
     "bmp",
     "ico",
     "pdf-preview",
+    # Preview Panel audio and video: rune::Player and El::video (AVFoundation). Measured: no
+    # cold-start cost (bench/results/startup-20261218T172427Z vs 172418Z).
+    "media",
+    "macos-media",
 ] }
 # Preview Panel text and Markdown rendering: highlighted read-only code view and Markdown.
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "97bf84654829ef1f25c41700daa033b90bfc7c77", default-features = false, features = ["markdown", "syntax", "code-editor"] }

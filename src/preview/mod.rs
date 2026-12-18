@@ -5,12 +5,13 @@
 //! Performance rules: `follow` does no I/O — it bumps a generation counter, clears the panel and
 //! asks `rune::Latest` (debounced) to run `load::run` off the UI thread. A burst of arrow keys
 //! therefore starts no work; the last selection rests for the debounce and runs one job, and any
-//! running job sees the bumped generation and bails. QuickLook opens only after that debounced
-//! job lands in `poll`, and image/PDF pixels decode off-thread through a lazily created
-//! `ImageCache`.
+//! running job sees the bumped generation and bails. QuickLook and the media player open only
+//! after that debounced job lands in `poll`, and image/PDF pixels decode off-thread through a
+//! lazily created `ImageCache`.
 
 mod kind;
 mod load;
+mod media;
 mod quicklook;
 
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ use crate::format;
 
 use self::load::{Loaded, LoadedBody, Meta};
 
+pub use self::media::Media;
 pub use self::quicklook::QuickLook;
 
 /// Wait this long after the last selection change before the background job starts, so holding
@@ -76,6 +78,8 @@ enum Body {
     },
     /// QuickLook's native view owns the content.
     QuickLook,
+    /// Rune's audio/video player.
+    Media(Media),
     /// Stat/read failure with a short message.
     Failed(String),
 }
@@ -142,6 +146,13 @@ impl Preview {
             self.apply(loaded);
             changed = true;
         }
+        if let Body::Media(media) = &self.body
+            && media.failed()
+            && let Some(path) = self.target.clone()
+        {
+            self.show_quicklook(&path);
+            changed = true;
+        }
         // A pending image/PDF decode finishes off-thread and wakes us through the ImageCache
         // waker (or a frame in headless tests). Transition once; fall back to QuickLook on error.
         let mut failed = None;
@@ -161,6 +172,18 @@ impl Preview {
             changed = true;
         }
         changed
+    }
+
+    /// Whether a media item is playing, so its position text needs a refresh now and then.
+    pub fn is_playing(&self) -> bool {
+        matches!(&self.body, Body::Media(media) if media.is_playing())
+    }
+
+    /// The media item's play/pause button.
+    pub fn toggle_media(&mut self) {
+        if let Body::Media(media) = &mut self.body {
+            media.toggle();
+        }
     }
 
     fn apply(&mut self, loaded: Loaded) {
@@ -201,6 +224,11 @@ impl Preview {
                     image,
                     state: PixelsState::Pending,
                 };
+            }
+            LoadedBody::Media { audio } => {
+                if let Some(path) = self.target.clone() {
+                    self.body = Body::Media(Media::open(&path, audio, self.waker()));
+                }
             }
             LoadedBody::Native => {
                 if let Some(path) = self.target.clone() {
@@ -419,6 +447,7 @@ fn content(preview: &Preview, t: Theme, dark: bool) -> El {
             .as_ref()
             .map(QuickLook::el)
             .unwrap_or_else(el),
+        Body::Media(media) => media.el(t),
         Body::Failed(msg) => col()
             .key("preview-error")
             .w_full()

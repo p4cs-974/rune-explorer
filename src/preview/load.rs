@@ -46,9 +46,10 @@ pub enum LoadedBody {
     Pdf(PageImage),
     /// Image: the job only statted and probed it; `poll` starts the decode.
     Image,
-    /// Kind::Other, audio, video, binary text, or a failed PDF decode: `poll` hands it to
-    /// QuickLook.
+    /// Kind::Other, binary text, or a failed PDF decode: `poll` hands it to QuickLook.
     Native,
+    /// Audio or video: `poll` opens Rune's player.
+    Media { audio: bool },
     Failed(String),
 }
 
@@ -182,7 +183,9 @@ pub fn load(path: &Path, generation: u64, counter: &AtomicU64) -> Option<Loaded>
                 }
             }
         }
-        Kind::Audio | Kind::Video | Kind::Other => LoadedBody::Native,
+        Kind::Audio => LoadedBody::Media { audio: true },
+        Kind::Video => LoadedBody::Media { audio: false },
+        Kind::Other => LoadedBody::Native,
     };
     if stale(generation, counter) {
         return None;
