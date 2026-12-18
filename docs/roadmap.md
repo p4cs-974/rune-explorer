@@ -1,0 +1,55 @@
+# Roadmap
+
+Rune Explorer is a daily driver for its author first and a public showcase second. Speed is the pitch, so every milestone keeps it fast. Terms are defined in [CONTEXT.md](../CONTEXT.md).
+
+## Product
+
+- macOS first. Code that touches the filesystem stays behind one boundary so other platforms remain cheap to add later.
+- Open source. Users build from source; no notarized release until there's a paid Apple Developer account. Builds are signed with one persistent self-signed certificate so their signing identity stays the same across rebuilds.
+- The showcase has three parts: a reproducible benchmark harness against Finder on the same machine (cold start, a 100k-entry folder, search), a 30–60 second demo driven only from the keyboard, and an engineering write-up.
+
+## Milestones
+
+### v0.0.0: Simple file manager
+
+Browse folders from the home directory, back and forward, parent folder, a path bar, arrow keys and type-to-select, open files in their default app, a hidden-files toggle. Measured targets: first listing in under 150 ms, a 100k-entry folder that never freezes the UI, scrolling at the display's refresh rate.
+
+### v0.1: Core loop
+
+- Speed work against the benchmark harness.
+- Mac-native shortcuts (Finder-compatible) plus a Cmd+K command palette. No Vim mode.
+- Paths and hidden files are visible.
+- List view only, with sortable, resizable columns whose settings apply globally, not per folder.
+- Rune Explorer becomes the Default File Viewer: "Show in Finder" and "Reveal" in other apps open it ([ADR 0002](adr/0002-reveal-requests-and-finder-extension-not-folder-handler.md)).
+
+### v0.2: Layout and previews
+
+- Tabs. Each Tab can Split into two Panes, each with its own history. Turning Split off keeps the Focused Pane.
+- One Preview Panel per window, following the Focused Pane. Rune's built-in viewers handle images, PDF, text and code, Markdown, audio and video; an embedded QuickLook view covers every other type.
+- Finder Extension: Rune Explorer's actions in Finder's main right-click menu.
+
+### v0.3: File operations
+
+- A queue for operations, conflict handling, cut and paste, undo.
+- Drag files out to other apps' Open and Save windows, and copy a file's path.
+
+### v0.4: Search
+
+- Search runs inside the app on ripgrep's Rust crates.
+- An opt-in Blood toggle uses the Blood Tools instead. The app installs and updates them itself ([ADR 0001](adr/0001-search-built-in-with-optional-blood-tools.md)).
+
+### v0.5: Decision Model features
+
+- The user brings their own endpoint and key; local endpoints and popular APIs both work.
+- Only file names, paths and metadata leave the Mac by default. File contents are sent only when the user turns that on for a feature.
+
+### After v0.5
+
+- Dialog Helper: steers other apps' Open and Save windows to a folder chosen in Rune Explorer. Needs the Accessibility permission, or "System & App Protection Override" from macOS 27.3 on.
+
+## Parked decisions
+
+- **What the Decision Model decides.** Candidates: where a new download should go, what kind of file something is, which duplicate to keep, and whether to act or ask first.
+- **Which endpoint types to support.** Gemini Decisions (what the author will test with) and Jev share most question shapes. An OpenAI-compatible route with logprobs would cover local models. Claude can't serve as a Decision Model because it returns no logprobs. Gemini's free tier lets Google use inputs to improve its products, with possible human review, so it must never be the default for users. Its terms also allow only the paid tier for users in the EU, Switzerland and the UK.
+- **File-operation details**, to settle before v0.3: Trash versus delete, how far undo goes, what happens on a name clash.
+- **Manual check:** confirm that an Accessibility permission survives a rebuild of a build signed with the self-signed certificate.

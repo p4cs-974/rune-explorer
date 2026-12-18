@@ -1,0 +1,53 @@
+# Rune Explorer
+
+A keyboard-first, fast macOS file manager that the user reaches for instead of Finder. Built for daily use first and as a public showcase second.
+
+## Language
+
+### Browsing
+
+**Pane**:
+One folder listing with its own location and its own back/forward history.
+_Avoid_: view, browser, column
+
+**Tab**:
+A unit of the window that holds one Pane, or two side by side when Split is on.
+_Avoid_: window, workspace
+
+**Split**:
+A per-Tab toggle that shows a second Pane beside the first. Turning it off keeps the Focused Pane.
+_Avoid_: dual-pane mode, commander mode
+
+**Focused Pane**:
+The one Pane in the window that receives keyboard input and drives the Preview Panel.
+_Avoid_: active pane, current view
+
+**Preview Panel**:
+A fixed, collapsible side panel, one per window, that shows the Focused Pane's selected item's contents or metadata.
+_Avoid_: Quick Look, preview popup, inspector
+
+### Search
+
+**Blood Tools**:
+Blood's `bfd` and `bgrep` binaries, installed and updated by the app, used for search only when the user turns them on.
+_Avoid_: bgrep (alone: Homebrew has an unrelated tool by that name), Blood search engine
+
+### System integration
+
+**Default File Viewer**:
+The role macOS gives to the app that opens when another app asks to reveal a file ("Show in Finder", "Reveal in…").
+_Avoid_: default Finder, Finder replacement
+
+**Finder Extension**:
+The small companion that Finder loads to put Rune Explorer's actions directly in Finder's main right-click menu.
+_Avoid_: Services item, Quick Action, plugin
+
+**Dialog Helper**:
+A future opt-in companion that steers other apps' Open and Save windows to a folder chosen in Rune Explorer. It never replaces those windows.
+_Avoid_: dialog replacement, open panel override
+
+### Intelligence
+
+**Decision Model**:
+A model that, given a question and a fixed set of options, returns a score or probability for each option in one pass, with no generated text. Jev (TypeSafe AI) is the reference example.
+_Avoid_: LLM, AI assistant, chatbot, agent
