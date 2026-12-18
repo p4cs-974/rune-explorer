@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "benchmark": "h2-startup-windowed-matrix",
+  "timestamp": "2026-12-18T04:20:31Z",
+  "timestamp_note": "Metadata JSON generated at import time; the raw result JSON predates bench/results.",
+  "source_file": "artifacts/stage3/h2/results-windowed.json",
+  "raw_file": "results-windowed.json",
+  "raw_sha256": "038579386141292aca5e38850bf47016212f6eff37d98d72a3e33da6a6a0b91c",
+  "raw_bytes": 1957,
+  "command": "python3 artifacts/stage3/h2/run_matrix.py windowed 16 <baseline> <lean_textfull> <combined> <profile_cgu1_abort>",
+  "command_note": "Reconstructed from run_matrix.py's usage docstring and n=16 in the raw result arrays; exact argument order was not stored in the JSON.",
+  "description": "H2 startup matrix, windowed: 16 measured runs per variant (plus one discarded warm-up) round-robin over binaries baseline, lean_textfull, combined, profile_cgu1_abort; first_frame_ms/loaded_ms from rune::process_age via bench-startup-style runs (0.3 s apart, RUNE_EXPLORER_BENCH=1, RUNE_EXPLORER_BENCH_EXIT=1, RUNE_EXPLORER_WINDOW_AT=-485,-1340, open_inactive + logical_position).",
+  "measurement_context": "Windowed, predates the accessory + window-guard rule (unguarded); host shared with other workers' cargo/rustc jobs (load average 14-17), CPU p50 from getrusage(RUSAGE_CHILDREN) is the more stable signal (h2-report.md).",
+  "measured_code_state": {
+    "label": "results-windowed",
+    "description": "Scratch crate artifacts/stage3/h2/crate built with variant manifests artifacts/stage3/h2/variants/*.toml: baseline = Rune defaults (opt3, thin); lean_textfull = lean1 (full-runtime, metal-backend, virtual-list, desktop-shell, text-system-core) + text-full + embedded-fonts; combined = parity feature set + opt3 thin codegen-units=1 panic=abort (adopted into repo Cargo.toml); profile_cgu1_abort = lean1 + opt3 thin codegen-units=1 panic=abort. Evidence: artifacts/stage3/h2-report.md sections 2-3.",
+    "evidence": "artifacts/stage3/h2-report.md and artifacts/stage3/h2/results-*.json"
+  },
+  "raw_format": "JSON object keyed by variant label; each entry has summary stats plus 'raw' (per-run first_frame_ms; windowed/env) or 'raw' (per-run total_ms; headless).",
+  "machine_metadata_captured_at_import": true,
+  "machine_metadata_note": "Machine metadata was captured at import time (2026-12-18T04:20:31Z), not when the historical run was recorded; the original run predates bench/results and saved no machine metadata.",
+  "git_at_import": {
+    "head": "4ade380e4a815a3c9bba7afc2a248c4570219709",
+    "branch": "feat/rune-file-manager",
+    "dirty": true,
+    "porcelain_count": 7
+  },
+  "build_config_at_import": {
+    "cargo_profile": "release",
+    "cargo_features": null,
+    "cargo_features_inferred_from_path": false,
+    "cargo_toml_profile_release": {
+      "opt-level": 3,
+      "lto": "thin",
+      "codegen-units": 1,
+      "panic": "abort",
+      "build-override": {
+        "opt-level": 0
+      }
+    },
+    "cargo_toml_crate_features": {
+      "bench": [
+        "rune/frame-profile"
+      ]
+    },
+    "rune_dependency": {
+      "git": "https://github.com/anomalyco/rune",
+      "rev": "97bf84654829ef1f25c41700daa033b90bfc7c77",
+      "default_features": false,
+      "features": [
+        "full-runtime",
+        "metal-backend",
+        "virtual-list",
+        "desktop-shell",
+        "text-full",
+        "embedded-fonts",
+        "uber-shaders",
+        "a11y-tree",
+        "accessibility",
+        "macos-standard-menus",
+        "retained-paint",
+        "partial-damage",
+        "cpu-boot"
+      ]
+    }
+  },
+  "machine_at_import": {
+    "model": "Mac16,8",
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 25769803776,
+    "memory_gib": 24.0,
+    "macos": {
+      "product_name": "macOS",
+      "version": "27.2.1",
+      "build": "26B131"
+    },
+    "displays": [
+      {
+        "name": "Color LCD",
+        "connection": "spdisplays_internal",
+        "resolution": "1800 x 1169",
+        "refresh_hz": 120.0,
+        "pixels": "3600 x 2338",
+        "main": true,
+        "online": true
+      },
+      {
+        "name": "LU28R55",
+        "connection": null,
+        "resolution": "2560 x 1440",
+        "refresh_hz": 60.0,
+        "pixels": "5120 x 2880",
+        "main": false,
+        "online": true
+      }
+    ]
+  }
+}

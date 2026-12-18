@@ -1,0 +1,115 @@
+//! Back/forward stacks of visited paths.
+
+use std::path::{Path, PathBuf};
+
+pub struct History {
+    back: Vec<PathBuf>,
+    current: PathBuf,
+    forward: Vec<PathBuf>,
+}
+
+impl History {
+    pub fn new(start: PathBuf) -> History {
+        History {
+            back: Vec::new(),
+            current: start,
+            forward: Vec::new(),
+        }
+    }
+
+    pub fn current(&self) -> &Path {
+        &self.current
+    }
+
+    pub fn go(&mut self, to: PathBuf) {
+        if to == self.current {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.current, to);
+        self.back.push(prev);
+        self.forward.clear();
+    }
+
+    pub fn back(&mut self) -> bool {
+        match self.back.pop() {
+            Some(prev) => {
+                let cur = std::mem::replace(&mut self.current, prev);
+                self.forward.push(cur);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn forward(&mut self) -> bool {
+        match self.forward.pop() {
+            Some(next) => {
+                let cur = std::mem::replace(&mut self.current, next);
+                self.back.push(cur);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub fn can_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn go_back_forward_and_forward_cleared_on_go() {
+        let mut h = History::new(p("/a"));
+        assert_eq!(h.current(), Path::new("/a"));
+        assert!(!h.can_back());
+        assert!(!h.can_forward());
+        assert!(!h.back());
+        assert!(!h.forward());
+        assert_eq!(h.current(), Path::new("/a"));
+
+        h.go(p("/b"));
+        h.go(p("/c"));
+        assert_eq!(h.current(), Path::new("/c"));
+        assert!(h.can_back());
+        assert!(!h.can_forward());
+
+        // Going to the current path is a no-op.
+        h.go(p("/c"));
+        assert_eq!(h.current(), Path::new("/c"));
+        assert!(h.back());
+        assert_eq!(h.current(), Path::new("/b"));
+        assert!(h.can_back() && h.can_forward());
+
+        assert!(h.back());
+        assert_eq!(h.current(), Path::new("/a"));
+        assert!(!h.can_back());
+        assert!(h.can_forward());
+        assert!(!h.back());
+        assert_eq!(h.current(), Path::new("/a"));
+
+        assert!(h.forward());
+        assert_eq!(h.current(), Path::new("/b"));
+        assert!(h.can_back() && h.can_forward());
+
+        // A new go clears the forward stack.
+        h.go(p("/d"));
+        assert_eq!(h.current(), Path::new("/d"));
+        assert!(!h.can_forward());
+        assert!(!h.forward());
+        assert!(h.back());
+        assert_eq!(h.current(), Path::new("/b"));
+        assert!(h.can_forward());
+    }
+}

@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "benchmark": "h2-startup-headless-matrix",
+  "timestamp": "2026-12-18T04:20:31Z",
+  "timestamp_note": "Metadata JSON generated at import time; the raw result JSON predates bench/results.",
+  "source_file": "artifacts/stage3/h2/results-headless.json",
+  "raw_file": "results-headless.json",
+  "raw_sha256": "f0911ad05912b81b0db775e2a90aa34febe9659b22a4facd45917aa89bfdc3af",
+  "raw_bytes": 5752,
+  "command": "python3 artifacts/stage3/h2/run_matrix.py headless 16 <baseline> <lean1> <lean_uber> <lean_textfull> <lean_a11y> <lean_menus> <profile_s> <profile_cgu1_abort> <profile_fat> <combined>",
+  "command_note": "Reconstructed from run_matrix.py's usage docstring and n=16 in the raw result arrays; exact argument order was not stored in the JSON.",
+  "description": "H2 startup matrix, headless in-process hook (RUNE_EXPLORER_HEADLESS=1, no window, no GPU; App::headless_runtime + rt.frame until the 87-row listing loads; timings include process start via process_age): 16 runs per variant across 10 variants (warm-up discarded).",
+  "measurement_context": "Headless, no window/GPU; host shared with other workers' cargo/rustc jobs (h2-report.md). CPU min/p50 are the stable columns.",
+  "measured_code_state": {
+    "label": "results-headless",
+    "description": "Scratch crate artifacts/stage3/h2/crate variants per artifacts/stage3/h2/variants/*.toml: baseline, lean1, lean_uber, lean_textfull, lean_a11y, lean_menus, profile_s, profile_cgu1_abort, profile_fat, combined (feature/profile definitions in artifacts/stage3/h2-report.md section 2).",
+    "evidence": "artifacts/stage3/h2-report.md and artifacts/stage3/h2/results-*.json"
+  },
+  "raw_format": "JSON object keyed by variant label; each entry has summary stats plus 'raw' (per-run first_frame_ms; windowed/env) or 'raw' (per-run total_ms; headless).",
+  "machine_metadata_captured_at_import": true,
+  "machine_metadata_note": "Machine metadata was captured at import time (2026-12-18T04:20:31Z), not when the historical run was recorded; the original run predates bench/results and saved no machine metadata.",
+  "git_at_import": {
+    "head": "4ade380e4a815a3c9bba7afc2a248c4570219709",
+    "branch": "feat/rune-file-manager",
+    "dirty": true,
+    "porcelain_count": 7
+  },
+  "build_config_at_import": {
+    "cargo_profile": "release",
+    "cargo_features": null,
+    "cargo_features_inferred_from_path": false,
+    "cargo_toml_profile_release": {
+      "opt-level": 3,
+      "lto": "thin",
+      "codegen-units": 1,
+      "panic": "abort",
+      "build-override": {
+        "opt-level": 0
+      }
+    },
+    "cargo_toml_crate_features": {
+      "bench": [
+        "rune/frame-profile"
+      ]
+    },
+    "rune_dependency": {
+      "git": "https://github.com/anomalyco/rune",
+      "rev": "97bf84654829ef1f25c41700daa033b90bfc7c77",
+      "default_features": false,
+      "features": [
+        "full-runtime",
+        "metal-backend",
+        "virtual-list",
+        "desktop-shell",
+        "text-full",
+        "embedded-fonts",
+        "uber-shaders",
+        "a11y-tree",
+        "accessibility",
+        "macos-standard-menus",
+        "retained-paint",
+        "partial-damage",
+        "cpu-boot"
+      ]
+    }
+  },
+  "machine_at_import": {
+    "model": "Mac16,8",
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 25769803776,
+    "memory_gib": 24.0,
+    "macos": {
+      "product_name": "macOS",
+      "version": "27.2.1",
+      "build": "26B131"
+    },
+    "displays": [
+      {
+        "name": "Color LCD",
+        "connection": "spdisplays_internal",
+        "resolution": "1800 x 1169",
+        "refresh_hz": 120.0,
+        "pixels": "3600 x 2338",
+        "main": true,
+        "online": true
+      },
+      {
+        "name": "LU28R55",
+        "connection": null,
+        "resolution": "2560 x 1440",
+        "refresh_hz": 60.0,
+        "pixels": "5120 x 2880",
+        "main": false,
+        "online": true
+      }
+    ]
+  }
+}

@@ -1,0 +1,39 @@
+[package]
+name = "rune-explorer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Only the Rune subsystems this app uses: no media, image codecs, spellcheck, devtools or
+# Linux/web backends (halves the binary; artifacts/stage3/h2-report.md).
+rune = { git = "https://github.com/anomalyco/rune", rev = "97bf84654829ef1f25c41700daa033b90bfc7c77", default-features = false, features = [
+    "full-runtime",
+    "metal-backend",
+    "virtual-list",
+    "desktop-shell",
+    "text-full",
+    "embedded-fonts",
+    "icons",
+    "uber-shaders",
+    "a11y-tree",
+    "accessibility",
+    "macos-standard-menus",
+    "retained-paint",
+    "partial-damage",
+    "cpu-boot",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.release.build-override]
+opt-level = 0
+
+[features]
+# Rune's tooling (--snap, --tree, --script, --window-script) and per-frame timing logs, for
+# headless checks and scripts/bench-*.sh.
+bench = ["rune/frame-profile"]

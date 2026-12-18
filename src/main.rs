@@ -1,0 +1,18 @@
+mod app;
+mod bench;
+mod file_types;
+mod format;
+mod fs_reader;
+mod history;
+mod listing;
+mod view;
+
+fn main() {
+    // Without Rune's tooling, `--snap`/`--tree`/`--script` are ignored and the app would open a
+    // real window instead of rendering headless. Refuse rather than surprise.
+    if !cfg!(feature = "bench") && std::env::args().skip(1).any(|a| a.starts_with("--")) {
+        eprintln!("rune-explorer: tooling flags need a build with `--features bench`");
+        std::process::exit(2);
+    }
+    bench::install(app::app()).run();
+}

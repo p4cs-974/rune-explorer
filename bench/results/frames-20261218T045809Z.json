@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "benchmark": "frames",
+  "timestamp": "2026-12-18T04:58:09Z",
+  "command": [
+    "scripts/bench-frames.sh"
+  ],
+  "git": {
+    "head": "4ade380e4a815a3c9bba7afc2a248c4570219709",
+    "branch": "feat/rune-file-manager",
+    "dirty": true,
+    "porcelain_count": 10
+  },
+  "build": {
+    "cargo_profile": "release",
+    "cargo_features": [
+      "bench"
+    ],
+    "cargo_features_inferred_from_path": true,
+    "cargo_toml_profile_release": {
+      "opt-level": 3,
+      "lto": "thin",
+      "codegen-units": 1,
+      "panic": "abort",
+      "build-override": {
+        "opt-level": 0
+      }
+    },
+    "cargo_toml_crate_features": {
+      "bench": [
+        "rune/frame-profile"
+      ]
+    },
+    "rune_dependency": {
+      "git": "https://github.com/anomalyco/rune",
+      "rev": "97bf84654829ef1f25c41700daa033b90bfc7c77",
+      "default_features": false,
+      "features": [
+        "full-runtime",
+        "metal-backend",
+        "virtual-list",
+        "desktop-shell",
+        "text-full",
+        "embedded-fonts",
+        "icons",
+        "uber-shaders",
+        "a11y-tree",
+        "accessibility",
+        "macos-standard-menus",
+        "retained-paint",
+        "partial-damage",
+        "cpu-boot"
+      ]
+    },
+    "binary": "target/bench/release/rune-explorer",
+    "binary_bytes": 27805296,
+    "binary_sha256": "4de570f3adcc751071c9f89ad82b64e6d19432b56d7feec1705e22fa5fb5812b",
+    "binary_mtime": "2026-12-18T04:57:13Z"
+  },
+  "machine": {
+    "model": "Mac16,8",
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 25769803776,
+    "memory_gib": 24.0,
+    "macos": {
+      "product_name": "macOS",
+      "version": "27.2.1",
+      "build": "26B131"
+    },
+    "displays": [
+      {
+        "name": "Color LCD",
+        "connection": "spdisplays_internal",
+        "resolution": "1800 x 1169",
+        "refresh_hz": 120.0,
+        "pixels": "3600 x 2338",
+        "main": true,
+        "online": true
+      },
+      {
+        "name": "LU28R55",
+        "connection": null,
+        "resolution": "2560 x 1440",
+        "refresh_hz": 60.0,
+        "pixels": "5120 x 2880",
+        "main": false,
+        "online": true
+      }
+    ]
+  },
+  "binary_command": [
+    "target/bench/release/rune-explorer",
+    "/tmp/rune-explorer-fixture-100k",
+    "--window-script",
+    "scripts/arrow-scroll.json"
+  ],
+  "settings": {
+    "fixture": "/tmp/rune-explorer-fixture-100k",
+    "script": "scripts/arrow-scroll.json",
+    "window_at": "100,100",
+    "launch": "normal (activating)",
+    "env": {
+      "RUNE_EXPLORER_BENCH": "1",
+      "RUNE_EXPLORER_WINDOW_AT": "100,100",
+      "RUNE_EXPLORER_BENCH_INACTIVE": null,
+      "RUNE_FRAME_LOG_PATH": null
+    }
+  },
+  "run": {
+    "app_exit_status": 143,
+    "rune_script_lines": [
+      "rune-script-window main",
+      "rune-script-done 12 12.001"
+    ]
+  },
+  "log": {
+    "file": "frames-20261218T045809Z.jsonl",
+    "bytes": 424812,
+    "sha256": "aabd677b6ab2d44a8856ae10038368cec0d75122320ac633bc6726989cd59973",
+    "format": "JSON Lines, one live-window RUNE_FRAME_LOG frame object per line"
+  },
+  "summary": {
+    "format": "live-window",
+    "format_description": "live-window RUNE_FRAME_LOG (ns; live_log.rs)",
+    "frames": 573,
+    "interval_ms": {
+      "n": 572,
+      "p50": 8.336458,
+      "p95": 33.35175,
+      "p99": 100.345792,
+      "max": 2498.455916,
+      "over_120": 330,
+      "over_60": 104
+    },
+    "cpu_ms": {
+      "n": 573,
+      "p50": 0.501791,
+      "p95": 2.878292,
+      "p99": 5.097167,
+      "max": 10.240792,
+      "over_120": 1,
+      "over_60": 0
+    },
+    "total_ms": {
+      "n": 573,
+      "p50": 0.510083,
+      "p95": 3.352167,
+      "p99": 6.748792,
+      "max": 14.162166,
+      "over_120": 3,
+      "over_60": 0
+    }
+  }
+}
