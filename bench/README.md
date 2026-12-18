@@ -11,6 +11,7 @@ samples, not only summaries.
 |---|---|---|---|
 | Startup | `scripts/bench-startup.sh [N=20] [PATH]` | Process start -> first presented frame and directory loaded (`rune::process_age`, `src/bench.rs`), wall-clock cross-check, and Rune launch marks (`bench marks {json}`) used for the AppKit-vs-ours split. First run is discarded as a warm-up. | Yes (real window) |
 | Frames | `RUNE_EXPLORER_BIN=target/bench/release/rune-explorer scripts/bench-frames.sh [PATH]` | Per-frame interval, CPU, total and stage times during a scripted 12 s arrow/scroll session on the 100k fixture (`RUNE_FRAME_LOG` + `--window-script`; needs Rune `frame-profile`, in this crate `--features bench`). | Yes (real window) |
+| Frames during a copy | `RUNE_EXPLORER_BIN=target/bench/release/rune-explorer scripts/bench-frames-copy.sh` | The same session in a fresh 100k folder while 200,000 small files are copied in from a disk image, dropped on the window with the window script's `drop_files`. Fails if the copy ended before the session did. | Yes (real window) |
 | Sort keys | `scripts/bench-sortkey.sh` | `Listing::push` of 101k shuffled fixture names in the reader's batch sizes, 20 repetitions, three orderings: case-insensitive without packed keys, with packed `u128` keys (v0.0.0), and natural order with packed keys (current). Crate in `bench/sortkey/`, every push recorded. | No |
 | Headless | `scripts/bench-headless.sh` | Runs `cargo test --release -- --ignored --nocapture`: headless 100k streaming/arrow-down/wheel CPU frame times in `src/app.rs` and the `Listing::push` microbench in `src/listing.rs`. No window, no GPU. | No |
 | Frame summary | `python3 scripts/frames-summary.py [--json] <log.jsonl>` | Summarizes any Rune frame log (live-window JSONL, headless JSONL or `--trace` JSONL): n, p50, p95, p99, max and over-8.33/16.7 ms counts. `--json` prints the summary object. | No |
@@ -227,6 +228,18 @@ Numeric samples are unchanged; when copying to `bench/results/`, absolute home p
 - Both apps get the same event stream, but they turn it into motion differently (Finder's
   `NSScrollView` vs our virtual list), so cadence compares what the user sees, not equal work.
 
+**Copying files** (`copy-<what>-<where>`, N=5 plus a first run; `--copy-runs N`).
+- `<what>`: `folder-10k` (one folder holding 10,000 files of 4 KB), `files-10k` (the same files,
+  each selected on its own) or `large` (two files of 1 GB). The contents are random bytes.
+- `<where>`: `same` (an empty folder on the same APFS volume, where both apps can clone) or
+  `volume` (a 4 GB APFS disk image, where every byte is written).
+- The window shows the empty destination, the sources go on the clipboard as file URLs, and ⌘V is
+  posted to the app. The clipboard is put back afterwards.
+- `first_item_ms` and `done_ms` are read from the disk, not from either app: the first item, and
+  all items, present with their source's size and modification time. Polled about every 1 ms.
+- The disk image is a file on the internal SSD, so `volume` times aren't those of a real external
+  drive.
+
 **Raw data.**
 - Every run, including first runs and aborted attempts, is in `runs`, with:
   - its Accessibility times and the probe's poll statistics;
@@ -361,6 +374,57 @@ What it means:
 - `headless-20261218T174435Z` (base) and `headless-20261218T174524Z` (v0.2) are first runs right
   after a release test build (load phase max 13.9 and 27.7 ms); the two reruns of each are 6.7–7.7
   ms.
+
+## v0.3 results (file operations)
+
+Same machine as v0.2, built-in 120 Hz display for frames and the Finder harness. "Base" is v0.2
+(`2741e49`) built from a separate worktree with the same commands; v0.3 is `ac824e6`. `dirty` in the
+files comes from the new results and from changes to the benchmark scripts and this README only.
+Versions were alternated, except in the Finder harness, where base ran first. All of its runs were valid.
+
+| Measure | v0.2 (base) | v0.3 | Raw (base, v0.3) |
+|---|---|---|---|
+| Cold start, signed .app, normal launch, p50 (3 runs of 20 each) | 151.2, 147.5, 144.0 ms | 146.3, 147.0, 152.1 ms | base `startup-20261218T224313Z`, `…224333Z`, `…224351Z`; v0.3 `…224323Z`, `…224342Z`, `…224400Z` |
+| Cold start, signed .app, inactive accessory, p50 (2 runs of 20 each) | 155.8, 144.4 ms | 154.5, 154.9 ms | base `…224409Z`, `…224427Z`; v0.3 `…224418Z`, `…224436Z` |
+| Open a folder in a new process, from outside (`open-warm-100k`, visible p50 / p95) | 211.6 / 223.7 ms | 200.0 / 221.3 ms | `finder-vs-rune-20261218T230806Z`, `finder-vs-rune-20261218T231357Z` |
+| Same, `open-warm-typical` | 207.0 / 221.3 ms | 198.6 / 229.6 ms | same |
+| Navigate into the 100k folder (visible / loaded p50) | 45.2 / 135.3 ms | 43.9 / 136.1 ms | same |
+| Arrow key to frame, p50 / p95, missed (600 presses) | 13.9 / 23.3 ms, 0 | 12.9 / 24.0 ms, 0 | same |
+| Trackpad flick, fps p50 | 134.5 | 137.3 | same |
+| Smooth-scroll mouse (phaseless continuous), fps p50 | 98.9 | 100.9 | same |
+| Headless arrow-down / wheel frame, p50 (2 reruns) | 0.30, 0.31 / 0.15, 0.17 ms | 0.33, 0.33 / 0.19, 0.19 ms | base `headless-20261218T225030Z`, `…225038Z`; v0.3 `…225032Z`, `…225040Z` |
+| Real-window frame CPU, 100k, p50 / p99 / max (2 runs) | 0.43 / 3.86 / 14.66, 0.65 / 5.74 / 15.54 ms | 0.91 / 4.26 / 8.76, 0.82 / 5.42 / 8.11 ms | base `frames-20261218T224637Z`, `…224740Z`; v0.3 `…224651Z`, `…224753Z` |
+| Same, while 200,000 files are copied in (2 runs) | — | 0.28 / 5.52 / 15.51, 0.27 / 1.76 / 15.21 ms | `frames-20261218T224719Z`, `…224822Z` |
+
+Copying, v0.3 against Finder (p50; the measured runs, without the first):
+
+| Case | Finder | Rune Explorer | Runs | Raw |
+|---|---|---|---|---|
+| A folder of 10,000 files, same volume | 2,509 ms | 243 ms | 5 | `finder-vs-rune-20261218T231947Z` |
+| A folder of 10,000 files, another volume | 1,488 ms | 1,769 ms | 5 | same |
+| Two 1 GB files, same volume | 98 ms | 93 ms | 5 | same |
+| Two 1 GB files, another volume | 1,655 ms | 1,557 ms | 5 | same |
+| 10,000 selected files, same volume | 43.8 s | 9.1 s | 3 | `finder-vs-rune-20261218T232331Z` |
+| 10,000 selected files, another volume | 76.9 s | 10.2 s | 3 | same |
+
+What it means:
+
+- **No meaningful regression.** Startup is level with v0.2 and about 150 ms, so the "under 150 ms"
+  target is met in some rounds and missed in others. One inactive v0.2 round was 10 ms faster than
+  the rest. Headless frames cost 0.03–0.04 ms more at p50, in both reruns: real, and far below a
+  frame's 8.33 ms.
+- **Scrolling during a copy.** In the 3 s scroll, frame intervals were 8.33 ms at p50 and at most
+  8.38 ms at p99, with 3 of 715 over 12.5 ms. The 15 ms frame is the window's first. Between 53,000
+  and 58,000 of the 200,000 files had been copied when each session ended.
+- **A folder on the same volume** is cloned in one call, which is where the 10x comes from.
+- **A folder to another volume is 19 % slower than Finder.** Not looked into yet.
+- **Selected files.** About 8 s of ours passes before the first file is placed: macOS hands over the
+  system clipboard one entry at a time, at about 0.8 ms each (sampled in
+  `-[NSPasteboardItem stringForType:]` on Rune's clipboard thread). The main thread is idle
+  meanwhile, but nothing on screen says a paste has begun. Copying the files themselves takes 1–2 s.
+  Dragging doesn't use this clipboard and wasn't measured.
+- `headless-20261218T224843Z` (base) and `headless-20261218T224935Z` (v0.3) are first runs right
+  after a build.
 
 ## Historical data (imported from `artifacts/stage3/`)
 

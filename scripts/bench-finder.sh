@@ -77,12 +77,14 @@ SPACEMAN = "/Applications/Spaceman.app/Contents/MacOS/spaceman"
 
 
 def tiler_running():
-    """Spaceman tiles new windows unless paused (its agent keeps running while paused)."""
+    """Spaceman tiles new windows while its agent runs, unless paused."""
     if not os.path.exists(SPACEMAN):
         return False
-    out = subprocess.run([SPACEMAN, "ctl", "status"], capture_output=True, text=True, timeout=10).stdout
+    status = subprocess.run([SPACEMAN, "ctl", "status"], capture_output=True, text=True, timeout=10)
+    if "not running" in status.stderr + status.stdout:
+        return False
     try:
-        return json.loads(out).get("mode") != "paused"
+        return json.loads(status.stdout).get("mode") != "paused"
     except json.JSONDecodeError:
         return True
 

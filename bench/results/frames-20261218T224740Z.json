@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "benchmark": "frames",
+  "timestamp": "2026-12-18T22:47:40Z",
+  "command": [
+    "scripts/bench-frames.sh"
+  ],
+  "git": {
+    "head": "ac824e68e8b4aa94a67f9006d8fb92d3ed1fee4b",
+    "branch": "feat/v0.3",
+    "dirty": true,
+    "porcelain_count": 31
+  },
+  "build": {
+    "cargo_profile": "release",
+    "cargo_features": null,
+    "cargo_features_inferred_from_path": false,
+    "cargo_toml_profile_release": {
+      "opt-level": 3,
+      "lto": "thin",
+      "codegen-units": 1,
+      "panic": "abort",
+      "build-override": {
+        "opt-level": 0
+      }
+    },
+    "cargo_toml_crate_features": {
+      "bench": [
+        "rune/frame-profile"
+      ]
+    },
+    "rune_dependency": {
+      "git": "https://github.com/anomalyco/rune",
+      "rev": "97bf84654829ef1f25c41700daa033b90bfc7c77",
+      "default_features": false,
+      "features": [
+        "full-runtime",
+        "metal-backend",
+        "virtual-list",
+        "desktop-shell",
+        "text-full",
+        "embedded-fonts",
+        "icons",
+        "uber-shaders",
+        "a11y-tree",
+        "accessibility",
+        "macos-standard-menus",
+        "retained-paint",
+        "partial-damage",
+        "cpu-boot",
+        "text-edit",
+        "json",
+        "png",
+        "jpeg",
+        "gif",
+        "webp",
+        "bmp",
+        "ico",
+        "pdf-preview",
+        "media",
+        "macos-media"
+      ]
+    },
+    "binary": "target/ab/bench-v0.2/release/rune-explorer",
+    "binary_bytes": 35006048,
+    "binary_sha256": "d7fc58f5d74c80bf88fe3ff9385d90ccabb96af5208e2593e8fd0b46af0cfef1",
+    "binary_mtime": "2026-12-18T22:34:49Z"
+  },
+  "machine": {
+    "model": "Mac16,8",
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 25769803776,
+    "memory_gib": 24.0,
+    "macos": {
+      "product_name": "macOS",
+      "version": "27.2.1",
+      "build": "26B131"
+    },
+    "displays": [
+      {
+        "name": "Color LCD",
+        "connection": "spdisplays_internal",
+        "resolution": "1800 x 1169",
+        "refresh_hz": 120.0,
+        "pixels": "3600 x 2338",
+        "main": true,
+        "online": true
+      },
+      {
+        "name": "LU28R55",
+        "connection": null,
+        "resolution": "2560 x 1440",
+        "refresh_hz": 60.0,
+        "pixels": "5120 x 2880",
+        "main": false,
+        "online": true
+      }
+    ]
+  },
+  "binary_command": [
+    "target/ab/bench-v0.2/release/rune-explorer",
+    "/tmp/rune-explorer-fixture-100k",
+    "--window-script",
+    "scripts/arrow-scroll.json"
+  ],
+  "settings": {
+    "fixture": "/tmp/rune-explorer-fixture-100k",
+    "script": "scripts/arrow-scroll.json",
+    "window_at": "100,100",
+    "launch": "normal (activating)",
+    "env": {
+      "RUNE_EXPLORER_BENCH": "1",
+      "RUNE_EXPLORER_WINDOW_AT": "100,100",
+      "RUNE_EXPLORER_WINDOW_SIZE": "960,620",
+      "RUNE_EXPLORER_BENCH_INACTIVE": null,
+      "RUNE_FRAME_LOG_PATH": null
+    }
+  },
+  "run": {
+    "app_exit_status": 143,
+    "rune_script_lines": [
+      "rune-script-window main",
+      "rune-script-done 12 12.000"
+    ]
+  },
+  "log": {
+    "file": "frames-20261218T224740Z.jsonl",
+    "bytes": 417833,
+    "sha256": "8cb0daf5e2b8027500698157a21e03896b06b7142d31cb5e8a32e8bf96409fe4",
+    "format": "JSON Lines, one live-window RUNE_FRAME_LOG frame object per line"
+  },
+  "summary": {
+    "format": "live-window",
+    "format_description": "live-window RUNE_FRAME_LOG (ns; live_log.rs)",
+    "frames": 558,
+    "interval_ms": {
+      "n": 557,
+      "p50": 8.33775,
+      "p95": 33.408041,
+      "p99": 71.024583,
+      "max": 2847.160583,
+      "over_120": 343,
+      "over_60": 107
+    },
+    "cpu_ms": {
+      "n": 558,
+      "p50": 0.645666,
+      "p95": 2.998959,
+      "p99": 5.738959,
+      "max": 15.535667,
+      "over_120": 1,
+      "over_60": 0
+    },
+    "total_ms": {
+      "n": 558,
+      "p50": 0.782125,
+      "p95": 3.140625,
+      "p99": 7.279417,
+      "max": 33.290458,
+      "over_120": 4,
+      "over_60": 1
+    }
+  }
+}
