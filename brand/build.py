@@ -91,8 +91,8 @@ def social_preview(mac, out):
     draw = ImageDraw.Draw(img)
     neue = "/System/Library/Fonts/HelveticaNeue.ttc"
     title = ImageFont.truetype(neue, 100, index=10)
-    label = ImageFont.truetype(neue, 22, index=10)
-    gray = (160, 160, 160)
+    label = ImageFont.truetype(str(SITE / "OpenMono-Regular.woff2"), 28)
+    gray = (170, 170, 170)
 
     def centered(text, baseline, font, tracking, fill):
         gap = tracking * font.size
@@ -103,8 +103,7 @@ def social_preview(mac, out):
             x += font.getlength(ch) + gap
 
     centered("Rune Explorer", 438, title, -0.045, "white")
-    draw.line((340, 486, 940, 486), fill=gray)
-    centered("FILE MANAGER FOR MACOS", 535, label, 0.14, gray)
+    draw.text((w // 2, 504), "A file manager for macOS.", font=label, fill=gray, anchor="ms")
     img.save(out)
 
 
