@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template for Rune Explorer.app/Contents/PlugIns/FinderExtension.appex; scripts/bundle.sh
+  substitutes @VERSION@ from Cargo.toml.
+
+  NSExtensionPrincipalClass is module-qualified: swiftc compiles FinderExtension.swift with
+  -module-name FinderExtension, matching Apple's $(PRODUCT_MODULE_NAME).FinderSync template.
+  CFBundlePackageType is XPC! for app extensions.
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Rune Explorer Finder Extension</string>
+	<key>CFBundleExecutable</key>
+	<string>FinderExtension</string>
+	<key>CFBundleIdentifier</key>
+	<string>br.com.p4cs.RuneExplorer.FinderExtension</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>FinderExtension</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionAttributes</key>
+		<dict/>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.FinderSync</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>FinderExtension.FinderSync</string>
+	</dict>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+</dict>
+</plist>

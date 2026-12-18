@@ -38,6 +38,14 @@ up the change when they restart. It needs the bundled app (`scripts/bundle.sh --
 declares the bundle id `br.com.p4cs.RuneExplorer`. Folder double-clicks in Finder are not taken
 over (see `docs/adr/0002-*`).
 
+**Finder Extension.** The bundled app embeds a Finder Sync extension (built and signed by
+`scripts/bundle.sh`) that adds *Open in Rune Explorer* for a single folder and *Reveal in Rune
+Explorer* for a file to Finder's right-click menu. It must be enabled once by hand: System
+Settings → General → Login Items & Extensions → Extensions → By App → Rune Explorer, or By
+Category → File Providers (exact wording to be confirmed by the owner). Check it with
+`pluginkit -m -v -i br.com.p4cs.RuneExplorer.FinderExtension` (a leading `+` means enabled). It
+covers only the startup volume (`/`); external volumes under `/Volumes` are not covered.
+
 **Signing.** `scripts/bundle.sh` signs with one persistent self-signed certificate, *Rune
 Explorer Local Signing*, so the code identity (and with it Accessibility and other privacy grants)
 survives rebuilds. `scripts/signing-identity.sh` creates it once in a dedicated keychain,

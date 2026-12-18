@@ -66,6 +66,12 @@ if [ -z "$VERSION" ]; then
   exit 1
 fi
 
+swiftc_path="$(command -v swiftc || true)"
+if [ -z "$swiftc_path" ]; then
+  echo "bundle.sh: swiftc not found; install Xcode Command Line Tools" >&2
+  exit 1
+fi
+
 cargo build --release
 
 rm -rf "$APP"
@@ -77,21 +83,45 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp brand/dist/macos/AppIcon-Split.icns "$APP/Contents/Resources/AppIcon.icns"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
+# Embedded Finder Sync extension; intermediates/caches stay under the target dir.
+APPEX="$APP/Contents/PlugIns/FinderExtension.appex"
+SWIFT_WORK="$TARGET_DIR/finder-extension"
+mkdir -p "$APPEX/Contents/MacOS" "$SWIFT_WORK/module-cache"
+swiftc packaging/finder-extension/FinderExtension.swift \
+  -o "$APPEX/Contents/MacOS/FinderExtension" \
+  -module-name FinderExtension \
+  -parse-as-library -emit-executable -application-extension -O \
+  -module-cache-path "$SWIFT_WORK/module-cache" \
+  -target "$(uname -m)-apple-macosx13.0" \
+  -framework AppKit -framework FinderSync \
+  -Xlinker -e -Xlinker _NSExtensionMain
+chmod 755 "$APPEX/Contents/MacOS/FinderExtension"
+sed "s/@VERSION@/$VERSION/g" packaging/finder-extension/Info.plist > "$APPEX/Contents/Info.plist"
+plutil -lint "$APPEX/Contents/Info.plist" >/dev/null
+
 PW="$(tr -d '\r\n' < "$PASSWORD_FILE")"
 security unlock-keychain -p "$PW" "$KEYCHAIN"
 
 REQUIREMENT="=designated => identifier \"$BUNDLE_ID\" and certificate leaf = H\"$SHA1\""
+APPEX_BUNDLE_ID="$BUNDLE_ID.FinderExtension"
+APPEX_REQUIREMENT="=designated => identifier \"$APPEX_BUNDLE_ID\" and certificate leaf = H\"$SHA1\""
 
 # Signs by the certificate's SHA-1, so no other certificate with the same name can be picked.
-sign_app() {
+sign_bundle() {
+  local path="$1" identifier="$2" requirement="$3" entitlements="${4:-}"
+  local args=(--force --sign "$SHA1" --keychain "$KEYCHAIN"
+              --identifier "$identifier" --requirements "$requirement" --timestamp=none)
+  if [ -n "$entitlements" ]; then
+    args+=(--entitlements "$entitlements")
+  fi
+
   local err
-  err="$(codesign --force --sign "$SHA1" --keychain "$KEYCHAIN" \
-      --identifier "$BUNDLE_ID" --requirements "$REQUIREMENT" --timestamp=none "$APP" 2>&1)" \
-    && return 0
+  err="$(codesign "${args[@]}" "$path" 2>&1)" && return 0
 
   # Some hosts cannot find the identity with --keychain alone: add the dedicated keychain to
   # the user search list just for this codesign call, then restore the previous list.
   local line
+  SAVED_SEARCH=()
   while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line#\"}"
@@ -106,8 +136,7 @@ sign_app() {
   else
     security list-keychains -d user -s "$KEYCHAIN" >/dev/null
   fi
-  if ! codesign --force --sign "$SHA1" \
-      --identifier "$BUNDLE_ID" --requirements "$REQUIREMENT" --timestamp=none "$APP"; then
+  if ! codesign "${args[@]}" "$path"; then
     printf '%s\n' "$err" >&2
     return 1
   fi
@@ -115,9 +144,13 @@ sign_app() {
   return 0
 }
 
-sign_app
+# The nested extension is signed first, then the app (no --deep for signing).
+sign_bundle "$APPEX" "$APPEX_BUNDLE_ID" "$APPEX_REQUIREMENT" \
+  packaging/finder-extension/FinderExtension.entitlements
+sign_bundle "$APP" "$BUNDLE_ID" "$REQUIREMENT"
 
-codesign --verify --strict "$APP"
+codesign --verify --strict --deep "$APP"
+codesign -d --entitlements - "$APPEX" 2>&1
 codesign -d -r- "$APP" 2>&1
 
 if [ "$INSTALL" = 1 ]; then
