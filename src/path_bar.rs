@@ -87,8 +87,8 @@ fn hex_val(byte: u8) -> Option<u8> {
 }
 
 /// Folds `.` and `..` without touching the filesystem; `..` at the root stays at the root.
-/// `path` is absolute (Locations and $HOME are).
-fn fold(path: &Path) -> PathBuf {
+/// `path` is absolute (Locations, $HOME and reveal requests are).
+pub fn fold(path: &Path) -> PathBuf {
     let mut out = PathBuf::from("/");
     for component in path.components() {
         match component {

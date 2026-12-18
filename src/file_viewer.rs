@@ -1,7 +1,7 @@
 //! The Default File Viewer role (ADR 0002): reveal requests that other apps send ("Show in
 //! Finder") and the commands that take the role from Finder and give it back.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// The bundle id the `.app` is signed with and `NSFileViewer` names.
 pub const BUNDLE_ID: &str = "br.com.p4cs.RuneExplorer";
@@ -10,7 +10,7 @@ pub const BUNDLE_ID: &str = "br.com.p4cs.RuneExplorer";
 /// The root has no parent and reveals as itself with nothing selected. Lexical only: `path`
 /// keeps its spelling (a Location goes through symlinks, it is never resolved).
 pub fn reveal_target(path: &Path) -> (PathBuf, Option<String>) {
-    let folded = fold(path);
+    let folded = crate::path_bar::fold(path);
     match (folded.parent(), folded.file_name()) {
         (Some(folder), Some(name)) => (
             folder.to_path_buf(),
@@ -20,41 +20,7 @@ pub fn reveal_target(path: &Path) -> (PathBuf, Option<String>) {
     }
 }
 
-/// Drops `.` components, resolves `..` against preceding names, and removes trailing slashes,
-/// without touching the filesystem.
-fn fold(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    let mut names = 0usize;
-    for component in path.components() {
-        match component {
-            Component::Prefix(_) => out.push(component.as_os_str()),
-            Component::RootDir => {
-                out.push(component.as_os_str());
-                names = 0;
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if names > 0 {
-                    out.pop();
-                    names -= 1;
-                } else if !out.has_root() {
-                    out.push(component.as_os_str());
-                }
-            }
-            Component::Normal(name) => {
-                out.push(name);
-                names += 1;
-            }
-        }
-    }
-    if out.as_os_str().is_empty() {
-        out.push(".");
-    }
-    out
-}
-
 /// The arguments `set_default` passes to `/usr/bin/defaults`.
-#[allow(dead_code)]
 fn defaults_args(on: bool) -> Vec<&'static str> {
     if on {
         vec!["write", "-g", "NSFileViewer", "-string", BUNDLE_ID]
@@ -90,7 +56,6 @@ pub fn set_default(on: bool, done: impl FnOnce(Result<(), String>) + Send + 'sta
     });
 }
 
-#[allow(dead_code)]
 fn is_missing_key(stderr: &str) -> bool {
     let text = stderr.to_ascii_lowercase();
     text.contains("does not exist")
@@ -144,11 +109,6 @@ mod tests {
             reveal_target(Path::new("/a/b/..")),
             (p("/"), Some("a".into()))
         );
-        assert_eq!(
-            reveal_target(Path::new("a/b/../c")),
-            (p("a"), Some("c".into()))
-        );
-        assert_eq!(reveal_target(Path::new("a/..")), (p("."), None));
     }
 
     #[test]
