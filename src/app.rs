@@ -4,10 +4,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
-use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx, Waker};
+use rune::{AppSpec, Key, KeyEvent, QuitResponse, TextEdit, Tx, Waker};
 
 use crate::actions::Action;
+use crate::file_ops::FileOps;
 use crate::file_viewer::{self, Request};
 use crate::listing::{Column, Sort};
 use crate::palette::Palette;
@@ -32,6 +34,8 @@ pub struct State {
     pub prefs: Saved,
     pub preview: Preview,
     pub overlay: Overlay,
+    /// The Operation Queue, the Undo History and the dialogs and name field they use.
+    pub ops: FileOps,
     /// A one-line status message in the titlebar ("Copied path"), cleared on navigation.
     pub notice: Option<String>,
     settings: Settings,
@@ -63,6 +67,7 @@ fn state_at(path: PathBuf, settings: Settings) -> State {
         preview: Preview::default(),
         prefs,
         overlay: Overlay::None,
+        ops: FileOps::new(no_wake.clone()),
         notice: None,
         settings,
         wake: no_wake,
@@ -159,6 +164,7 @@ impl State {
     }
 
     fn after_switch(&mut self, tx: &mut Tx) {
+        self.commit_rename(tx);
         self.close_overlay(tx);
         self.notice = None;
         tx.instant();
@@ -171,6 +177,7 @@ impl State {
 
     /// Runs a navigation on the Focused Pane: clears the notice and retitles the window.
     fn in_pane(&mut self, tx: &mut Tx, go: impl FnOnce(&mut Pane, &mut Tx)) {
+        self.commit_rename(tx);
         self.notice = None;
         go(self.pane_mut(), tx);
         self.retitle(tx);
@@ -208,14 +215,36 @@ impl State {
         self.pane_mut().select(name);
     }
 
+    /// ⌘-click: adds item `name` of Pane `id` to the selection, or takes it out.
+    pub fn toggle_in(&mut self, id: PaneId, name: &str, tx: &mut Tx) {
+        self.focus_pane(id, tx);
+        self.pane_mut().listing.toggle_name(name);
+    }
+
+    /// ⇧-click: selects from the last selected item to `name`.
+    pub fn extend_in(&mut self, id: PaneId, name: &str, tx: &mut Tx) {
+        self.focus_pane(id, tx);
+        let listing = &mut self.pane_mut().listing;
+        if let Some(row) = listing.row_of(name) {
+            listing.extend_to_row(row);
+        }
+    }
+
     pub fn select(&mut self, name: &str) {
         self.pane_mut().select(name);
     }
 
     pub fn copy_path(&mut self, tx: &mut Tx) {
-        let path = self.pane().selected_path();
-        tx.copy(path.to_string_lossy().into_owned());
-        self.notice = Some(format!("Copied {}", path.display()));
+        let mut paths = self.pane().selected_items();
+        if paths.is_empty() {
+            paths.push(self.location().to_path_buf());
+        }
+        self.notice = Some(match paths.as_slice() {
+            [path] => format!("Copied {}", path.display()),
+            many => format!("Copied {} paths", many.len()),
+        });
+        let lines: Vec<_> = paths.iter().map(|p| p.to_string_lossy()).collect();
+        tx.copy(lines.join("\n"));
     }
 
     pub fn toggle_hidden(&mut self, tx: &mut Tx) {
@@ -365,6 +394,7 @@ fn init() -> State {
 fn setup(s: &mut State, wake: Waker) {
     s.wake = wake.clone();
     s.preview.set_waker(wake.clone());
+    s.ops.set_waker(wake.clone());
     let path = s.location().to_path_buf();
     let mut pane = Pane::new(path, &s.prefs, wake);
     pane.start_load();
@@ -388,6 +418,7 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         s.notice = Some(notice);
         changed = true;
     }
+    changed |= s.poll_ops(tx);
     let target = s.prefs.preview.then(|| s.pane().selected_item()).flatten();
     s.preview.follow(target.as_deref());
     changed |= s.preview.poll();
@@ -412,7 +443,17 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
     // A file list snaps to its new state: no row slides or springs on keys (Rune animates
     // `on_key` commits by default, which overlapped old and new rows mid-flight).
     tx.instant();
+    if s.prompting() {
+        // A dialog takes its own keys; nothing behind it hears the rest (⌘Q still quits).
+        return Action::for_key(k).is_some() || !k.mods.cmd;
+    }
     if let Some(action) = Action::for_key(k) {
+        if s.ops.rename.is_some() {
+            if action.changes_files() {
+                return true;
+            }
+            s.commit_rename(tx);
+        }
         if action != Action::CommandPalette {
             s.close_overlay(tx);
         }
@@ -423,6 +464,13 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
         // The overlay's field has its own keys; one that lost focus still closes on Escape.
         if k.key == Key::Escape {
             s.close_overlay(tx);
+            return true;
+        }
+        return false;
+    }
+    if s.ops.rename.is_some() {
+        if k.key == Key::Escape {
+            s.cancel_rename(tx);
             return true;
         }
         return false;
@@ -467,12 +515,29 @@ pub fn app() -> rune::App<State> {
         })
         .keep_running()
         .on_open_files(on_open_files)
+        .on_quit_request(|s, _| {
+            if s.may_quit() {
+                QuitResponse::Quit
+            } else {
+                QuitResponse::Defer
+            }
+        })
+        .on_quit_cleanup(QUIT_CLEANUP, |s, cleanup, _| {
+            let stopped = s.stop_for_quit();
+            std::thread::spawn(move || {
+                stopped();
+                cleanup.finish();
+            });
+        })
         .on_open_url(on_open_url);
     for item in crate::actions::menu_items() {
         app = app.menu_item(item);
     }
     app
 }
+
+/// How long quitting waits for stopped operations to remove their half-made copies.
+const QUIT_CLEANUP: Duration = Duration::from_secs(5);
 
 fn spec() -> AppSpec<State> {
     AppSpec {
@@ -531,7 +596,7 @@ mod tests {
     use rune::{Env, Key, Mods, Runtime};
     use std::fs;
     use std::thread;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     #[test]
     fn navigates_lists_three_rows_and_down_moves_selection() {

@@ -1,6 +1,7 @@
 mod actions;
 mod app;
 mod bench;
+mod file_ops;
 mod file_types;
 mod file_viewer;
 mod format;

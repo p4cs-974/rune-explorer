@@ -4,11 +4,12 @@ use std::borrow::Cow;
 
 use rune::tok::{Theme, radius, type_};
 use rune::{
-    Align, Color, Cursor, Drag, El, GrowthSpec, Icon, Phase, ScrollSpec, Tx, col, el, icon, row,
-    text,
+    Align, Color, Cursor, Drag, DragItem, El, GrowthSpec, Icon, Key, KeyEvent, Mods, Phase,
+    ScrollSpec, Tx, col, el, icon, row, text, text_input,
 };
 
 use crate::app::State;
+use crate::file_ops::{RENAME_FIELD, Rename};
 use crate::format;
 use crate::fs_reader::Kind;
 use crate::listing::{Column, Sort};
@@ -202,13 +203,17 @@ fn row_key(s: &State, id: PaneId, i: usize) -> Cow<'_, str> {
 fn row_el(s: &State, pane: &Pane, i: usize, t: Theme, accent: Color, dark: bool) -> El {
     let e = pane.listing.get(i);
     let id = pane.id;
-    let selected = pane.listing.selected() == Some(&*e.name);
+    let selected = pane.listing.is_selected(&e.name);
+    let dropping = e.kind.is_folder()
+        && matches!(&s.ops.drop_over, Some((p, Some(n))) if *p == id && **n == *e.name);
     let (fg, fg2) = if selected {
         (Color::WHITE, Color::WHITE)
     } else {
         (t.text, t.text_secondary)
     };
     let press_name = e.name.clone();
+    let (toggle_name, extend_name) = (e.name.clone(), e.name.clone());
+    let (drag_name, start_name) = (e.name.clone(), e.name.clone());
     let open_name = e.name.clone();
     let size_text = if e.kind.is_folder() {
         "--".to_string()
@@ -222,68 +227,149 @@ fn row_el(s: &State, pane: &Pane, i: usize, t: Theme, accent: Color, dark: bool)
     };
     let w = s.prefs.widths;
 
+    let name = match s.ops.renaming(id, &e.name) {
+        Some(rename) => name_field(rename, t),
+        None => text(&*e.name)
+            .font(type_::TITLE)
+            .color(fg)
+            .grow(1.0)
+            .min_w(NAME_MIN_W)
+            .truncate(),
+    };
+
     // The row spans the panel; the visible pill is inset so selection reads as a rounded chip.
-    row().w_full().h(ROW_H).px(6.0).child(
-        row()
-            .w_full()
-            .h_full()
-            .px(10.0)
-            .gap(10.0)
-            .center_y()
-            .radius(radius::SM)
-            .fill(if selected { accent } else { Color::TRANSPARENT })
-            .hover(if selected { accent } else { t.hover })
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                tx.instant();
-                s.select_in(id, &press_name, tx)
-            })
-            .on_double_press(move |s: &mut State, tx: &mut Tx| s.open_in(id, &open_name, tx))
-            .child(icon(&e.ty.glyph.icon, 16.0).color(if selected {
-                Color::WHITE
-            } else {
-                e.ty.glyph.tint(dark)
-            }))
-            .child(
-                text(&*e.name)
-                    .font(type_::TITLE)
-                    .color(fg)
-                    .grow(1.0)
-                    .min_w(NAME_MIN_W)
-                    .truncate(),
-            )
-            .child(
-                text(kind_text)
-                    .key("kind")
-                    .font(type_::BODY)
-                    .color(fg2)
-                    .w(w.kind)
-                    .shrink_by(give(Column::Kind))
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                text(size_text)
-                    .key("size")
-                    .font(num_font)
-                    .color(fg2)
-                    .w(w.size)
-                    .shrink_by(give(Column::Size))
-                    .min_w(0.0)
-                    .align(Align::End)
-                    .truncate(),
-            )
-            .child(
-                text(format::date(e.modified, &pane.today))
-                    .key("modified")
-                    .font(num_font)
-                    .color(fg2)
-                    .w(w.modified)
-                    .shrink_by(give(Column::Modified))
-                    .min_w(0.0)
-                    .align(Align::End)
-                    .truncate(),
-            ),
-    )
+    let mut pill = row()
+        .w_full()
+        .h_full()
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(if selected { accent } else { Color::TRANSPARENT })
+        .hover(if selected { accent } else { t.hover })
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.select_in(id, &press_name, tx)
+        })
+        .on_press_with(Mods::CMD, move |s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.toggle_in(id, &toggle_name, tx)
+        })
+        .on_press_with(Mods::SHIFT, move |s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.extend_in(id, &extend_name, tx)
+        })
+        .on_double_press(move |s: &mut State, tx: &mut Tx| s.open_in(id, &open_name, tx))
+        .drag_out(move |s: &State| {
+            let files = s.dragged_from(id, &drag_name);
+            let item = files.iter().fold(DragItem::new(), |item, f| item.file(f));
+            (!files.is_empty()).then(|| item.within_app())
+        })
+        .on_drag_start(move |s: &mut State, tx: &mut Tx| {
+            let selected = |p: &Pane| p.listing.is_selected(&start_name);
+            if !s.tabs.pane(id).is_some_and(selected) {
+                s.select_in(id, &start_name, tx);
+            }
+        })
+        .child(icon(&e.ty.glyph.icon, 16.0).color(if selected {
+            Color::WHITE
+        } else {
+            e.ty.glyph.tint(dark)
+        }))
+        .child(name)
+        .child(
+            text(kind_text)
+                .key("kind")
+                .font(type_::BODY)
+                .color(fg2)
+                .w(w.kind)
+                .shrink_by(give(Column::Kind))
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(size_text)
+                .key("size")
+                .font(num_font)
+                .color(fg2)
+                .w(w.size)
+                .shrink_by(give(Column::Size))
+                .min_w(0.0)
+                .align(Align::End)
+                .truncate(),
+        )
+        .child(
+            text(format::date(e.modified, &pane.today))
+                .key("modified")
+                .font(num_font)
+                .color(fg2)
+                .w(w.modified)
+                .shrink_by(give(Column::Modified))
+                .min_w(0.0)
+                .align(Align::End)
+                .truncate(),
+        );
+    if s.ops.is_cut(pane.location(), &e.name) {
+        pill = pill.opacity(0.5);
+    }
+    if dropping {
+        pill = pill.border(2.0, accent);
+    }
+    if e.kind.is_folder() {
+        let (into, over_name) = (e.name.clone(), e.name.clone());
+        pill = pill
+            .on_drop_files(move |s: &mut State, files, _| s.drop_files(id, Some(&into), files))
+            .on_drop_hover(move |s: &mut State, over, _| s.hover_drop(id, Some(&over_name), over));
+    }
+    row().w_full().h(ROW_H).px(6.0).child(pill)
+}
+
+/// Outline of a name field whose name was refused.
+const REFUSED: u32 = 0xE5484D;
+
+/// The name as a text field (Rename), with why a name was refused beside it.
+fn name_field(rename: &Rename, t: Theme) -> El {
+    let outline = if rename.refused.is_some() { Color::srgb(REFUSED) } else { t.card_border };
+    let field = text_input(&rename.edit, type_::TITLE.lh(22.0))
+        .key(RENAME_FIELD)
+        .label("Name")
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .h(24.0)
+        .px(4.0)
+        .radius(radius::SM)
+        .fill(t.card)
+        .border(1.0, outline)
+        .color(t.text)
+        .on_edit_opt(|s: &mut State| s.ops.rename.as_mut().map(|r| &mut r.edit))
+        .on_submit(|s: &mut State, tx: &mut Tx| s.commit_rename(tx))
+        .on_input_key(|s: &mut State, k: &KeyEvent, tx: &mut Tx| {
+            let cancel = k.key == Key::Escape;
+            if cancel {
+                s.cancel_rename(tx);
+            }
+            cancel
+        })
+        .on_focus_change(|s: &mut State, focused: bool, tx: &mut Tx| {
+            if !focused {
+                s.commit_rename(tx);
+            }
+        });
+    let why = rename.refused.as_deref().map(|why| {
+        text(why)
+            .key("rename-refused")
+            .font(type_::BODY)
+            .color(Color::WHITE)
+            .truncate()
+    });
+    row()
+        .grow(1.0)
+        .min_w(NAME_MIN_W)
+        .gap(8.0)
+        .center_y()
+        .child(field)
+        .children(why)
 }
 
 #[cfg(test)]

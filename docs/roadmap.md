@@ -32,7 +32,8 @@ Browse folders from the home directory, back and forward, parent folder, a path 
 ### v0.3: File operations
 
 - A queue for operations, conflict handling, cut and paste, undo.
-- Drag files out to other apps' Open and Save windows, and copy a file's path.
+- Drag files out to other apps, their Open and Save windows included, and copy a file's path. Files dropped on Rune Explorer are always copied.
+- ⇧↩ renames, since Return opens.
 - Two ways to delete: ⌫ moves items to the Trash; ⌘⌫ deletes them outright, after a confirmation. This is a deliberate break from Finder, where ⌘⌫ moves to the Trash. The confirmation has a "Don't ask again" option, and a setting turns it back on.
 - Undo (⌘Z) and redo (⇧⌘Z) cover every file operation since the app opened, across all its windows, with no step limit, and are cleared on quit:
   - Rename, move and new folder are reversed; a copy is moved to the Trash.

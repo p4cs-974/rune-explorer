@@ -30,6 +30,32 @@ _Avoid_: active pane, current view
 A fixed, collapsible side panel, one per window, that shows the Focused Pane's selected item's contents or metadata.
 _Avoid_: Quick Look, preview popup, inspector
 
+### File operations
+
+**Operation**:
+One thing the user asked to happen to files: a copy, move, rename, new folder, duplicate, move to the Trash or delete, of however many items. It finishes, fails or is cancelled as one.
+_Avoid_: task, transfer, action (an Action is any command in the palette)
+
+**Operation Queue**:
+Every Operation running now, each on its own, so one that waits for an answer holds up only itself. One per app, shared by all its windows.
+_Avoid_: transfer manager, job list
+
+**Operations Strip**:
+The lines along the bottom of the window, one per Operation that has run a while or waits for an answer, each with its progress and a way to stop it.
+_Avoid_: progress window, activity panel
+
+**Name Clash**:
+An Operation bringing an item into a folder that already holds that name. The answers are Keep Both, Replace, Skip and, for two folders, Merge.
+_Avoid_: conflict, collision, duplicate
+
+**Delete Outright**:
+Removing items without the Trash, for good. Never shortened to "delete" where Move to Trash could be meant.
+_Avoid_: permanent delete, hard delete
+
+**Undo History**:
+Every Operation since the app opened, in order, with what each changed on disk. One per app, shared by all its windows, gone when it quits.
+_Avoid_: undo stack, journal
+
 ### Search
 
 **Blood Tools**:

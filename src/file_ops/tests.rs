@@ -1,0 +1,388 @@
+//! The commands end to end in a headless window: keys in, files on disk and text on screen out.
+//! Everything happens in a fixture folder under /tmp; what a test puts in the Trash, it takes
+//! back out or removes.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rune::{Key, KeyEvent, Mods, Runtime};
+
+use crate::app::{State, test_runtime, wait_loaded};
+use crate::ops::Step;
+
+struct Window {
+    rt: Runtime<State>,
+    root: PathBuf,
+}
+
+const CMD: Mods = mods(true, false, false);
+const SHIFT: Mods = mods(false, true, false);
+const SHIFT_CMD: Mods = mods(true, true, false);
+const ALT_CMD: Mods = mods(true, false, true);
+
+const fn mods(cmd: bool, shift: bool, alt: bool) -> Mods {
+    Mods { cmd, shift, alt, ctrl: false, logo: false }
+}
+
+impl Window {
+    /// A window on a fresh folder holding `files` ("sub/" makes a folder).
+    fn new(name: &str, files: &[&str]) -> Window {
+        let root = PathBuf::from(format!("/tmp/rex-v03-ui-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for file in files {
+            let path = root.join(file);
+            if file.ends_with('/') {
+                fs::create_dir_all(path).unwrap();
+            } else {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, file).unwrap();
+            }
+        }
+        let mut rt = test_runtime(root.clone());
+        // The process's own clipboard, never the Mac's.
+        rt.use_clipboard(&rune::clipboard::memory());
+        Window { rt, root }
+    }
+
+    fn press(&mut self, key: Key, mods: Mods) {
+        self.rt.key(KeyEvent { key, mods });
+        self.rt.frame(1.0 / 60.0);
+    }
+
+    fn cmd(&mut self, c: char) {
+        self.press(Key::Command(c), CMD);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.press(Key::Text(c.to_string().into()), Mods::default());
+        }
+    }
+
+    fn frame_until(&mut self, what: &str, done: impl Fn(&State) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(&self.rt.state) {
+            assert!(Instant::now() < deadline, "never: {what}; notice {:?}", self.rt.state.notice);
+            std::thread::sleep(Duration::from_millis(1));
+            self.rt.frame(1.0 / 60.0);
+        }
+        self.rt.frame(1.0 / 60.0);
+    }
+
+    /// Frames until no job runs and every Pane shows what is on disk.
+    fn settle(&mut self) {
+        // A paste or drop reaches the queue a frame or two later.
+        for _ in 0..3 {
+            self.rt.frame(1.0 / 60.0);
+        }
+        self.frame_until("idle", |s| !s.ops.is_running() && s.ops.reverts.is_empty());
+        let on_disk = |s: &State| {
+            let mut names: Vec<String> = fs::read_dir(s.location())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        self.frame_until("list matches the disk", |s| {
+            let mut listed = listed(s);
+            listed.sort();
+            listed == on_disk(s)
+        });
+    }
+
+    fn select(&mut self, names: &[&str]) {
+        let names = names.iter().map(|n| Box::from(*n)).collect();
+        self.rt.update(|s, _| s.pane_mut().listing.select_names(names));
+    }
+
+    fn selected(&self) -> Vec<String> {
+        let names = self.rt.state.pane().listing.selected_names();
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    fn go(&mut self, folder: &str) {
+        let to = self.root.join(folder);
+        self.rt.update(|s, tx| s.navigate(to, tx));
+        wait_loaded(&mut self.rt);
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        self.rt
+            .elements()
+            .iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains(text)))
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        fs::symlink_metadata(self.root.join(path)).is_ok()
+    }
+
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.root.join(path)).unwrap()
+    }
+
+    /// Removes from the Trash what the Undo History still has there.
+    fn empty_own_trash(&self) {
+        for step in self.rt.state.ops.history.steps() {
+            if let Step::Trashed { in_trash, .. } = step {
+                remove(in_trash);
+            }
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.empty_own_trash();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn remove(path: &Path) {
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_dir_all(path);
+}
+
+fn listed(s: &State) -> Vec<String> {
+    let listing = &s.pane().listing;
+    (0..listing.len()).map(|row| listing.get(row).name.to_string()).collect()
+}
+
+#[test]
+fn copy_and_paste_asks_about_a_clash_and_return_keeps_both() {
+    let mut w = Window::new("paste", &["a.txt", "to/a.txt", "to/z.txt"]);
+    w.select(&["a.txt"]);
+    w.cmd('c');
+    w.go("to");
+    w.cmd('v');
+    w.frame_until("a clash", |s| s.clash().is_some());
+    assert!(w.shows("already has an item named “a.txt”"));
+    // Nothing behind the dialog hears keys.
+    w.select(&["z.txt"]);
+    w.press(Key::Backspace, Mods::default());
+    w.cmd('w');
+    assert!(w.rt.state.clash().is_some());
+
+    w.press(Key::Enter, Mods::default());
+    w.settle();
+    assert_eq!(w.read("to/a 2.txt"), "a.txt");
+    assert_eq!(w.read("to/a.txt"), "to/a.txt");
+    assert!(w.exists("to/z.txt"));
+    assert_eq!(w.selected(), ["a 2.txt"]);
+
+    w.cmd('z');
+    w.settle();
+    assert!(!w.exists("to/a 2.txt"));
+    w.press(Key::Command('z'), SHIFT_CMD);
+    w.settle();
+    assert_eq!(w.read("to/a 2.txt"), "a.txt");
+}
+
+#[test]
+fn clash_letters_and_escape() {
+    let mut w = Window::new("letters", &["a.txt", "b.txt", "to/a.txt", "to/b.txt"]);
+    w.select(&["a.txt", "b.txt"]);
+    w.cmd('c');
+    w.go("to");
+
+    // Escape stops the operation and changes nothing.
+    w.cmd('v');
+    w.frame_until("a clash", |s| s.clash().is_some());
+    w.press(Key::Escape, Mods::default());
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["a.txt", "b.txt"]);
+    assert_eq!(w.read("to/a.txt"), "to/a.txt");
+
+    // A then R: replace both, the old ones to the Trash; undo puts them back.
+    w.cmd('v');
+    w.frame_until("a clash", |s| s.clash().is_some());
+    w.type_text("ar");
+    w.settle();
+    assert_eq!((w.read("to/a.txt"), w.read("to/b.txt")), ("a.txt".into(), "b.txt".into()));
+    w.cmd('z');
+    w.settle();
+    assert_eq!((w.read("to/a.txt"), w.read("to/b.txt")), ("to/a.txt".into(), "to/b.txt".into()));
+}
+
+#[test]
+fn cut_and_paste_moves_once() {
+    let mut w = Window::new("cut", &["a.txt", "to/"]);
+    w.select(&["a.txt"]);
+    w.cmd('x');
+    assert!(w.rt.state.ops.is_cut(&w.root.clone(), "a.txt"));
+    w.go("to");
+    w.cmd('v');
+    w.settle();
+    assert!(!w.exists("a.txt"));
+    assert_eq!(w.read("to/a.txt"), "a.txt");
+    w.cmd('z');
+    w.settle();
+    assert!(w.exists("a.txt") && !w.exists("to/a.txt"));
+}
+
+#[test]
+fn move_here_moves_what_was_copied() {
+    let mut w = Window::new("move-here", &["a.txt", "to/"]);
+    w.select(&["a.txt"]);
+    w.cmd('c');
+    w.go("to");
+    w.press(Key::Command('v'), ALT_CMD);
+    w.settle();
+    assert!(!w.exists("a.txt") && w.exists("to/a.txt"));
+}
+
+#[test]
+fn backspace_trashes_the_selection_and_undo_brings_it_back() {
+    let mut w = Window::new("trash", &["a.txt", "b.txt", "c.txt", "d.txt"]);
+    w.select(&["a.txt", "b.txt", "c.txt"]);
+    w.press(Key::Backspace, Mods::default());
+    // ⌘Z right away waits for the ⌫ to finish.
+    w.cmd('z');
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["a.txt", "b.txt", "c.txt", "d.txt"]);
+
+    w.select(&["a.txt", "b.txt", "c.txt"]);
+    w.press(Key::Backspace, Mods::default());
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["d.txt"]);
+    // Names that are gone are no longer selected, so a new file can't inherit the selection.
+    assert_eq!(w.selected(), ["d.txt"]);
+    assert_eq!(w.rt.state.pane().listing.selection_len(), 1);
+    fs::write(w.root.join("a.txt"), "new").unwrap();
+    w.rt.update(|s, _| s.pane_mut().refresh());
+    w.settle();
+    assert_eq!(w.selected(), ["d.txt"]);
+
+    // The name is taken now, so undo leaves that one alone and says so.
+    w.cmd('z');
+    w.settle();
+    assert_eq!(w.read("a.txt"), "new");
+    assert!(w.exists("b.txt") && w.exists("c.txt"));
+    let notice = w.rt.state.notice.clone().unwrap_or_default();
+    assert!(notice.contains("a.txt") && notice.contains("alone"), "{notice}");
+}
+
+#[test]
+fn delete_outright_asks_until_told_not_to() {
+    let mut w = Window::new("delete", &["a.txt", "b.txt", "c/inside.txt", "d.txt"]);
+    w.select(&["a.txt"]);
+    w.press(Key::Backspace, CMD);
+    assert!(w.shows("Delete “a.txt” immediately?"));
+    w.press(Key::Escape, Mods::default());
+    assert!(!w.rt.state.prompting());
+    assert!(w.exists("a.txt"));
+
+    w.select(&["a.txt", "c"]);
+    w.press(Key::Backspace, CMD);
+    assert!(w.shows("Delete 2 items immediately?"));
+    w.rt.update(|s, _| s.ops.confirm.as_mut().unwrap().dont_ask_again = true);
+    w.press(Key::Enter, Mods::default());
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["b.txt", "d.txt"]);
+    assert!(!w.rt.state.prefs.confirm_delete);
+
+    w.select(&["b.txt"]);
+    w.press(Key::Backspace, CMD);
+    assert!(!w.rt.state.prompting());
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["d.txt"]);
+    // Nothing to undo: it was outright.
+    w.cmd('z');
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["d.txt"]);
+    assert!(w.shows("Nothing to undo."));
+
+    w.rt.update(|s, _| s.toggle_confirm_delete());
+    w.select(&["d.txt"]);
+    w.press(Key::Backspace, CMD);
+    assert!(w.rt.state.prompting());
+}
+
+#[test]
+fn rename_in_place_refuses_a_taken_name_and_stays_open() {
+    let mut w = Window::new("rename", &["a.txt", "b.txt"]);
+    w.select(&["a.txt"]);
+    w.press(Key::Enter, SHIFT);
+    w.rt.frame(1.0 / 60.0);
+    // The stem is selected: typing replaces it and keeps the extension.
+    w.type_text("b");
+    w.press(Key::Enter, Mods::default());
+    w.frame_until("refused", |s| {
+        s.ops.rename.as_ref().is_some_and(|r| r.refused.is_some())
+    });
+    assert_eq!((w.read("a.txt"), w.read("b.txt")), ("a.txt".into(), "b.txt".into()));
+
+    w.type_text("c");
+    w.press(Key::Enter, Mods::default());
+    w.settle();
+    assert!(w.rt.state.ops.rename.is_none());
+    assert_eq!(listed(&w.rt.state), ["b.txt", "bc.txt"]);
+    assert_eq!(w.selected(), ["bc.txt"]);
+    w.cmd('z');
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["a.txt", "b.txt"]);
+
+    // Escape leaves the name as it was; ⌫ in the field edits it and trashes nothing.
+    w.select(&["a.txt"]);
+    w.press(Key::Enter, SHIFT);
+    w.rt.frame(1.0 / 60.0);
+    w.press(Key::Backspace, Mods::default());
+    w.press(Key::Escape, Mods::default());
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["a.txt", "b.txt"]);
+}
+
+#[test]
+fn a_new_folder_opens_its_name_field() {
+    let mut w = Window::new("new-folder", &["a.txt"]);
+    w.press(Key::Command('n'), SHIFT_CMD);
+    w.frame_until("the name field", |s| s.ops.rename.is_some());
+    w.type_text("docs");
+    w.press(Key::Enter, Mods::default());
+    w.settle();
+    assert!(w.root.join("docs").is_dir());
+    w.cmd('z');
+    w.settle();
+    w.cmd('z');
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["a.txt"]);
+}
+
+#[test]
+fn duplicate_selects_the_copies() {
+    let mut w = Window::new("duplicate", &["a.txt", "b/in.txt"]);
+    w.select(&["a.txt", "b"]);
+    w.cmd('d');
+    w.settle();
+    assert_eq!(w.selected(), ["b copy", "a copy.txt"]);
+    assert_eq!(w.read("b copy/in.txt"), "b/in.txt");
+}
+
+#[test]
+fn dropped_files_are_copied_to_the_pane_or_the_folder_under_them() {
+    let mut w = Window::new("drop", &["here/sub/", "here/x.txt", "elsewhere/a.txt", "elsewhere/b.txt"]);
+    w.go("here");
+    let file = |w: &Window, name: &str| w.root.join("elsewhere").join(name);
+    let center = |w: &Window, text: &str| {
+        let elements = w.rt.elements();
+        let e = elements.iter().find(|e| e.text.as_deref() == Some(text)).unwrap();
+        let [x, y, width, height] = e.rect;
+        (x + width / 2.0, y + height / 2.0)
+    };
+    let on_folder = center(&w, "sub");
+    w.rt.drop_files(vec![file(&w, "a.txt")], Some(on_folder));
+    w.settle();
+    assert!(w.exists("here/sub/a.txt") && w.exists("elsewhere/a.txt"));
+
+    w.rt.drop_files(vec![file(&w, "b.txt")], Some((450.0, 450.0)));
+    w.settle();
+    assert_eq!(w.read("here/b.txt"), "elsewhere/b.txt");
+
+    // Dropping an item back where it is does nothing.
+    w.rt.drop_files(vec![w.root.join("here/x.txt")], Some((450.0, 450.0)));
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["sub", "b.txt", "x.txt"]);
+}
