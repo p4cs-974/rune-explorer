@@ -269,6 +269,7 @@ dependencies = [
 name = "rune-explorer"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rune",
 ]
 

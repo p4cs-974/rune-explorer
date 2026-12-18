@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template for Rune Explorer.app; scripts/bundle.sh substitutes @VERSION@ from Cargo.toml.
+
+  LSMinimumSystemVersion 13.0: the oldest macOS Rune runs on (CHANGELOG.md:2315 in
+  anomalyco/rune@97bf846; scripts/mac-app.md:39 and crates/rune-cli/src/bundle/config.rs:19
+  use 13.0 as the default).
+
+  CFBundleDocumentTypes declares public.item at rank None so macOS delivers open-document
+  Apple Events to App::on_open_files (crates/rune-host/src/app/hooks.rs:388-397), without
+  claiming to be the default handler for any type. It is never public.folder: registering
+  as the folder handler is rejected on macOS 26.4+ (ADR 0002).
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Rune Explorer</string>
+	<key>CFBundleExecutable</key>
+	<string>rune-explorer</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>br.com.p4cs.RuneExplorer</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Rune Explorer</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Item</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>None</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.item</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

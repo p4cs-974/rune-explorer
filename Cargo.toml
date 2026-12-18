@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+libc = "0.2"
 # Only the Rune subsystems this app uses: no media, image codecs, spellcheck, devtools or
 # Linux/web backends (halves the binary; artifacts/stage3/h2-report.md).
 rune = { git = "https://github.com/anomalyco/rune", rev = "97bf84654829ef1f25c41700daa033b90bfc7c77", default-features = false, features = [
