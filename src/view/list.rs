@@ -18,6 +18,17 @@ const ROW_H: f32 = 30.0;
 const HEADER_H: f32 = 26.0;
 /// Width of the invisible hit area straddling each fixed column's left edge.
 const HANDLE_W: f32 = 8.0;
+/// The Name column never gets narrower than this; in a narrow Pane (a Split, or the Preview
+/// Panel open) the fixed columns give up width instead, Kind first.
+const NAME_MIN_W: f32 = 140.0;
+
+/// How readily a fixed column gives up width when the Pane is too narrow (CSS flex-shrink).
+fn give(column: Column) -> f32 {
+    match column {
+        Column::Kind => 4.0,
+        _ => 1.0,
+    }
+}
 
 static CHEVRON_UP: Icon = Icon {
     name: "explorer-chevron-up",
@@ -78,6 +89,7 @@ fn header(s: &State, t: Theme) -> El {
     let name = header_label("Name", Column::Name, sort, false, t)
         .key("header-name")
         .grow(1.0)
+        .min_w(NAME_MIN_W)
         .on_press(|s: &mut State, tx: &mut Tx| s.sort_by(Column::Name, tx))
         .cursor(Cursor::Pointer)
         .hover(t.hover);
@@ -97,6 +109,8 @@ fn header(s: &State, t: Theme) -> El {
             header_label(label, column, sort, end, t)
                 .key(key)
                 .w(width)
+                .shrink_by(give(column))
+                .min_w(0.0)
                 .on_press(move |s: &mut State, tx: &mut Tx| s.sort_by(column, tx))
                 .cursor(Cursor::Pointer)
                 .hover(t.hover)
@@ -234,6 +248,7 @@ fn row_el(s: &State, pane: &Pane, i: usize, t: Theme, accent: Color, dark: bool)
                     .font(type_::TITLE)
                     .color(fg)
                     .grow(1.0)
+                    .min_w(NAME_MIN_W)
                     .truncate(),
             )
             .child(
@@ -242,6 +257,8 @@ fn row_el(s: &State, pane: &Pane, i: usize, t: Theme, accent: Color, dark: bool)
                     .font(type_::BODY)
                     .color(fg2)
                     .w(w.kind)
+                    .shrink_by(give(Column::Kind))
+                    .min_w(0.0)
                     .truncate(),
             )
             .child(
@@ -250,6 +267,8 @@ fn row_el(s: &State, pane: &Pane, i: usize, t: Theme, accent: Color, dark: bool)
                     .font(num_font)
                     .color(fg2)
                     .w(w.size)
+                    .shrink_by(give(Column::Size))
+                    .min_w(0.0)
                     .align(Align::End)
                     .truncate(),
             )
@@ -259,6 +278,8 @@ fn row_el(s: &State, pane: &Pane, i: usize, t: Theme, accent: Color, dark: bool)
                     .font(num_font)
                     .color(fg2)
                     .w(w.modified)
+                    .shrink_by(give(Column::Modified))
+                    .min_w(0.0)
                     .align(Align::End)
                     .truncate(),
             ),
