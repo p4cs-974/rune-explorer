@@ -140,9 +140,8 @@ impl Preview {
     /// Takes finished background work; true when something visible changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        if let Some(loaded) = self.loads.0.take()
-            && loaded.generation == self.generation.load(Ordering::Relaxed)
-        {
+        // Latest hands over only the newest request's answer (rune-core/src/latest.rs:16-20).
+        if let Some(loaded) = self.loads.0.take() {
             self.apply(loaded);
             changed = true;
         }
@@ -187,7 +186,7 @@ impl Preview {
     }
 
     fn apply(&mut self, loaded: Loaded) {
-        let Loaded { generation: _, meta, body } = loaded;
+        let Loaded { meta, body } = loaded;
         self.meta = Some(meta);
         self.today = Some(format::Today::now());
         match body {

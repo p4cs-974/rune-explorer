@@ -54,7 +54,6 @@ pub enum LoadedBody {
 }
 
 pub struct Loaded {
-    pub generation: u64,
     pub meta: Meta,
     pub body: LoadedBody,
 }
@@ -105,7 +104,6 @@ pub fn load(path: &Path, generation: u64, counter: &AtomicU64) -> Option<Loaded>
                 dimensions: None,
             };
             return Some(Loaded {
-                generation,
                 meta,
                 body: LoadedBody::Failed(format!("Can't read this item: {err}")),
             });
@@ -127,7 +125,10 @@ pub fn load(path: &Path, generation: u64, counter: &AtomicU64) -> Option<Loaded>
     let body = match kind {
         Kind::Folder => LoadedBody::Empty,
         Kind::Image => {
-            meta.dimensions = image_dimensions(path);
+            meta.dimensions = read_head(path, IMAGE_HEADER_BYTES)
+                .ok()
+                .and_then(|head| rune::probe_raster(&head, rune::ImageLimits::new()).ok())
+                .map(|info| info.upright_size.unwrap_or(info.encoded_size));
             if stale(generation, counter) {
                 return None;
             }
@@ -137,7 +138,7 @@ pub fn load(path: &Path, generation: u64, counter: &AtomicU64) -> Option<Loaded>
             if stale(generation, counter) {
                 return None;
             }
-            match read_text(path) {
+            match read_head(path, MAX_TEXT_BYTES) {
                 Ok(bytes) => {
                     if stale(generation, counter) {
                         return None;
@@ -161,8 +162,8 @@ pub fn load(path: &Path, generation: u64, counter: &AtomicU64) -> Option<Loaded>
             if meta.size > PdfPreview::MAX_INPUT_BYTES as u64 {
                 LoadedBody::Native
             } else {
-                match read_bounded(path, PdfPreview::MAX_INPUT_BYTES) {
-                    Some(bytes) => {
+                match read_head(path, PdfPreview::MAX_INPUT_BYTES) {
+                    Ok(bytes) => {
                         if stale(generation, counter) {
                             return None;
                         }
@@ -179,7 +180,7 @@ pub fn load(path: &Path, generation: u64, counter: &AtomicU64) -> Option<Loaded>
                             Err(_) => LoadedBody::Native,
                         }
                     }
-                    None => LoadedBody::Native,
+                    Err(_) => LoadedBody::Native,
                 }
             }
         }
@@ -191,42 +192,20 @@ pub fn load(path: &Path, generation: u64, counter: &AtomicU64) -> Option<Loaded>
         return None;
     }
     Some(Loaded {
-        generation,
         meta,
         body,
     })
 }
 
-/// Reads up to `limit` bytes (never more: the returned vector is `None` if the file is longer).
-fn read_bounded(path: &Path, limit: usize) -> Option<Vec<u8>> {
-    let file = File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() <= limit).then_some(bytes)
-}
-
-fn read_text(path: &Path) -> io::Result<Vec<u8>> {
-    let file = File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_TEXT_BYTES as u64)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
+/// The first `limit` bytes of the file (all of it when shorter).
+fn read_head(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    File::open(path)?.take(limit as u64).read_to_end(&mut head)?;
+    Ok(head)
 }
 
 fn is_binary(bytes: &[u8]) -> bool {
-    let head = &bytes[..bytes.len().min(NUL_SCAN_BYTES)];
-    head.contains(&0)
-}
-
-/// Pixel dimensions from the image header only — no pixel decode, no `ImageCache`.
-fn image_dimensions(path: &Path) -> Option<[u32; 2]> {
-    let file = File::open(path).ok()?;
-    let mut head = Vec::new();
-    file.take(IMAGE_HEADER_BYTES as u64)
-        .read_to_end(&mut head)
-        .ok()?;
-    let info = rune::probe_raster(&head, rune::ImageLimits::new()).ok()?;
-    Some(info.upright_size.unwrap_or(info.encoded_size))
+    bytes[..bytes.len().min(NUL_SCAN_BYTES)].contains(&0)
 }
 
 #[cfg(test)]

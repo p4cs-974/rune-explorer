@@ -97,7 +97,7 @@ fn pane_panel(s: &State, pane: &Pane, focused: bool, t: Theme, accent: Color, da
         .clip_rounded(radius::LG)
         // Rows and headers have their own presses (a row press focuses through `select_in`);
         // this one catches the rest of the panel.
-        .on_press(move |s: &mut State, tx: &mut Tx| s.focus_pane_by_click(id, tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.focus_pane(id, tx))
         .child(match pane.listing.load_state() {
             LoadState::Failed(err) => message(err, t),
             _ => list::view(s, pane, t, accent, dark),

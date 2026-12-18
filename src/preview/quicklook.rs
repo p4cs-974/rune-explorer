@@ -23,7 +23,7 @@ struct Inner {
     view: Option<Retained<AnyObject>>,
     /// `QLPreviewView` class resolved from the dynamically loaded framework.
     class: Option<&'static Class>,
-    framework_loaded: bool,
+    /// QuickLookUI or its class could not be loaded; `el()` says so instead.
     unavailable: bool,
     /// Path currently set as `previewItem`.
     applied: Option<PathBuf>,
@@ -56,7 +56,7 @@ impl QuickLook {
         if inner.slot.is_none() {
             inner.slot = Some(NativeView::new());
         }
-        sync(&mut inner, Some(path));
+        sync(&mut inner, path);
     }
 
     /// The element hosting the view (fills its parent). Empty `el()` if `show` never ran.
@@ -65,7 +65,7 @@ impl QuickLook {
             return rune::el();
         };
         let mut inner = self.inner.borrow_mut();
-        sync(&mut inner, Some(shown));
+        sync(&mut inner, shown);
         if inner.unavailable {
             return rune::col()
                 .key("quicklook-unavailable")
@@ -88,7 +88,7 @@ impl QuickLook {
     #[cfg(test)]
     pub(crate) fn is_started(&self) -> bool {
         let inner = self.inner.borrow();
-        inner.slot.is_some() || inner.framework_loaded || inner.view.is_some()
+        inner.slot.is_some() || inner.class.is_some() || inner.view.is_some()
     }
 }
 
@@ -101,16 +101,13 @@ fn ensure_quicklook_class(inner: &mut Inner) -> bool {
     if inner.unavailable {
         return false;
     }
-    if !inner.framework_loaded {
-        // SAFETY: `QUICKLOOK_UI` is a valid NUL-terminated path. The handle is intentionally kept
-        // open for the process lifetime: classes and messages loaded through it stay in use by
-        // any created QLPreviewView.
-        let handle = unsafe { libc::dlopen(QUICKLOOK_UI.as_ptr(), libc::RTLD_LAZY) };
-        if handle.is_null() {
-            inner.unavailable = true;
-            return false;
-        }
-        inner.framework_loaded = true;
+    // SAFETY: `QUICKLOOK_UI` is a valid NUL-terminated path. The handle is intentionally kept
+    // open for the process lifetime: classes and messages loaded through it stay in use by any
+    // created QLPreviewView. Runs once: afterwards `class` or `unavailable` is set.
+    let handle = unsafe { libc::dlopen(QUICKLOOK_UI.as_ptr(), libc::RTLD_LAZY) };
+    if handle.is_null() {
+        inner.unavailable = true;
+        return false;
     }
     // SAFETY: rune-objc's lookup_class calls objc_getClass with a valid C string and returns
     // None when the class is not registered (crates/rune-objc/src/sel.rs:30-37,
@@ -125,8 +122,7 @@ fn ensure_quicklook_class(inner: &mut Inner) -> bool {
 
 /// Attaches the QLPreviewView to the slot's NSView container once the slot is backed, then
 /// points it at `path` if the preview item changed. Safe to call repeatedly.
-fn sync(inner: &mut Inner, path: Option<&Path>) {
-    let Some(path) = path else { return };
+fn sync(inner: &mut Inner, path: &Path) {
     if inner.unavailable {
         return;
     }

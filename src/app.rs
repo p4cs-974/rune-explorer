@@ -89,20 +89,20 @@ impl State {
         Pane::new(at.to_path_buf(), &self.prefs, self.wake.clone())
     }
 
-    /// Focuses Pane `id` of the active Tab (a click in it); other Tabs' Panes are not visible.
-    pub fn focus_pane(&mut self, id: PaneId) {
-        let tab = self.tabs.active_mut();
-        if let Some(side) = tab.side_of(id) {
-            tab.set_focus(side);
-        }
-    }
-
-    /// Focuses the Pane on `side` of the active Tab when it is split.
+    /// Focuses the active Tab's Pane on `side` (Right only while split).
     pub fn focus_side(&mut self, side: Side, tx: &mut Tx) {
         if self.tabs.active().focus() != side {
             self.close_overlay(tx);
             self.tabs.active_mut().set_focus(side);
             self.retitle(tx);
+            tx.instant();
+        }
+    }
+
+    /// A click in Pane `id` (of the active Tab, the only one visible) focuses it.
+    pub fn focus_pane(&mut self, id: PaneId, tx: &mut Tx) {
+        if let Some(side) = self.tabs.active().side_of(id) {
+            self.focus_side(side, tx);
         }
     }
 
@@ -169,57 +169,42 @@ impl State {
         tx.set_title(folder_title(self.location()));
     }
 
-    pub fn navigate(&mut self, to: PathBuf, tx: &mut Tx) {
+    /// Runs a navigation on the Focused Pane: clears the notice and retitles the window.
+    fn in_pane(&mut self, tx: &mut Tx, go: impl FnOnce(&mut Pane, &mut Tx)) {
         self.notice = None;
-        self.pane_mut().navigate(to, tx);
+        go(self.pane_mut(), tx);
         self.retitle(tx);
+    }
+
+    pub fn navigate(&mut self, to: PathBuf, tx: &mut Tx) {
+        self.in_pane(tx, |pane, tx| pane.navigate(to, tx));
     }
 
     pub fn back(&mut self, tx: &mut Tx) {
-        self.notice = None;
-        self.pane_mut().back(tx);
-        self.retitle(tx);
+        self.in_pane(tx, Pane::back);
     }
 
     pub fn forward(&mut self, tx: &mut Tx) {
-        self.notice = None;
-        self.pane_mut().forward(tx);
-        self.retitle(tx);
+        self.in_pane(tx, Pane::forward);
     }
 
     pub fn parent(&mut self, tx: &mut Tx) {
-        self.notice = None;
-        self.pane_mut().parent(tx);
-        self.retitle(tx);
+        self.in_pane(tx, Pane::parent);
     }
 
     pub fn open_selected(&mut self, tx: &mut Tx) {
-        self.notice = None;
-        self.pane_mut().open_selected(tx);
-        self.retitle(tx);
+        self.in_pane(tx, Pane::open_selected);
     }
 
     /// Opens item `name` of Pane `id` (a double-click), focusing that Pane first.
     pub fn open_in(&mut self, id: PaneId, name: &str, tx: &mut Tx) {
-        self.focus_pane(id);
-        self.notice = None;
-        self.pane_mut().open(name, tx);
-        self.retitle(tx);
-    }
-
-    /// A click in Pane `id` focuses it.
-    pub fn focus_pane_by_click(&mut self, id: PaneId, tx: &mut Tx) {
-        if self.pane().id != id {
-            self.close_overlay(tx);
-            self.focus_pane(id);
-            self.retitle(tx);
-            tx.instant();
-        }
+        self.focus_pane(id, tx);
+        self.in_pane(tx, |pane, tx| pane.open(name, tx));
     }
 
     /// Selects item `name` of Pane `id` (a click), focusing that Pane.
     pub fn select_in(&mut self, id: PaneId, name: &str, tx: &mut Tx) {
-        self.focus_pane_by_click(id, tx);
+        self.focus_pane(id, tx);
         self.pane_mut().select(name);
     }
 
@@ -445,14 +430,11 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
     if k.mods.cmd || k.mods.ctrl {
         return false;
     }
-    if matches!(k.key, Key::Enter) {
-        s.notice = None;
+    if k.key == Key::Enter {
+        s.open_selected(tx);
+        return true;
     }
-    let handled = s.pane_mut().key(k, tx);
-    if matches!(k.key, Key::Enter) {
-        s.retitle(tx);
-    }
-    handled
+    s.pane_mut().key(k, tx)
 }
 
 /// Reveal requests from other apps (`NSFileViewer`, ADR 0002) arrive as open-documents Apple

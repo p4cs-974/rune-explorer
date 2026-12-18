@@ -189,7 +189,7 @@ impl Pane {
         Polled { changed, more }
     }
 
-    /// The list's own keys: arrows, Home/End, Return and type-to-select. True when handled.
+    /// The list's own keys: arrows, Home/End and type-to-select. True when handled.
     pub fn key(&mut self, k: &KeyEvent, tx: &mut Tx) -> bool {
         match &k.key {
             Key::Up => self.listing.move_selection(-1),
@@ -198,10 +198,6 @@ impl Pane {
             Key::End => self
                 .listing
                 .select_row(self.listing.len().saturating_sub(1)),
-            Key::Enter => {
-                self.open_selected(tx);
-                return true;
-            }
             Key::Text(text) if text.as_str() != " " => {
                 let now = tx.clock();
                 if now - self.typeahead_at > 1.0 {
