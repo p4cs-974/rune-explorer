@@ -1,10 +1,15 @@
+mod actions;
 mod app;
 mod bench;
 mod file_types;
+mod file_viewer;
 mod format;
 mod fs_reader;
 mod history;
 mod listing;
+mod palette;
+mod path_bar;
+mod settings;
 mod view;
 
 fn main() {

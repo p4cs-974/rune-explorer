@@ -13,6 +13,32 @@ pub enum LoadState {
     Failed(String),
 }
 
+/// A list column; every column but Name has a width in `settings::Widths`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Name,
+    Kind,
+    Size,
+    Modified,
+}
+
+/// The global sort: folders stay above files in every column and direction; ties fall back to
+/// ascending natural name order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sort {
+    pub column: Column,
+    pub descending: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Sort {
+        Sort {
+            column: Column::Name,
+            descending: false,
+        }
+    }
+}
+
 pub struct Listing {
     entries: Vec<Entry>,
     /// Sort key per entry, parallel to `entries`: file flag, then up to 16 7-bit
@@ -23,6 +49,7 @@ pub struct Listing {
     keys: Vec<u128>,
     order: Vec<u32>,
     show_hidden: bool,
+    sort: Sort,
     selected: Option<Box<str>>,
     state: LoadState,
     version: u64,
@@ -325,12 +352,13 @@ fn cmp_idx(a: u32, b: u32, entries: &[Entry], keys: &[u128]) -> Ordering {
 }
 
 impl Listing {
-    pub fn new(show_hidden: bool) -> Listing {
+    pub fn new(show_hidden: bool, sort: Sort) -> Listing {
         Listing {
             entries: Vec::new(),
             keys: Vec::new(),
             order: Vec::new(),
             show_hidden,
+            sort,
             selected: None,
             state: LoadState::Loading,
             version: 0,
@@ -407,6 +435,16 @@ impl Listing {
         self.order
             .sort_unstable_by(|&a, &b| cmp_idx(a, b, entries, keys));
         self.version += 1;
+    }
+
+    pub fn sort(&self) -> Sort {
+        self.sort
+    }
+
+    /// Re-sorts the visible rows; the selection (a name) is kept.
+    pub fn set_sort(&mut self, sort: Sort) {
+        self.sort = sort;
+        todo!("W2: re-sort `order` with `sort` and bump `version`")
     }
 
     pub fn len(&self) -> usize {
@@ -515,7 +553,7 @@ mod tests {
     }
 
     fn assert_sorted(input: &[&str], expected: &[&str]) {
-        let mut l = Listing::new(true);
+        let mut l = Listing::new(true, Sort::default());
         l.push(input.iter().map(|name| file(name)).collect());
         assert_eq!(visible(&l), expected);
     }
@@ -572,7 +610,7 @@ mod tests {
 
     #[test]
     fn sort_order() {
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         l.push(vec![
             file("c"),
             dir("z"),
@@ -584,12 +622,12 @@ mod tests {
         ]);
         assert_eq!(visible(&l), ["a", "z", "a", "B", "b", "c", "s"]);
 
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         l.push(vec![file("c"), file("B"), file("a")]);
         assert_eq!(visible(&l), ["a", "B", "c"]);
 
         // Case-insensitive ties fall back to raw bytes: "A" < "a".
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         l.push(vec![file("a"), file("A")]);
         assert_eq!(visible(&l), ["A", "a"]);
     }
@@ -620,7 +658,7 @@ mod tests {
         let one_zero40 = format!("file-1{}", "0".repeat(40));
         let many_zeros = format!("file-{}1", "0".repeat(30));
         let one = "file-1".to_string();
-        let mut l = Listing::new(true);
+        let mut l = Listing::new(true, Sort::default());
         l.push(vec![
             file(&one_zero40),
             file(&nine40),
@@ -640,7 +678,7 @@ mod tests {
 
     #[test]
     fn row_of_follows_natural_order() {
-        let mut l = Listing::new(true);
+        let mut l = Listing::new(true, Sort::default());
         l.push(vec![
             dir("v10"),
             dir("v2"),
@@ -707,7 +745,7 @@ mod tests {
         let by_key: Vec<String> = idx.iter().map(|&i| names[i as usize].clone()).collect();
         assert_eq!(by_key, expected);
 
-        let mut listing = Listing::new(true);
+        let mut listing = Listing::new(true, Sort::default());
         listing.push(entries);
         let listed: Vec<&str> = visible(&listing);
         let expected_refs: Vec<&str> = expected.iter().map(|s| s.as_str()).collect();
@@ -726,9 +764,9 @@ mod tests {
             file("Beta"),
             entry("link", Kind::Symlink),
         ];
-        let mut one = Listing::new(false);
+        let mut one = Listing::new(false, Sort::default());
         one.push(data.clone());
-        let mut three = Listing::new(false);
+        let mut three = Listing::new(false, Sort::default());
         three.push(data[..2].to_vec());
         three.push(data[2..5].to_vec());
         three.push(data[5..].to_vec());
@@ -740,7 +778,7 @@ mod tests {
 
     #[test]
     fn hidden_toggle_and_version() {
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         assert_eq!(l.version(), 0);
         assert!(matches!(l.load_state(), LoadState::Loading));
         l.push(vec![file("a"), file(".h"), dir(".hd"), file("b")]);
@@ -775,7 +813,7 @@ mod tests {
 
     #[test]
     fn selection_survives_later_pushes() {
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         l.push(vec![file("a"), file("b"), file("d")]);
         l.select_name(Some("d".into()));
         assert_eq!(l.selected(), Some("d"));
@@ -803,7 +841,7 @@ mod tests {
 
     #[test]
     fn move_selection_clamps() {
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         l.push(vec![file("a"), file("b"), file("c")]);
 
         l.move_selection(1);
@@ -823,7 +861,7 @@ mod tests {
         assert_eq!(l.selected(), Some("a"));
 
         // Empty listing: no panic, selection unchanged.
-        let mut empty = Listing::new(false);
+        let mut empty = Listing::new(false, Sort::default());
         empty.move_selection(1);
         assert_eq!(empty.selected(), None);
         empty.select_row(3);
@@ -835,7 +873,7 @@ mod tests {
 
     #[test]
     fn find_prefix() {
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         l.push(vec![
             file("beta"),
             dir("Banner"),
@@ -860,7 +898,7 @@ mod tests {
     #[test]
     fn push_100k_doubling_batches() {
         let start = std::time::Instant::now();
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         let total = 100_000usize;
         let mut pushed = 0usize;
         let mut batch = 256usize;
@@ -937,7 +975,7 @@ mod tests {
 
     fn time_pushes(label: &str, batches: Vec<Vec<Entry>>) -> Listing {
         use std::time::{Duration, Instant};
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         let mut total = Duration::ZERO;
         let mut worst = Duration::ZERO;
         let mut worst_batch = 0usize;

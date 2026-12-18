@@ -55,15 +55,37 @@ fn day_number(t: &LocalTime) -> i64 {
     days_from_civil(t.year as i64, t.month as i64, t.day as i64)
 }
 
+/// The local day a listing was loaded on, captured once per load so `date` can tell "Today"
+/// and "Yesterday" apart without reading the clock or the time zone per row.
+#[derive(Clone, Copy, Debug)]
+pub struct Today {
+    now_secs: i64,
+}
+
+impl Today {
+    pub fn now() -> Today {
+        Today::at(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+        )
+    }
+
+    pub fn at(now_secs: i64) -> Today {
+        Today { now_secs }
+    }
+}
+
 /// Local modification date text: "Today at 14:05", "Yesterday at 09:12",
 /// or "17 Dec 2026 at 14:05". Zero means unknown ("--").
-pub fn date(unix_secs: i64, now_secs: i64) -> String {
+pub fn date(unix_secs: i64, today: &Today) -> String {
     if unix_secs == 0 {
         return "--".to_string();
     }
     date_between(
         LocalTime::at(unix_secs * 1000),
-        LocalTime::at(now_secs * 1000),
+        LocalTime::at(today.now_secs * 1000),
     )
 }
 
@@ -116,7 +138,7 @@ mod tests {
 
         // now = 2025-03-07 14:30:00 UTC
         let now = 1_741_357_800;
-        assert_eq!(super::date(0, now), "--");
+        assert_eq!(super::date(0, &Today::at(now)), "--");
         assert_eq!(date(1_741_357_800, now), "Today at 14:30"); // 7 Mar 14:30
         assert_eq!(date(1_741_338_300, now), "Today at 09:05"); // 7 Mar 09:05
         assert_eq!(date(1_741_305_540, now), "Yesterday at 23:59"); // 6 Mar 23:59

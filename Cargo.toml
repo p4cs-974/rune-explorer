@@ -1,6 +1,6 @@
 [package]
 name = "rune-explorer"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 publish = false
 
@@ -22,6 +22,9 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "97bf84654829ef1f25c41
     "retained-paint",
     "partial-damage",
     "cpu-boot",
+    # Text fields (path bar, command palette) and the settings store (rune::prefs).
+    "text-edit",
+    "json",
 ] }
 
 [profile.release]
