@@ -7,8 +7,12 @@ A keyboard-first, fast macOS file manager that the user reaches for instead of F
 ### Browsing
 
 **Pane**:
-One folder listing with its own location and its own back/forward history.
+One folder listing with its own Location and its own back/forward history.
 _Avoid_: view, browser, column
+
+**Location**:
+The folder path a Pane shows, spelled the way the user got there, through any symlinks (`/tmp`, not `/private/tmp`).
+_Avoid_: real path, canonical path, cwd
 
 **Tab**:
 A unit of the window that holds one Pane, or two side by side when Split is on.
