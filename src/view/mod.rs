@@ -1,5 +1,6 @@
-//! Element tree: a drawn titlebar (navigation, path bar, count) over a rounded panel holding the
-//! column header and the virtualised list, with the command palette on top while it is open.
+//! Element tree: a drawn titlebar (navigation, path bar, count), a tab bar while there is more
+//! than one Tab, then the active Tab's Pane panels (two when split) and the Preview Panel, with
+//! the command palette on top while it is open.
 
 mod list;
 
@@ -7,6 +8,7 @@ use rune::tok::{self, Theme, radius, type_};
 use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, text};
 
 use crate::app::{Overlay, State};
+use crate::pane::Pane;
 use crate::listing::LoadState;
 use crate::{palette, path_bar};
 
@@ -34,38 +36,120 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let t = tok::theme(dark);
     let accent = tok::accent(0, dark);
-    let root = col()
+    let tab = s.tabs.active();
+    let split = tab.is_split();
+    let mut body = row()
+        .key("body")
+        .grow(1.0)
+        .min_h(0.0)
         .w_full()
-        .h_full()
-        .fill(t.bg)
-        .child(titlebar(s, t, cx.titlebar_inset()))
-        .child(
+        .px(8.0)
+        .pb(8.0)
+        .gap(8.0);
+    for (_, pane) in tab.panes() {
+        let focused = split && pane.id == s.pane().id;
+        body = body.child(pane_panel(s, pane, focused, t, accent, dark));
+    }
+    if s.prefs.preview {
+        body = body.child(
             col()
-                .key("panel")
-                .grow(1.0)
-                .min_h(0.0)
-                .mx(8.0)
-                .mb(8.0)
+                .key("preview")
+                .w(PREVIEW_W)
+                .h_full()
                 .radius(radius::LG)
                 .fill(t.card)
                 .border(1.0, t.card_border)
                 .clip_rounded(radius::LG)
-                .child(match s.listing.load_state() {
-                    LoadState::Failed(err) => message(err, t),
-                    _ => list::view(s, t, accent, dark),
-                }),
+                .child(crate::preview::view(s, t)),
         );
+    }
+    let mut root = col()
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .child(titlebar(s, t, cx.titlebar_inset()));
+    if s.tabs.len() > 1 {
+        root = root.child(tab_bar(s, t));
+    }
+    root = root.child(body);
     match &s.overlay {
         Overlay::Palette(p) => root.child(palette::view(p, s, t, accent)),
         _ => root,
     }
 }
 
+/// Width of the Preview Panel in points.
+const PREVIEW_W: f32 = 320.0;
+
+/// One Pane's rounded panel. In a Split the Focused Pane's border takes the accent colour; a
+/// press in a Pane focuses it.
+fn pane_panel(s: &State, pane: &Pane, focused: bool, t: Theme, accent: Color, dark: bool) -> El {
+    let id = pane.id;
+    col()
+        .key(pane.panel_key())
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(if focused { 2.0 } else { 1.0 }, if focused { accent } else { t.card_border })
+        .clip_rounded(radius::LG)
+        // Rows and headers have their own presses (a row press focuses through `select_in`);
+        // this one catches the rest of the panel.
+        .on_press(move |s: &mut State, tx: &mut Tx| s.focus_pane(id, tx))
+        .child(match pane.listing.load_state() {
+            LoadState::Failed(err) => message(err, t),
+            _ => list::view(s, pane, t, accent, dark),
+        })
+}
+
+/// One label per Tab, Finder-style, shown while there is more than one; a click selects it, the
+/// × closes it.
+fn tab_bar(s: &State, t: Theme) -> El {
+    let mut bar = row()
+        .key("tabs")
+        .w_full()
+        .h(TAB_H)
+        .px(8.0)
+        .pb(6.0)
+        .gap(4.0);
+    for (i, tab) in s.tabs.iter().enumerate() {
+        let active = i == s.tabs.active_index();
+        let title = crate::app::folder_title(tab.focused().location());
+        bar = bar.child(
+            row()
+                .key(format!("tab-{i}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .px(10.0)
+                .center()
+                .radius(radius::SM)
+                .fill(if active { t.card } else { Color::TRANSPARENT })
+                .hover(if active { t.card } else { t.hover })
+                .label(title.clone())
+                .on_press(move |s: &mut State, tx: &mut Tx| s.select_tab(i, tx))
+                .child(
+                    text(title)
+                        .font(if active { type_::TITLE } else { type_::BODY })
+                        .color(if active { t.text } else { t.text_secondary })
+                        .truncate(),
+                ),
+        );
+    }
+    bar
+}
+
+/// Height of the tab bar shown under the titlebar while a window has more than one Tab.
+const TAB_H: f32 = 34.0;
+
 /// `inset`: room for the macOS window buttons at the leading edge (0 in full screen).
 fn titlebar(s: &State, t: Theme, inset: f32) -> El {
-    let count = match s.listing.load_state() {
+    let pane = s.pane();
+    let count = match pane.listing.load_state() {
         LoadState::Loading => "Loading…".to_string(),
-        _ => s.listing.len().to_string(),
+        _ => pane.listing.len().to_string(),
     };
     let notice = s.notice.as_deref().map(|n| {
         text(n)
@@ -88,7 +172,7 @@ fn titlebar(s: &State, t: Theme, inset: f32) -> El {
             "back",
             "Back",
             &BACK,
-            s.history.can_back(),
+            pane.history.can_back(),
             false,
             t,
             |s, tx| s.back(tx),
@@ -97,7 +181,7 @@ fn titlebar(s: &State, t: Theme, inset: f32) -> El {
             "forward",
             "Forward",
             &FORWARD,
-            s.history.can_forward(),
+            pane.history.can_forward(),
             false,
             t,
             |s, tx| s.forward(tx),
@@ -117,7 +201,7 @@ fn titlebar(s: &State, t: Theme, inset: f32) -> El {
             "Show hidden files",
             &EYE,
             true,
-            s.listing.show_hidden(),
+            s.prefs.show_hidden,
             t,
             |s, tx| s.toggle_hidden(tx),
         ))

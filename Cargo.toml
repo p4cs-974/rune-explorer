@@ -6,6 +6,10 @@ publish = false
 
 [dependencies]
 libc = "0.2"
+# Objective-C messaging for the Preview Panel's QuickLook view (QuickLookUI is dlopen'ed on first
+# use). Rune already enables both features, so this links no new framework
+# (crates/rune/Cargo.toml:490-494).
+rune-objc = { git = "https://github.com/anomalyco/rune", rev = "97bf84654829ef1f25c41700daa033b90bfc7c77", features = ["app-kit", "foundation"] }
 # Only the Rune subsystems this app uses: no media, image codecs, spellcheck, devtools or
 # Linux/web backends (halves the binary; artifacts/stage3/h2-report.md).
 rune = { git = "https://github.com/anomalyco/rune", rev = "97bf84654829ef1f25c41700daa033b90bfc7c77", default-features = false, features = [
@@ -26,7 +30,22 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "97bf84654829ef1f25c41
     # Text fields (path bar, command palette) and the settings store (rune::prefs).
     "text-edit",
     "json",
+    # Preview Panel: image decoders for the formats the panel decodes off-thread (HEIC/TIFF/
+    # AVIF stay on QuickLook) and CoreGraphics-backed PDF page rasterization.
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "ico",
+    "pdf-preview",
+    # Preview Panel audio and video: rune::Player and El::video (AVFoundation). Measured: no
+    # cold-start cost (bench/results/startup-20261218T172427Z vs 172418Z).
+    "media",
+    "macos-media",
 ] }
+# Preview Panel text and Markdown rendering: highlighted read-only code view and Markdown.
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "97bf84654829ef1f25c41700daa033b90bfc7c77", default-features = false, features = ["markdown", "syntax", "code-editor"] }
 
 [profile.release]
 opt-level = 3

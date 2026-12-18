@@ -12,7 +12,8 @@
 set -euo pipefail
 
 # Normal launch by default. RUNE_EXPLORER_BENCH_INACTIVE=1 opens an inactive accessory window,
-# RUNE_EXPLORER_WINDOW_AT="x,y" places it; both are recorded in the result JSON.
+# RUNE_EXPLORER_WINDOW_AT="x,y" places it and RUNE_EXPLORER_WINDOW_SIZE="w,h" sizes it; all are
+# recorded in the result JSON.
 export RUNE_EXPLORER_BENCH=1
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -263,6 +264,7 @@ doc["settings"] = {
         "RUNE_EXPLORER_BENCH": "1",
         "RUNE_EXPLORER_BENCH_EXIT": "1",
         "RUNE_EXPLORER_WINDOW_AT": os.environ.get("RUNE_EXPLORER_WINDOW_AT"),
+        "RUNE_EXPLORER_WINDOW_SIZE": os.environ.get("RUNE_EXPLORER_WINDOW_SIZE"),
         "RUNE_EXPLORER_BENCH_INACTIVE": os.environ.get("RUNE_EXPLORER_BENCH_INACTIVE"),
     },
     "marks_line": "bench marks {json} from src/bench.rs: rune::marks::marks() in ms since process start, plus metrics and notes",

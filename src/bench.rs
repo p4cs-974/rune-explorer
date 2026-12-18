@@ -7,6 +7,8 @@
 //! and marks are printed. By default the app launches normally (activates, system placement).
 //! RUNE_EXPLORER_BENCH_INACTIVE=1 makes it an accessory app whose window opens without
 //! activating, and RUNE_EXPLORER_WINDOW_AT="x,y" places the window (global top-left points).
+//! RUNE_EXPLORER_WINDOW_SIZE="w,h" sets the window's content size in points; it works without
+//! RUNE_EXPLORER_BENCH too, so an outside harness can give every app the same frame.
 
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -50,7 +52,7 @@ pub fn install(app: App<State>) -> App<State> {
     let loaded = Rc::new(Cell::new(false));
     let presented = Cell::new(false);
     app.on_frame_drawn(move |rt| {
-        let listing = &rt.state.listing;
+        let listing = &rt.state.pane().listing;
         if rows.get().is_none() {
             rows.set(Some(listing.len()));
         }
@@ -131,7 +133,16 @@ fn json_string(out: &mut String, s: &str) {
 }
 
 fn window_at() -> Option<(f64, f64)> {
-    let at = std::env::var("RUNE_EXPLORER_WINDOW_AT").ok()?;
-    let (x, y) = at.split_once(',')?;
-    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    pair("RUNE_EXPLORER_WINDOW_AT")
+}
+
+/// The window's content size from RUNE_EXPLORER_WINDOW_SIZE="w,h" (points), if set and valid.
+pub fn window_size() -> Option<(f32, f32)> {
+    pair("RUNE_EXPLORER_WINDOW_SIZE").filter(|&(w, h): &(f32, f32)| w > 0.0 && h > 0.0)
+}
+
+fn pair<T: std::str::FromStr>(var: &str) -> Option<(T, T)> {
+    let value = std::env::var(var).ok()?;
+    let (a, b) = value.split_once(',')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
 }

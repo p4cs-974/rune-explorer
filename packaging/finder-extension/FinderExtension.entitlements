@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Finder Sync extensions must be sandboxed: PlugInKit ignores an .appex whose signature lacks
+  com.apple.security.app-sandbox. The extension only reads the URLs Finder hands it and opens a
+  runeexplorer:// URL through NSWorkspace, so it needs no file-access entitlement. (Xcode's
+  Finder Sync template also turns on user-selected read-only; unused here.)
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+</dict>
+</plist>

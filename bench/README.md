@@ -245,6 +245,9 @@ the quieter mode used for the v0.0.0 numbers, and each result records which mode
 - `RUNE_EXPLORER_BENCH_INACTIVE=1`: accessory app, window opens without activating.
 - `RUNE_EXPLORER_WINDOW_AT=x,y`: window origin in global top-left points (e.g. `-485,-1340` on
   the external display).
+- `RUNE_EXPLORER_WINDOW_SIZE=w,h`: window content size in points (default `960,620`). Unlike the
+  two above it also works without `RUNE_EXPLORER_BENCH`, so an outside harness can give Rune
+  Explorer and Finder the same frame.
 
 Run them with nothing else building or busy on the machine; results are published as-is.
 Windowed `historical/` entries were measured inactive on the external display.
@@ -303,6 +306,61 @@ Changed, then Ended), it drew 238 and 240 frames with a gap p50 of 8.36 and 8.34
 the link and resets the frame rate range (`rune-host/src/platform/display_link/slots.rs:441-460`,
 `platform/display_link/backend.rs:88-93`), so the next event waits for a 60 Hz-paced tick. Trackpads send phases, so trackpad
 scrolling is 120 Hz; continuous mice without phases get about 60 Hz until Rune changes this.
+
+## v0.2 results (Tabs, Split, Preview Panel, Finder Extension)
+
+Same machine and display as v0.1. "Base" is v0.1 (`ad9ac72`) built from a separate worktree with
+the same commands; its files record `git.head` `ad9ac72`, and `dirty` only because of untracked
+results and the copied window script. v0.2 files record the commit before the rebase onto main:
+`7f69f5b` is `9d5421d` here (same tree), `b857b8a` is `d342774`, `b4f14a2` is `53178b9`.
+Paths under the session's scratch folder are written as `<scratch>`. Spaceman was paused for
+every windowed run.
+
+| Measure | v0.1 (base) | v0.2 | Raw (base, v0.2) |
+|---|---|---|---|
+| Cold start, inactive accessory, p50 / p95 | 127.7 / 138.9 ms | 129.0 / 134.7 ms | `startup-20261218T173640Z`, `startup-20261218T173649Z` |
+| of which AppKit / ours, p50 | 92.2 / 34.5 ms | 96.4 / 31.7 ms | same |
+| Cold start, signed .app, normal launch, p50 (3 runs of 20 each) | 156.8, 154.1, 154.5 ms | 162.9, 159.5, 156.0 ms | base `startup-20261218T173658Z`, `…174023Z`, `…174042Z`; v0.2 `…173708Z`, `…174014Z`, `…174033Z` |
+| of which AppKit / ours, p50 (same runs) | 113.8–111.7 / 44.4–42.5 ms | 117.2–115.5 / 43.5–41.1 ms | same |
+| Open a folder in a new process, from outside (`open-warm-100k`, visible p50 / p95) | 213.0 / 233.2 ms | 202.1 / 225.0 ms | `finder-vs-rune-20261218T174831Z`, `finder-vs-rune-20261218T175457Z` |
+| Same, `open-warm-typical` | 199.9 / 228.9 ms | 200.0 / 215.8 ms | same |
+| Navigate into the 100k folder (visible / loaded p50) | 44.8 / 138.3 ms | 44.4 / 135.6 ms | same |
+| Arrow key to frame, p50 / p95, missed (600 presses) | 14.8 / 23.5 ms, 0 | 14.2 / 22.9 ms, 0 | same |
+| Trackpad flick, fps p50 | 137.3 | 136.9 | same |
+| Smooth-scroll mouse (phaseless continuous), fps p50 | 100.5 | 101.9 | same |
+| Headless arrow-down / wheel frame, p50 | 0.30 / 0.16 ms | 0.30 / 0.16 ms | `headless-20261218T174755Z`, `headless-20261218T174757Z` (and `…174759Z`, `…174800Z`) |
+| Real-window frame CPU, 100k, p50 / p99 / max | 0.98 / 3.52 / 9.83 ms | 1.04 / 4.19 / 8.92 ms | `frames-20261218T174251Z`, `frames-20261218T174304Z` |
+| Same, Preview Panel open | — | 0.40 / 4.60 / 8.66 ms | `frames-20261218T174317Z` |
+| Real-window frame CPU, 300 source files, panel closed / open, p50 / p99 / max | — | 0.94 / 3.47 / 8.86 vs 1.21 / 4.50 / 9.48 ms | `frames-20261218T174356Z`, `frames-20261218T174409Z` |
+
+What it means:
+
+- **Startup.** The raw binary starts in the same time as v0.1. The signed bundle's normal launch
+  is about 4 ms slower at p50 across three alternating rounds, all of it on the AppKit side (ours
+  is the same or lower); the bundle now carries the Finder Extension and a URL scheme. Measured
+  from outside through LaunchServices (the Finder harness's `open-*` cases), v0.2 is no slower.
+  Both bundles measured above v0.1's 145.4 ms from this morning (`startup-20261218T123125Z`): base
+  itself now measures 154–157 ms, so that drift is the machine, not v0.2.
+- **Cost per feature at startup** (round 1, inactive accessory, n=19 each, all in this folder):
+  base `startup-20261218T172409Z` 129.5 / 140.2 ms and its repeat `…172445Z` 129.6 / 139.2 ms;
+  Tabs and Split (`b4f14a2`, includes the Finder Extension's URL handling)
+  `startup-20261218T172436Z` 129.0 / 143.2 ms; Preview Panel (`b857b8a`) `…172418Z`
+  128.8 / 137.0 ms; Preview Panel with Rune's media player (`target/media`, the build that became
+  `f6416ca`) `…172427Z` 127.6 / 132.9 ms. None is measurable. QuickLookUI is opened with `dlopen`
+  on first use and the image, PDF, code and media code only runs once something is selected with
+  the panel open, so startup links the same libraries as v0.1 except AVFoundation, AVKit,
+  CoreMedia, AudioToolbox, CoreAudio and IOSurface for the player (`otool -L`).
+- **Frames with the panel open.** The 100k fixture lists its 1,000 folders first, so its arrow
+  phase previews folders (metadata only). The 300-file run (copies of Rune's `rune-el` sources,
+  made in the scratch folder; not kept) previews highlighted code on every step. Loads run off the
+  UI thread, newest wins, after 80 ms of quiet, so a held arrow key loads nothing until it stops;
+  the one 9.48 ms frame is the last code preview being applied when the keys stop.
+- **Window script.** `scripts/arrow-scroll.json` now scrolls at (300, 350) instead of by the key
+  `list`, because each Pane's list has its own key. Base ran with the same script;
+  `frames-20261218T174120Z` is an extra base run with the old, key-based script.
+- `headless-20261218T174435Z` (base) and `headless-20261218T174524Z` (v0.2) are first runs right
+  after a release test build (load phase max 13.9 and 27.7 ms); the two reruns of each are 6.7–7.7
+  ms.
 
 ## Historical data (imported from `artifacts/stage3/`)
 

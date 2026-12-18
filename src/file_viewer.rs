@@ -20,6 +20,42 @@ pub fn reveal_target(path: &Path) -> (PathBuf, Option<String>) {
     }
 }
 
+/// What a `runeexplorer://` link from the Finder Extension asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    /// "Open in Rune Explorer" on a folder: show it.
+    Open(PathBuf),
+    /// "Reveal in Rune Explorer" on an item: show its folder with it selected.
+    Reveal(PathBuf),
+}
+
+/// Parses `runeexplorer://open?path=<percent-encoded absolute path>` and
+/// `runeexplorer://reveal?path=…`; anything else (another scheme or verb, a relative path) is
+/// `None`.
+pub fn parse_link(url: &str) -> Option<Request> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case(URL_SCHEME) {
+        return None;
+    }
+    let (verb, query) = rest.split_once('?')?;
+    let path = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("path="))
+        .map(crate::path_bar::percent_decode)?;
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    match verb.trim_end_matches('/') {
+        "open" => Some(Request::Open(path)),
+        "reveal" => Some(Request::Reveal(path)),
+        _ => None,
+    }
+}
+
+/// The scheme the app declares in its Info.plist (`CFBundleURLTypes`) for the Finder Extension.
+pub const URL_SCHEME: &str = "runeexplorer";
+
 /// The arguments `set_default` passes to `/usr/bin/defaults`.
 fn defaults_args(on: bool) -> Vec<&'static str> {
     if on {
@@ -117,6 +153,26 @@ mod tests {
         assert_eq!(reveal_target(Path::new("///")), (p("/"), None));
         assert_eq!(reveal_target(Path::new("/..")), (p("/"), None));
         assert_eq!(reveal_target(Path::new("/a/../..")), (p("/"), None));
+    }
+
+    #[test]
+    fn links_from_the_finder_extension() {
+        assert_eq!(
+            parse_link("runeexplorer://open?path=/Users/ana/My%20Folder"),
+            Some(Request::Open(p("/Users/ana/My Folder")))
+        );
+        assert_eq!(
+            parse_link("runeexplorer://reveal?path=%2Ftmp%2Fa%26b.txt"),
+            Some(Request::Reveal(p("/tmp/a&b.txt")))
+        );
+        assert_eq!(
+            parse_link("RuneExplorer://open/?x=1&path=/tmp"),
+            Some(Request::Open(p("/tmp")))
+        );
+        assert_eq!(parse_link("runeexplorer://open?path=relative"), None);
+        assert_eq!(parse_link("runeexplorer://delete?path=/tmp"), None);
+        assert_eq!(parse_link("https://open?path=/tmp"), None);
+        assert_eq!(parse_link("runeexplorer://open"), None);
     }
 
     #[test]

@@ -91,8 +91,8 @@
     {"t": 5.9333, "type": "key", "name": "Down", "repeat": true},
     {"t": 5.9667, "type": "key", "name": "Down", "repeat": true},
     {"t": 6.0, "type": "key", "name": "Down", "repeat": true},
-    {"t": 6.5, "type": "scroll", "key": "list", "dy": -3600, "dur": 3.0},
-    {"t": 10.0, "type": "scroll", "key": "list", "dy": 1200, "dur": 1.0},
+    {"t": 6.5, "type": "scroll", "x": 300, "y": 350, "dy": -3600, "dur": 3.0},
+    {"t": 10.0, "type": "scroll", "x": 300, "y": 350, "dy": 1200, "dur": 1.0},
     {"t": 12.0, "type": "mark", "name": "end"}
   ]
 }

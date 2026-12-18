@@ -22,6 +22,16 @@ selected item's path. ⇧⌘C/H/D/O/A/U and ⌥⌘L go to Computer, Home, Deskto
 Applications, Utilities and Downloads. Double-click opens; files open in their default app, folders
 and symlinks to folders open in place.
 
+**Tabs and Split.** ⌘T opens a Tab at the current folder, ⌘W closes it (on the last Tab it closes
+the window; the Dock icon brings it back), ⌃Tab / ⌃⇧Tab or ⇧⌘] / ⇧⌘[ cycle, ⌘1…⌘8 pick a Tab and
+⌘9 the last one. ⌘\ splits the Tab into two Panes side by side, each with its own folder and
+back/forward history; ⌥⌘← / ⌥⌘→ or a click choose which Pane the keyboard drives (its border
+lights up). Unsplitting keeps that Pane.
+
+**Preview Panel.** ⇧⌘P shows or hides a panel on the right with the focused Pane's selected item:
+images, PDF pages, text and code with highlighting, Markdown, audio and video are drawn by Rune;
+everything else goes through an embedded QuickLook view. Size, dates and kind show for all.
+
 **Path bar.** Click the path at the top (or press ⇧⌘G) to type a location: `~` and `..` work,
 Tab completes a folder name, Return goes there, Escape cancels. Clicking a folder in the path goes
 straight to it.
@@ -37,6 +47,14 @@ here with the item selected; *Make Finder the Default File Viewer* gives the rol
 up the change when they restart. It needs the bundled app (`scripts/bundle.sh --install`), which
 declares the bundle id `br.com.p4cs.RuneExplorer`. Folder double-clicks in Finder are not taken
 over (see `docs/adr/0002-*`).
+
+**Finder Extension.** The bundled app embeds a Finder Sync extension (built and signed by
+`scripts/bundle.sh`) that adds *Open in Rune Explorer* for a single folder and *Reveal in Rune
+Explorer* for a file to Finder's right-click menu. It must be enabled once by hand: System
+Settings → General → Login Items & Extensions → Extensions → By App → Rune Explorer (its
+category reads File Providers), then turn on its Finder extension. Check it with
+`pluginkit -m -v -i br.com.p4cs.RuneExplorer.FinderExtension` (a leading `+` means enabled). It
+covers only the startup volume (`/`); external volumes under `/Volumes` are not covered.
 
 **Signing.** `scripts/bundle.sh` signs with one persistent self-signed certificate, *Rune
 Explorer Local Signing*, so the code identity (and with it Accessibility and other privacy grants)

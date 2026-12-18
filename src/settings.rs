@@ -1,4 +1,5 @@
-//! Global settings that outlive a launch: hidden files, sort and column widths. They apply to
+//! Global settings that outlive a launch: hidden files, sort, column widths and whether the
+//! Preview Panel shows. They apply to
 //! every folder, never per folder. Stored with Rune's prefs (`prefs.json` under
 //! `~/Library/Application Support/<bundle id>/`; `RUNE_PREFS_DIR` moves it for tests).
 
@@ -58,6 +59,7 @@ pub struct Saved {
     pub show_hidden: bool,
     pub sort: Sort,
     pub widths: Widths,
+    pub preview: bool,
 }
 
 impl Default for Saved {
@@ -66,6 +68,7 @@ impl Default for Saved {
             show_hidden: false,
             sort: Sort::default(),
             widths: Widths::default(),
+            preview: false,
         }
     }
 }
@@ -77,6 +80,7 @@ pub struct Settings {
 const HIDDEN: &str = "show_hidden";
 const SORT: &str = "sort";
 const WIDTHS: &str = "column_widths";
+const PREVIEW: &str = "preview_panel";
 
 impl Settings {
     pub fn open() -> Settings {
@@ -120,6 +124,7 @@ impl Settings {
             show_hidden: self.prefs.get(HIDDEN).unwrap_or(d.show_hidden),
             sort,
             widths,
+            preview: self.prefs.get(PREVIEW).unwrap_or(d.preview),
         }
     }
 
@@ -140,6 +145,9 @@ impl Settings {
             if before.widths != now.widths {
                 let w = now.widths;
                 self.prefs.set(WIDTHS, &(w.kind, w.size, w.modified))?;
+            }
+            if before.preview != now.preview {
+                self.prefs.set(PREVIEW, &now.preview)?;
             }
             Ok::<(), rune::prefs::PrefsError>(())
         })();
@@ -188,6 +196,7 @@ mod tests {
                 descending: true,
             },
             widths: Widths::default().with(Column::Kind, 5000.0),
+            preview: true,
         };
         s.save(&now);
         let reopened = Settings {

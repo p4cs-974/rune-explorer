@@ -59,7 +59,7 @@ fn file_url_path(rest: &str) -> PathBuf {
     PathBuf::from(percent_decode(path))
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -312,7 +312,7 @@ mod tests {
 
     fn wait_done(rt: &mut Runtime<State>) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !matches!(rt.state.listing.load_state(), LoadState::Done) {
+        while !matches!(rt.state.pane().listing.load_state(), LoadState::Done) {
             assert!(Instant::now() < deadline, "listing never finished loading");
             std::thread::sleep(Duration::from_millis(1));
             rt.frame(1.0 / 60.0);
@@ -444,15 +444,15 @@ mod tests {
 
         rt.update(|s, tx| s.go_to("sub", tx));
         wait_done(&mut rt);
-        assert_eq!(rt.state.history.current(), sub);
+        assert_eq!(rt.state.pane().history.current(), sub);
         assert!(matches!(rt.state.overlay, Overlay::None));
 
         rt.update(|s, tx| s.go_to(file.to_str().unwrap(), tx));
         wait_done(&mut rt);
-        assert_eq!(rt.state.history.current(), sub);
+        assert_eq!(rt.state.pane().history.current(), sub);
         assert!(matches!(rt.state.overlay, Overlay::None));
-        assert_eq!(rt.state.listing.selected(), Some("target.txt"));
-        assert_eq!(rt.state.listing.selected_row(), Some(0));
+        assert_eq!(rt.state.pane().listing.selected(), Some("target.txt"));
+        assert_eq!(rt.state.pane().listing.selected_row(), Some(0));
 
         fs::remove_dir_all(&root).unwrap();
     }
@@ -507,7 +507,7 @@ mod tests {
             mods: Mods::default(),
         });
         wait_done(&mut rt);
-        assert_eq!(rt.state.history.current(), docs);
+        assert_eq!(rt.state.pane().history.current(), docs);
         assert!(matches!(rt.state.overlay, Overlay::None));
 
         fs::remove_dir_all(&root).unwrap();
