@@ -1,0 +1,187 @@
+# Rune Explorer benchmarks
+
+Raw benchmark results live here under `bench/results/` (not git-ignored), ready to be published
+with charts. Every new result file is self-describing JSON (plus CSV for startup runs and the raw
+JSONL frame log for windowed runs) with machine metadata, git state, build configuration and raw
+samples, not only summaries.
+
+## Benchmarks
+
+| Benchmark | Script | What it measures | Windowed? |
+|---|---|---|---|
+| Startup | `scripts/bench-startup.sh [N=20] [PATH]` | Process start -> first presented frame and directory loaded (`rune::process_age`, `src/bench.rs`), wall-clock cross-check, and Rune launch marks (`bench marks {json}`) used for the AppKit-vs-ours split. First run is discarded as a warm-up. | Yes (real window) |
+| Frames | `RUNE_EXPLORER_BIN=target/bench/release/rune-explorer scripts/bench-frames.sh [PATH]` | Per-frame interval, CPU, total and stage times during a scripted 12 s arrow/scroll session on the 100k fixture (`RUNE_FRAME_LOG` + `--window-script`; needs Rune `frame-profile`, in this crate `--features bench`). | Yes (real window) |
+| Sort keys | `scripts/bench-sortkey.sh` | `Listing::push` of 101k shuffled fixture names in the reader's batch sizes, 20 repetitions, three orderings: case-insensitive without packed keys, with packed `u128` keys (v0.0.0), and natural order with packed keys (current). Crate in `bench/sortkey/`, every push recorded. | No |
+| Headless | `scripts/bench-headless.sh` | Runs `cargo test --release -- --ignored --nocapture`: headless 100k streaming/arrow-down/wheel CPU frame times in `src/app.rs` and the `Listing::push` microbench in `src/listing.rs`. No window, no GPU. | No |
+| Frame summary | `python3 scripts/frames-summary.py [--json] <log.jsonl>` | Summarizes any Rune frame log (live-window JSONL, headless JSONL or `--trace` JSONL): n, p50, p95, p99, max and over-8.33/16.7 ms counts. `--json` prints the summary object. | No |
+
+Requirements: `cargo build --release` for startup and headless; `CARGO_TARGET_DIR=target/bench
+cargo build --release --features bench` for frames and tooling; the 100k fixture at `/tmp/rune-explorer-fixture-100k` (`scripts/make-fixture.sh`), created
+by `bench-frames.sh` when missing (headless fails early if it is missing).
+
+`scripts/bench-startup.sh` is paired with `src/bench.rs`: with `RUNE_EXPLORER_BENCH=1` the app
+prints `bench first_frame_ms=.. rows=..`, `bench loaded_ms=.. rows=..` and, after the first
+presented frame, `bench marks {json}`. With `RUNE_EXPLORER_BENCH_EXIT=1` it exits once both the
+loaded line and first-frame+marks are printed.
+
+## File naming and layout
+
+All timestamps are UTC and the filename stamp is the run start time
+(`YYYYMMDDTHHMMSSZ`, e.g. `20261218T031501Z`); if a stem already exists, `-2`, `-3`, ... is added.
+
+```
+bench/results/
+  startup-<timestamp>.json        # metadata + all runs (marks per run) + summary + AppKit split
+  startup-<timestamp>.csv         # one row per run (including warm-up), marks flattened
+  frames-<timestamp>.jsonl        # raw RUNE_FRAME_LOG JSONL, one live-window frame per line
+  frames-<timestamp>.json         # metadata + run settings + frames-summary.py summary
+  headless-<timestamp>.json       # metadata + parsed headless frame times + push microbench
+  historical/                     # imported pre-infrastructure data (see below)
+```
+
+## Shared metadata (all new result JSON)
+
+Every `startup-*.json`, `frames-*.json` and `headless-*.json` starts with these keys (built by
+`scripts/bench_meta.py`):
+
+- `schema_version`: `1`
+- `benchmark`: `"startup"` | `"frames"` | `"headless"`
+- `timestamp`: ISO-8601 UTC, e.g. `2026-12-18T03:15:01Z`
+- `command`: invocation of the bench script as argv list (headless also has `test_command`)
+- `git`: `{ head, branch, dirty, porcelain_count }` (`porcelain_count` = lines in
+  `git status --porcelain`)
+- `build`: `{ cargo_profile, cargo_features, cargo_features_inferred_from_path,
+  cargo_toml_profile_release, cargo_toml_crate_features, rune_dependency }`; for binary benches
+  also `{ binary, binary_bytes, binary_sha256, binary_mtime }`. `cargo_features` is `["bench"]` for
+  `target/bench/release/...` and `[]` for `target/release/...` when inferred from the path; set
+  `RUNE_EXPLORER_FEATURES=bench,...` to override. `binary` is repo-relative.
+- `machine`: `{ model, chip, memory_bytes, memory_gib, macos: { product_name, version, build },
+  displays: [{ name, connection, resolution, refresh_hz, pixels, main, online }] }` from
+  `sysctl -n hw.model`, `sysctl -n machdep.cpu.brand_string`, `sysctl -n hw.memsize`, `sw_vers`,
+  `system_profiler SPDisplaysDataType -json` (serial numbers and display IDs stripped). Paths in
+  the repo are repo-relative and `$HOME` is written as `~`.
+
+### `startup-<timestamp>.json`
+
+- `binary_command`: binary path (repo-relative) plus optional fixture argument
+- `settings`: `runs_requested`, `warmup_runs`, `measured_runs`, `path`, `window_at`,
+  `launch`, `env`, `marks_line`, `csv`
+- `runs[]` (every run, warm-up included): `run`, `warmup`, `first_frame_ms`, `loaded_ms`,
+  `wall_ms`, `rows_first`, `rows_loaded`, `marks_ms` (map name -> ms since process start, or null),
+  `metrics` (Rune marks metrics), `notes` (Rune marks notes), `appkit_split`
+  (`app_object_ms`, `window_native_ms`, `appkit_ms`, `ours_ms`)
+- `summary`: nearest-rank `min`/`p50`/`p95`/`max` + `n` for `first_frame_ms`, `loaded_ms`,
+  `wall_ms`; `rows.first_frame`/`rows.loaded`; `appkit_split` with the same stats for each split
+  component and the `definition` text
+- `startup-<timestamp>.csv`: columns `run, warmup, first_frame_ms, loaded_ms, wall_ms,
+  rows_first, rows_loaded, app_object_ms, window_native_ms, appkit_ms, ours_ms`, then
+  `mark_<name>_ms` for every mark seen and `metric_<name>` for every metric seen.
+
+### Launch marks and the AppKit-vs-ours split
+
+`bench marks` JSON shape: `{"unit": "ms_since_process_start", "marks": {name: ms}, "metrics":
+{name: number}, "notes": {key: string}}`. Marks are recorded by Rune at these call sites (pinned
+Rune rev `97bf84654829ef1f25c41700daa033b90bfc7c77`, read-only copy at `artifacts/rune`):
+
+| Mark | Recorded at | Meaning |
+|---|---|---|
+| `loop.built` | `artifacts/rune/crates/rune-host/src/window/event_loop.rs:308` (docs `crates/rune-core/src/marks.rs:20`) | `EventLoop::build()` finished; on macOS `NSApplication.shared` has been created. Bounds **(a) NSApplication/app object creation** from process start (`0 ms`). |
+| `loop.run` | `artifacts/rune/crates/rune-host/src/window/event_loop.rs:418` | `event_loop.run_app` entered. |
+| `loop.resumed` | `artifacts/rune/crates/rune-host/src/window/handler/lifecycle.rs:11` | `ApplicationHandler::resumed` entered (on macOS after `-[NSApplication finishLaunching]`). |
+| `window.create` | `artifacts/rune/crates/rune-host/src/window/host/create/mod.rs:84` | `Host::try_create` entered. |
+| `window.native` | `artifacts/rune/crates/rune-host/src/window/host/create/mod.rs:119` | `event_loop.create_window` finished (`NSWindow` + view). `window.create -> window.native` bounds **(b) native window creation**. |
+| `frame.first.build` / `frame.first.encoded` | `window/host/draw/frame.rs:640` / `window/host/render/submit.rs:135` (see `artifacts/stage3/h2-report.md`) | First frame view build/layout, encode. |
+| `frame.first.presented` | `artifacts/rune/crates/rune-core/src/marks.rs:274-300` | First frame presented (also stops Rune's pre-first-frame totals). |
+| `text.begin`, `text.fonts`, `app.setup` | `app/runtime_init.rs:31,33,65-66` (see `h2-report.md`) | Text system and app setup. |
+| `window.created` | `window/geometry.rs:252` (see `h2-report.md`) | Right before `App::on_window` callbacks. |
+
+The split in `summary.appkit_split` and per run in `appkit_split`:
+
+- `app_object_ms` = `marks["loop.built"]` (0 ms -> `loop.built`)
+- `window_native_ms` = `marks["window.native"] - marks["window.create"]`
+- `appkit_ms` = `app_object_ms + window_native_ms`
+- `ours_ms` = `first_frame_ms - appkit_ms`
+
+So the headline reads "AppKit: X ms (app object Y + window Z), ours: rest". `ours_ms` is
+everything else in first-frame time: pre-main loader work counted by `process_age()`, loop
+run/resumed handoff, GPU surface/renderer setup, text and app setup, first-frame build, encode and
+present. It is not purely app code.
+
+### `frames-<timestamp>.json` and `.jsonl`
+
+`.jsonl` is the raw live-window `RUNE_FRAME_LOG` (Rune `crates/rune-host/src/frame/live_log.rs`,
+one JSON object per frame; ns times, `t` entry timestamp, `cpu`, `total`, stage fields and `why`).
+Numeric samples are unchanged; when copying to `bench/results/`, absolute home paths in Rune's
+`asked` waker call-site strings are rewritten to `~` so the log can be published. `.json` adds:
+
+- `binary_command`, `settings` (`fixture`, `script`, `window_at`, `launch`,
+  `env`), `run` (`app_exit_status`, `rune_script_lines`)
+- `log`: `{ file, bytes, sha256, format }` pointing at the sibling `.jsonl`
+- `summary`: `frames-summary.py --json` output: `{ format: "live-window", format_description,
+  frames, interval_ms, cpu_ms, total_ms }` where each metric is
+  `{ n, p50, p95, p99, max, over_120, over_60 }` (`over_120` = >8.33 ms, `over_60` = >16.7 ms);
+  `interval_ms` is consecutive `t` differences, `cpu_ms` = `cpu / 1e6`, `total_ms` = `total / 1e6`.
+  For headless/trace logs the format keys are `format: "headless"` (`frame_ms`, `cpu_ms`) or
+  `"trace"` (`interval_ms`, `cpu_ms`).
+
+### `headless-<timestamp>.json`
+
+- `test_command`: `["cargo", "test", "--release", "--", "--ignored", "--nocapture"]`, `fixture`,
+  `exit_code`
+- `tests.headless_100k_frame_times`: `loaded: { rows, ms }`, `slowest_frame: { index, of_frames }`,
+  `phases: { load, arrow-down, wheel: { frames, p50_ms, p95_ms, max_ms, over_8_33_ms } }`
+- `tests.bench_push_101k`: `results: [{ label, total_ms, worst_ms, worst_batch, len }]`
+- `samples: null` and `reason` (also on each test): the ignored tests print only summary lines,
+  not per-frame/per-batch vectors, so raw samples are not available in this JSON.
+- `raw_benchmark_lines`: the exact benchmark lines parsed from the test output.
+
+## Launch modes (windowed benchmarks)
+
+`bench-startup.sh` and `bench-frames.sh` open a real window. By default it is a normal launch:
+the app activates and macOS places the window (the built-in display, here). Two variables give
+the quieter mode used for the v0.0.0 numbers, and each result records which mode ran
+(`settings.launch`, `settings.env`):
+
+- `RUNE_EXPLORER_BENCH_INACTIVE=1`: accessory app, window opens without activating.
+- `RUNE_EXPLORER_WINDOW_AT=x,y`: window origin in global top-left points (e.g. `-485,-1340` on
+  the external display).
+
+Run them with nothing else building or busy on the machine; results are published as-is.
+Windowed `historical/` entries were measured inactive on the external display.
+
+## Historical data (imported from `artifacts/stage3/`)
+
+Raw data predating `bench/results/` was copied into `bench/results/historical/` unchanged. Each
+raw file has a `<name>.meta.json` describing the code state it measured (taken from
+`artifacts/stage3/h1-report.md`, `artifacts/stage3/h2-report.md` and the handoff notes, not
+guessed), its source path and sha256, and machine metadata **captured at import time** (clearly
+marked `machine_metadata_captured_at_import: true`; the original runs saved no machine metadata).
+Frame logs also have a `<name>.summary.json` from `frames-summary.py --json`.
+
+| File(s) | What it measured | Raw samples |
+|---|---|---|
+| `historical/frames-100k.jsonl` + `.summary.json` + `.meta.json` | Before the H1 load-stall fix: real window, 101k fixture, 458 frames, max frame CPU 94.66 ms (frame 1, poll ~84 ms), 2 frames >8.33 ms; pre-H1 `listing.rs`/`fs_reader.rs`/`poll` and pre-H2 Cargo manifest (`artifacts/stage3/Cargo.toml.before-h2`). | Every frame (458 lines). |
+| `historical/h1-frames.jsonl` + `.summary.json` + `.meta.json` | After the H1 fix (sort keys, batch merge, reader-side sorting, bounded poll), pre-lean features: real window, 882 frames, max CPU 13.43 ms (frame 0 startup), max streaming frame 7.26 ms (frame 8), 1 frame >8.33 ms. | Every frame (882 lines). |
+| `historical/final-frames.jsonl` + `.summary.json` + `.meta.json` | Final v0.0.0 build: lean feature set + `codegen-units=1`/`panic="abort"` profile from `h2-report.md` section 3, accessory window on the external display, 466 frames, max CPU 9.01 ms, 1 frame >8.33 ms. | Every frame (466 lines). |
+| `historical/results-windowed.json` + `.meta.json` | H2 startup matrix, windowed N=16 per variant (1 warm-up discarded) for `baseline`, `lean_textfull`, `combined`, `profile_cgu1_abort`; unguarded, host loaded. | Per-run `first_frame_ms` arrays (`raw`) in JSON; summaries only for loaded/cpu; no marks. |
+| `historical/results-headless.json` + `.meta.json` | H2 startup matrix, headless in-process hook (`RUNE_EXPLORER_HEADLESS=1`), N=16 for 10 variants (baseline, lean1, lean_uber, lean_textfull, lean_a11y, lean_menus, profile_s, profile_cgu1_abort, profile_fat, combined). | Per-run `total_ms` arrays (`raw`) in JSON. |
+| `historical/results-env.json` + `.meta.json` | H2 windowed env test, n=8: `combined` vs `combined[RUNE_EXPLORER_PREWARM=1]` (explicit `prewarm_gpu()` in `main`, no gain: p50 116.61 vs 115.92). | Per-run `first_frame_ms` arrays (`raw`) in JSON. |
+
+### Numbers that exist only as console output (no raw log imported)
+
+These were printed or reported in `artifacts/stage3/h1-report.md` / `h2-report.md` but their raw
+samples were not saved, so they are not in `bench/results/`:
+
+- The first manual startup runs, p50 127 ms (console output only; the orchestrator will regenerate
+  with `scripts/bench-startup.sh`).
+- The sort-key microbench, 32 ms -> 7.9 ms (console output only; the orchestrator will regenerate
+  with `scripts/bench-headless.sh`).
+- H1 `bench loaded_ms` 5-run lists (before 269.63/261.06/256.43/259.42/288.13, after
+  287.48/272.69/320.93/286.43/319.69) and the 5 paired baseline/new runs (median 279.87 vs
+  260.92 ms) — report console output only; no raw JSON/log.
+- H2's N=12 seven-variant windowed table and best-of-6 variant ordering, best-of-8 mark breakdown
+  timelines, and `results-headless` per-variant `meta` details are report/console only except
+  where present in `historical/results-*.json`; the raw mark timelines for individual H2 runs were
+  not retained (single-run console output).
+- H1's temporary headless probe (`probe_headless_100k: total=196.66ms frames=32431 ...`) was a
+  removed ignored test and is console output only.
