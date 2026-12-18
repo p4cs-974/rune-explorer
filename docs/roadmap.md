@@ -33,7 +33,12 @@ Browse folders from the home directory, back and forward, parent folder, a path 
 
 - A queue for operations, conflict handling, cut and paste, undo.
 - Drag files out to other apps' Open and Save windows, and copy a file's path.
-- Two ways to delete: ⌫ moves items to the Trash; ⌘⌫ deletes them outright, after a confirmation. This is a deliberate break from Finder, where ⌘⌫ moves to the Trash.
+- Two ways to delete: ⌫ moves items to the Trash; ⌘⌫ deletes them outright, after a confirmation. This is a deliberate break from Finder, where ⌘⌫ moves to the Trash. The confirmation has a "Don't ask again" option, and a setting turns it back on.
+- Undo (⌘Z) and redo (⇧⌘Z) cover every file operation since the app opened, across all its windows, with no step limit, and are cleared on quit:
+  - Rename, move and new folder are reversed; a copy is moved to the Trash.
+  - Move to Trash, and Replace in a name clash, put the item back where it was.
+  - ⌘⌫ can't be undone.
+  - If something else has changed or moved an item since, undo skips that item and says so.
 - Name clashes:
   - Copying or duplicating within the same folder never asks: the copy is named like Finder's (`name copy.ext`, then `name copy 2.ext`).
   - Copying or moving into a folder that already has that name pauses only that operation in the queue and asks once: **Keep Both** (the default; the incoming item becomes `name 2.ext`), **Replace** or **Skip**. Folders also offer **Merge**. "Apply to all" covers the rest of that operation.
@@ -54,5 +59,4 @@ Browse folders from the home directory, back and forward, parent folder, a path 
 - **Decision Model features: dropped for now** (owner's call, 2026-12-18). No milestone. If they come back: the user brings their own endpoint and key, local endpoints and popular APIs both work, and only file names, paths and metadata leave the Mac unless the user turns on contents for a feature. Open questions then:
   - **What the Decision Model decides.** Candidates: where a new download should go, what kind of file something is, which duplicate to keep, and whether to act or ask first.
   - **Which endpoint types to support.** Gemini Decisions (what the author will test with) and Jev share most question shapes. An OpenAI-compatible route with logprobs would cover local models. Claude can't serve as a Decision Model because it returns no logprobs. Gemini's free tier lets Google use inputs to improve its products, with possible human review, so it must never be the default for users. Its terms also allow only the paid tier for users in the EU, Switzerland and the UK.
-- **File-operation details**, to settle before v0.3: how far undo goes.
 - **Manual check:** confirm that an Accessibility permission survives a rebuild of a build signed with the self-signed certificate.
