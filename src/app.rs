@@ -1,4 +1,5 @@
-//! Application state, startup, polling, navigation and key handling.
+//! Window state (Tabs of Panes, the Preview Panel, overlays), startup, polling and key routing.
+//! Navigation commands act on the Focused Pane.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,14 +8,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx, Waker};
 
 use crate::actions::Action;
-use crate::file_viewer;
-use crate::format::Today;
-use crate::fs_reader::{Reader, Update};
-use crate::history::History;
-use crate::listing::{Column, Listing, LoadState, Sort};
+use crate::file_viewer::{self, Request};
+use crate::listing::{Column, Sort};
 use crate::palette::Palette;
+use crate::pane::{Pane, PaneId};
 use crate::path_bar::{self, Target};
+use crate::preview::Preview;
 use crate::settings::{Saved, Settings, Widths};
+use crate::tabs::{Side, Tab, Tabs};
 
 /// What floats over the list and takes the keyboard. Only one at a time.
 pub enum Overlay {
@@ -25,20 +26,17 @@ pub enum Overlay {
 }
 
 pub struct State {
-    pub history: History,
-    pub listing: Listing,
-    pub today: Today,
-    pub widths: Widths,
+    pub tabs: Tabs,
+    /// Hidden files, sort, column widths and whether the Preview Panel shows: global, one copy;
+    /// every Pane's listing follows it.
+    pub prefs: Saved,
+    pub preview: Preview,
     pub overlay: Overlay,
     /// A one-line status message in the titlebar ("Copied path"), cleared on navigation.
     pub notice: Option<String>,
     settings: Settings,
-    /// What `settings` holds on disk, so a save writes only what changed.
-    reader: Reader,
     wake: Waker,
     notices: (Sender<String>, Receiver<String>),
-    typeahead: String,
-    typeahead_at: f64,
 }
 
 /// `rune-explorer [PATH]`: PATH if given, else $HOME.
@@ -49,7 +47,7 @@ fn start_dir() -> PathBuf {
         .map_or_else(path_bar::home, PathBuf::from)
 }
 
-fn folder_title(path: &Path) -> String {
+pub fn folder_title(path: &Path) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
@@ -58,134 +56,224 @@ fn folder_title(path: &Path) -> String {
 }
 
 fn state_at(path: PathBuf, settings: Settings) -> State {
-    let saved = settings.load();
+    let prefs = settings.load();
     let no_wake: Waker = Arc::new(|| {});
     State {
-        history: History::new(path),
-        listing: Listing::new(saved.show_hidden, saved.sort),
-        today: Today::now(),
-        widths: saved.widths,
+        tabs: Tabs::new(Tab::new(Pane::new(path, &prefs, no_wake.clone()))),
+        preview: Preview::default(),
+        prefs,
         overlay: Overlay::None,
         notice: None,
         settings,
-        reader: Reader::new(no_wake.clone()),
         wake: no_wake,
         notices: mpsc::channel(),
-        typeahead: String::new(),
-        typeahead_at: 0.0,
     }
 }
 
 impl State {
-    /// The folder this Pane shows, spelled the way the user got there.
+    /// The Focused Pane: the active Tab's focused side.
+    pub fn pane(&self) -> &Pane {
+        self.tabs.active().focused()
+    }
+
+    pub fn pane_mut(&mut self) -> &mut Pane {
+        self.tabs.active_mut().focused_mut()
+    }
+
+    /// The Focused Pane's Location.
     pub fn location(&self) -> &Path {
-        self.history.current()
+        self.pane().location()
+    }
+
+    fn new_pane(&self, at: &Path) -> Pane {
+        Pane::new(at.to_path_buf(), &self.prefs, self.wake.clone())
+    }
+
+    /// Focuses Pane `id` of the active Tab (a click in it); other Tabs' Panes are not visible.
+    pub fn focus_pane(&mut self, id: PaneId) {
+        let tab = self.tabs.active_mut();
+        if let Some(side) = tab.side_of(id) {
+            tab.set_focus(side);
+        }
+    }
+
+    /// Focuses the Pane on `side` of the active Tab when it is split.
+    pub fn focus_side(&mut self, side: Side, tx: &mut Tx) {
+        if self.tabs.active().focus() != side {
+            self.close_overlay(tx);
+            self.tabs.active_mut().set_focus(side);
+            self.retitle(tx);
+        }
+    }
+
+    /// ⌘T: a new Tab after this one, at the Focused Pane's Location.
+    pub fn new_tab(&mut self, tx: &mut Tx) {
+        let mut pane = self.new_pane(self.location());
+        pane.start_load();
+        self.tabs.open(Tab::new(pane));
+        self.after_switch(tx);
+    }
+
+    /// ⌘W: closes the active Tab; the last one closes the window, like Finder (the app keeps
+    /// running and the Dock icon brings the window back).
+    pub fn close_tab(&mut self, tx: &mut Tx) {
+        if self.tabs.close(self.tabs.active_index()) {
+            self.after_switch(tx);
+        } else {
+            tx.close_window();
+        }
+    }
+
+    pub fn select_tab(&mut self, index: usize, tx: &mut Tx) {
+        self.tabs.select(index);
+        self.after_switch(tx);
+    }
+
+    pub fn next_tab(&mut self, tx: &mut Tx) {
+        self.tabs.next();
+        self.after_switch(tx);
+    }
+
+    pub fn previous_tab(&mut self, tx: &mut Tx) {
+        self.tabs.previous();
+        self.after_switch(tx);
+    }
+
+    /// Split on shows a second Pane at the same Location and focuses it; off keeps the Focused
+    /// Pane.
+    pub fn toggle_split(&mut self, tx: &mut Tx) {
+        let on = !self.tabs.active().is_split();
+        let (prefs, wake) = (self.prefs, self.wake.clone());
+        self.tabs.active_mut().set_split(on, |at| {
+            let mut pane = Pane::new(at.to_path_buf(), &prefs, wake);
+            pane.start_load();
+            pane
+        });
+        self.after_switch(tx);
+    }
+
+    pub fn toggle_preview(&mut self, tx: &mut Tx) {
+        self.prefs.preview = !self.prefs.preview;
+        self.save_settings();
+        tx.instant();
+    }
+
+    fn after_switch(&mut self, tx: &mut Tx) {
+        self.close_overlay(tx);
+        self.notice = None;
+        tx.instant();
+        self.retitle(tx);
+    }
+
+    fn retitle(&self, tx: &mut Tx) {
+        tx.set_title(folder_title(self.location()));
     }
 
     pub fn navigate(&mut self, to: PathBuf, tx: &mut Tx) {
-        self.history.go(to);
-        self.load(tx);
+        self.notice = None;
+        self.pane_mut().navigate(to, tx);
+        self.retitle(tx);
     }
 
     pub fn back(&mut self, tx: &mut Tx) {
-        if self.history.back() {
-            self.load(tx);
-        }
+        self.notice = None;
+        self.pane_mut().back(tx);
+        self.retitle(tx);
     }
 
     pub fn forward(&mut self, tx: &mut Tx) {
-        if self.history.forward() {
-            self.load(tx);
-        }
+        self.notice = None;
+        self.pane_mut().forward(tx);
+        self.retitle(tx);
     }
 
     pub fn parent(&mut self, tx: &mut Tx) {
-        let current = self.location().to_path_buf();
-        let Some(parent) = current.parent().map(Path::to_path_buf) else {
-            return;
-        };
-        let came_from = current
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-        self.navigate(parent, tx);
-        if let Some(name) = came_from {
-            self.listing.select_name(Some(name.into_boxed_str()));
-        }
-    }
-
-    /// Opens a folder (or a symlink to one) in place; anything else goes to its default app.
-    pub fn open(&mut self, name: &str, tx: &mut Tx) {
-        let Some(row) = self.listing.row_of(name) else {
-            return;
-        };
-        let path = self.location().join(name);
-        if self.listing.get(row).kind.is_folder() {
-            self.navigate(path, tx);
-        } else {
-            let _ = tx.open_path(path);
-        }
+        self.notice = None;
+        self.pane_mut().parent(tx);
+        self.retitle(tx);
     }
 
     pub fn open_selected(&mut self, tx: &mut Tx) {
-        if let Some(name) = self.listing.selected().map(str::to_owned) {
-            self.open(&name, tx);
+        self.notice = None;
+        self.pane_mut().open_selected(tx);
+        self.retitle(tx);
+    }
+
+    /// Opens item `name` of Pane `id` (a double-click), focusing that Pane first.
+    pub fn open_in(&mut self, id: PaneId, name: &str, tx: &mut Tx) {
+        self.focus_pane(id);
+        self.notice = None;
+        self.pane_mut().open(name, tx);
+        self.retitle(tx);
+    }
+
+    /// A click in Pane `id` focuses it.
+    pub fn focus_pane_by_click(&mut self, id: PaneId, tx: &mut Tx) {
+        if self.pane().id != id {
+            self.close_overlay(tx);
+            self.focus_pane(id);
+            self.retitle(tx);
+            tx.instant();
         }
     }
 
-    /// The selected item's path, else the Location's.
-    pub fn selected_path(&self) -> PathBuf {
-        match self.listing.selected() {
-            Some(name) => self.location().join(name),
-            None => self.location().to_path_buf(),
-        }
+    /// Selects item `name` of Pane `id` (a click), focusing that Pane.
+    pub fn select_in(&mut self, id: PaneId, name: &str, tx: &mut Tx) {
+        self.focus_pane_by_click(id, tx);
+        self.pane_mut().select(name);
+    }
+
+    pub fn select(&mut self, name: &str) {
+        self.pane_mut().select(name);
     }
 
     pub fn copy_path(&mut self, tx: &mut Tx) {
-        let path = self.selected_path();
+        let path = self.pane().selected_path();
         tx.copy(path.to_string_lossy().into_owned());
         self.notice = Some(format!("Copied {}", path.display()));
     }
 
     pub fn toggle_hidden(&mut self, tx: &mut Tx) {
-        let on = !self.listing.show_hidden();
-        self.listing.set_show_hidden(on);
+        self.prefs.show_hidden = !self.prefs.show_hidden;
+        let on = self.prefs.show_hidden;
+        for pane in self.tabs.panes_mut() {
+            pane.listing.set_show_hidden(on);
+        }
         self.save_settings();
         tx.instant();
     }
 
-    /// Sorts by `column`; the column already sorted by flips direction. Size and dates start
-    /// largest and newest first, names and kinds A to Z, as Finder's do.
+    /// Sorts every Pane by `column`; the column already sorted by flips direction. Size and
+    /// dates start largest and newest first, names and kinds A to Z, as Finder's do.
     pub fn sort_by(&mut self, column: Column, tx: &mut Tx) {
-        let now = self.listing.sort();
-        let sort = if now.column == column {
-            Sort {
-                column,
-                descending: !now.descending,
-            }
-        } else {
-            Sort {
-                column,
-                descending: matches!(column, Column::Size | Column::Modified),
-            }
+        let now = self.prefs.sort;
+        self.prefs.sort = Sort {
+            column,
+            descending: if now.column == column {
+                !now.descending
+            } else {
+                matches!(column, Column::Size | Column::Modified)
+            },
         };
-        self.listing.set_sort(sort);
+        let sort = self.prefs.sort;
+        for pane in self.tabs.panes_mut() {
+            pane.listing.set_sort(sort);
+        }
         self.save_settings();
-        self.reveal_selection(tx);
+        for (_, pane) in self.tabs.active().panes() {
+            pane.reveal_selection(tx);
+        }
         tx.instant();
     }
 
     /// Column widths while a divider drags; `save_settings` when it is let go.
     pub fn set_widths(&mut self, widths: Widths) {
-        self.widths = widths;
+        self.prefs.widths = widths;
     }
 
     /// Persists hidden files, sort and widths, writing only what changed.
     pub fn save_settings(&mut self) {
-        self.settings.save(&Saved {
-            show_hidden: self.listing.show_hidden(),
-            sort: self.listing.sort(),
-            widths: self.widths,
-        });
+        self.settings.save(&self.prefs);
     }
 
     pub fn open_palette(&mut self, tx: &mut Tx) {
@@ -230,8 +318,9 @@ impl State {
         }
     }
 
-    /// A reveal request ("Show in Finder" in another app): opens the folder holding `path` with
-    /// it selected, and brings the window forward.
+    /// A reveal request ("Show in Finder" in another app, "Reveal in Rune Explorer" in Finder):
+    /// opens the folder holding `path` in the Focused Pane with it selected, and brings the
+    /// window forward.
     pub fn reveal(&mut self, path: &Path, tx: &mut Tx) {
         let (folder, name) = file_viewer::reveal_target(path);
         self.close_overlay(tx);
@@ -240,7 +329,17 @@ impl State {
         }
         if let Some(name) = name {
             self.select(&name);
-            self.reveal_selection(tx);
+            self.pane().reveal_selection(tx);
+        }
+        tx.focus_window("main");
+    }
+
+    /// "Open in Rune Explorer" from Finder: shows folder `path` in the Focused Pane.
+    pub fn open_folder(&mut self, path: &Path, tx: &mut Tx) {
+        self.close_overlay(tx);
+        let folder = path_bar::fold(path);
+        if self.location() != folder {
+            self.navigate(folder, tx);
         }
         tx.focus_window("main");
     }
@@ -266,29 +365,9 @@ impl State {
         });
     }
 
-    pub fn select(&mut self, name: &str) {
-        self.listing.select_name(Some(name.into()));
-    }
-
-    fn start_load(&mut self) {
-        self.listing = Listing::new(self.listing.show_hidden(), self.listing.sort());
-        self.today = Today::now();
-        self.typeahead.clear();
-        self.notice = None;
-        self.reader.read(self.location().to_path_buf());
-    }
-
+    #[cfg(test)]
     fn load(&mut self, tx: &mut Tx) {
-        self.start_load();
-        tx.instant();
-        tx.scroll_to_y("list", 0.0);
-        tx.set_title(folder_title(self.location()));
-    }
-
-    fn reveal_selection(&self, tx: &mut Tx) {
-        if let Some(name) = self.listing.selected() {
-            tx.scroll_into_view_in("list", name);
-        }
+        self.pane_mut().load(tx);
     }
 }
 
@@ -296,58 +375,42 @@ fn init() -> State {
     state_at(start_dir(), Settings::open())
 }
 
-/// Runs before the first frame with the waker the reader thread signals, so the first
-/// read of $HOME starts before anything is drawn.
+/// Runs before the first frame with the waker reader threads signal, so the first read of
+/// $HOME starts before anything is drawn.
 fn setup(s: &mut State, wake: Waker) {
-    s.reader = Reader::new(wake.clone());
-    s.wake = wake;
-    s.start_load();
+    s.wake = wake.clone();
+    s.preview.set_waker(wake.clone());
+    let path = s.location().to_path_buf();
+    let mut pane = Pane::new(path, &s.prefs, wake);
+    pane.start_load();
+    s.tabs = Tabs::new(Tab::new(pane));
 }
 
-/// Drains queued reader updates, bounded so one frame never absorbs a whole directory;
-/// true when anything visible changed. Work left over asks for the next frame.
+/// Drains queued reader updates for every Pane, bounded so one frame never absorbs a whole
+/// directory; true when anything visible changed. Work left over asks for the next frame.
+/// Then points the Preview Panel at the Focused Pane's selection (poll also runs after every
+/// handler, so this is the one place the panel follows the selection).
 pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     const MAX_ENTRIES_PER_POLL: usize = 131_072;
     let mut changed = false;
-    let mut got_entries = false;
-    let mut drained = 0usize;
     let mut more = false;
-    while let Some(update) = s.reader.try_recv() {
-        match update {
-            Update::Entries(batch) => {
-                drained += batch.len();
-                s.listing.push(batch);
-                got_entries = true;
-                changed = true;
-                if drained >= MAX_ENTRIES_PER_POLL {
-                    more = true;
-                    break;
-                }
-            }
-            Update::Done => {
-                if matches!(s.listing.load_state(), LoadState::Loading) {
-                    s.listing.finish();
-                    changed = true;
-                }
-            }
-            Update::Failed(err) => {
-                s.listing.fail(err);
-                changed = true;
-            }
-        }
+    for pane in s.tabs.panes_mut() {
+        let polled = pane.poll(MAX_ENTRIES_PER_POLL, tx);
+        changed |= polled.changed;
+        more |= polled.more;
     }
     while let Ok(notice) = s.notices.1.try_recv() {
         s.notice = Some(notice);
         changed = true;
     }
+    let target = s.prefs.preview.then(|| s.pane().selected_item()).flatten();
+    s.preview.follow(target.as_deref());
+    changed |= s.preview.poll();
     if more {
         tx.wake_after(std::time::Duration::ZERO);
     }
     if tx.frame_id() <= 1 {
-        tx.set_title(folder_title(s.location()));
-    }
-    if got_entries {
-        s.reveal_selection(tx);
+        s.retitle(tx);
     }
     if changed {
         tx.instant();
@@ -377,47 +440,14 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
     if k.mods.cmd || k.mods.ctrl {
         return false;
     }
-
-    match &k.key {
-        Key::Up => {
-            s.listing.move_selection(-1);
-            s.reveal_selection(tx);
-            true
-        }
-        Key::Down => {
-            s.listing.move_selection(1);
-            s.reveal_selection(tx);
-            true
-        }
-        Key::Home => {
-            s.listing.select_row(0);
-            s.reveal_selection(tx);
-            true
-        }
-        Key::End => {
-            s.listing.select_row(s.listing.len().saturating_sub(1));
-            s.reveal_selection(tx);
-            true
-        }
-        Key::Enter => {
-            s.open_selected(tx);
-            true
-        }
-        Key::Text(text) if text.as_str() != " " => {
-            let now = tx.clock();
-            if now - s.typeahead_at > 1.0 {
-                s.typeahead.clear();
-            }
-            s.typeahead.push_str(text);
-            s.typeahead_at = now;
-            if let Some(row) = s.listing.find_prefix(&s.typeahead) {
-                s.listing.select_row(row);
-                s.reveal_selection(tx);
-            }
-            true
-        }
-        _ => false,
+    if matches!(k.key, Key::Enter) {
+        s.notice = None;
     }
+    let handled = s.pane_mut().key(k, tx);
+    if matches!(k.key, Key::Enter) {
+        s.retitle(tx);
+    }
+    handled
 }
 
 /// Reveal requests from other apps (`NSFileViewer`, ADR 0002) arrive as open-documents Apple
@@ -428,7 +458,17 @@ fn on_open_files(s: &mut State, paths: &[PathBuf], tx: &mut Tx) {
     }
 }
 
+/// `runeexplorer://` links from the Finder Extension.
+fn on_open_url(s: &mut State, url: &str, tx: &mut Tx) {
+    match file_viewer::parse_link(url) {
+        Some(Request::Open(path)) => s.open_folder(&path, tx),
+        Some(Request::Reveal(path)) => s.reveal(&path, tx),
+        None => {}
+    }
+}
+
 /// The app with its drawn titlebar: the window buttons sit centred in the view's titlebar band.
+/// Closing the window (⌘W on the last Tab) keeps the app running; the Dock icon reopens it.
 pub fn app() -> rune::App<State> {
     let buttons_y = (crate::view::TITLEBAR_H - rune::Chrome::TRAFFIC_LIGHT) / 2.0;
     let mut app = rune::App::new(spec())
@@ -438,7 +478,9 @@ pub fn app() -> rune::App<State> {
             traffic_lights: Some((buttons_y + 2.0, buttons_y)),
             drag_regions: true,
         })
-        .on_open_files(on_open_files);
+        .keep_running()
+        .on_open_files(on_open_files)
+        .on_open_url(on_open_url);
     for item in crate::actions::menu_items() {
         app = app.menu_item(item);
     }
@@ -450,7 +492,12 @@ fn spec() -> AppSpec<State> {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("Rune Explorer", (960.0, 620.0), init, crate::view::view)
+        ..AppSpec::new(
+            "Rune Explorer",
+            crate::bench::window_size().unwrap_or((960.0, 620.0)),
+            init,
+            crate::view::view,
+        )
     }
 }
 
@@ -466,8 +513,19 @@ pub fn test_runtime(dir: PathBuf) -> rune::Runtime<State> {
     rt.poll = Some(poll);
     rt.on_key = Some(on_key);
     rt.update(|s: &mut State, tx: &mut Tx| s.load(tx));
+    wait_loaded(&mut rt);
+    rt
+}
+
+/// Frames until every Pane has finished loading, then one more.
+#[cfg(test)]
+pub fn wait_loaded(rt: &mut rune::Runtime<State>) {
+    use crate::listing::LoadState;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while matches!(rt.state.listing.load_state(), LoadState::Loading) {
+    while rt.state.tabs.iter().any(|t| {
+        t.panes()
+            .any(|(_, p)| matches!(p.listing.load_state(), LoadState::Loading))
+    }) {
         assert!(
             std::time::Instant::now() < deadline,
             "listing never finished loading"
@@ -476,13 +534,13 @@ pub fn test_runtime(dir: PathBuf) -> rune::Runtime<State> {
         rt.frame(1.0 / 60.0);
     }
     rt.frame(1.0 / 60.0);
-    rt
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fs_reader::Kind;
+    use crate::listing::LoadState;
     use rune::{Env, Key, Mods, Runtime};
     use std::fs;
     use std::thread;
@@ -512,53 +570,43 @@ mod tests {
         rt.frame(0.0);
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !(matches!(rt.state.listing.load_state(), LoadState::Done)
-            && rt.state.listing.len() == 3)
+        while !(matches!(rt.state.pane().listing.load_state(), LoadState::Done)
+            && rt.state.pane().listing.len() == 3)
         {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for listing: len={} state={:?}",
-                rt.state.listing.len(),
-                rt.state.listing.load_state()
+                rt.state.pane().listing.len(),
+                rt.state.pane().listing.load_state()
             );
             thread::sleep(Duration::from_millis(2));
             rt.frame(1.0 / 60.0);
         }
         rt.frame(0.0);
 
-        assert_eq!(rt.state.listing.len(), 3);
-        assert_eq!(&*rt.state.listing.get(0).name, "sub");
-        assert_eq!(&*rt.state.listing.get(1).name, "a.txt");
-        assert_eq!(&*rt.state.listing.get(2).name, "b.txt");
+        assert_eq!(rt.state.pane().listing.len(), 3);
+        assert_eq!(&*rt.state.pane().listing.get(0).name, "sub");
+        assert_eq!(&*rt.state.pane().listing.get(1).name, "a.txt");
+        assert_eq!(&*rt.state.pane().listing.get(2).name, "b.txt");
         for row in ["sub", "a.txt", "b.txt"] {
             assert!(rt.find(row).is_some(), "row {row} was not rendered");
         }
 
-        assert_eq!(rt.state.listing.selected(), None);
+        assert_eq!(rt.state.pane().listing.selected(), None);
         rt.key(KeyEvent {
             key: Key::Down,
             mods: Mods::default(),
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.listing.selected(), Some("sub"));
+        assert_eq!(rt.state.pane().listing.selected(), Some("sub"));
         rt.key(KeyEvent {
             key: Key::Down,
             mods: Mods::default(),
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.listing.selected(), Some("a.txt"));
+        assert_eq!(rt.state.pane().listing.selected(), Some("a.txt"));
 
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    fn wait_loaded(rt: &mut Runtime<State>) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while matches!(rt.state.listing.load_state(), LoadState::Loading) {
-            assert!(Instant::now() < deadline, "listing never finished loading");
-            thread::sleep(Duration::from_millis(1));
-            rt.frame(1.0 / 60.0);
-        }
-        rt.frame(1.0 / 60.0);
     }
 
     fn press(rt: &mut Runtime<State>, key: Key, mods: Mods) {
@@ -588,13 +636,13 @@ mod tests {
         rt.on_key = Some(on_key);
         rt.update(|s: &mut State, tx: &mut Tx| s.load(tx));
         wait_loaded(&mut rt);
-        assert_eq!(rt.state.listing.len(), 4, "dotfile hidden by default");
+        assert_eq!(rt.state.pane().listing.len(), 4, "dotfile hidden by default");
 
         // Type-to-select by prefix: "b" then "r" picks bravo.txt, not beta.txt.
         press(&mut rt, Key::Text("b".into()), Mods::default());
-        assert_eq!(rt.state.listing.selected(), Some("beta.txt"));
+        assert_eq!(rt.state.pane().listing.selected(), Some("beta.txt"));
         press(&mut rt, Key::Text("r".into()), Mods::default());
-        assert_eq!(rt.state.listing.selected(), Some("bravo.txt"));
+        assert_eq!(rt.state.pane().listing.selected(), Some("bravo.txt"));
 
         // Cmd+Shift+. shows hidden files and keeps the selection.
         press(
@@ -606,27 +654,27 @@ mod tests {
                 ..Mods::default()
             },
         );
-        assert_eq!(rt.state.listing.len(), 5);
-        assert_eq!(rt.state.listing.selected(), Some("bravo.txt"));
+        assert_eq!(rt.state.pane().listing.len(), 5);
+        assert_eq!(rt.state.pane().listing.selected(), Some("bravo.txt"));
 
         // Enter opens a folder; Cmd+Up returns with the folder we came from selected.
         press(&mut rt, Key::Home, Mods::default());
-        assert_eq!(rt.state.listing.selected(), Some("inner"));
+        assert_eq!(rt.state.pane().listing.selected(), Some("inner"));
         press(&mut rt, Key::Enter, Mods::default());
         wait_loaded(&mut rt);
-        assert_eq!(rt.state.history.current(), dir.join("inner"));
+        assert_eq!(rt.state.pane().history.current(), dir.join("inner"));
         press(&mut rt, Key::Up, cmd);
         wait_loaded(&mut rt);
-        assert_eq!(rt.state.history.current(), dir);
-        assert_eq!(rt.state.listing.selected(), Some("inner"));
+        assert_eq!(rt.state.pane().history.current(), dir);
+        assert_eq!(rt.state.pane().listing.selected(), Some("inner"));
 
         // Cmd+[ / Cmd+] walk the history.
         press(&mut rt, Key::Command('['), cmd);
         wait_loaded(&mut rt);
-        assert_eq!(rt.state.history.current(), dir.join("inner"));
+        assert_eq!(rt.state.pane().history.current(), dir.join("inner"));
         press(&mut rt, Key::Command(']'), cmd);
         wait_loaded(&mut rt);
-        assert_eq!(rt.state.history.current(), dir);
+        assert_eq!(rt.state.pane().history.current(), dir);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -663,19 +711,19 @@ mod tests {
         rt.update(|s: &mut State, tx: &mut Tx| s.load(tx));
         wait_loaded(&mut rt);
         assert_eq!(
-            rt.state.history.current(),
+            rt.state.pane().history.current(),
             here,
             "the start path is not resolved"
         );
         let kind_of = |rt: &Runtime<State>, name: &str| {
-            let row = rt.state.listing.row_of(name).unwrap();
-            rt.state.listing.get(row).kind
+            let row = rt.state.pane().listing.row_of(name).unwrap();
+            rt.state.pane().listing.get(row).kind
         };
         assert_eq!(kind_of(&rt, "shortcut"), Kind::SymlinkDir);
         assert_eq!(kind_of(&rt, "note-link"), Kind::Symlink);
         // Listed with the folders: shortcut, then the files.
-        let names: Vec<_> = (0..rt.state.listing.len())
-            .map(|r| rt.state.listing.get(r).name.to_string())
+        let names: Vec<_> = (0..rt.state.pane().listing.len())
+            .map(|r| rt.state.pane().listing.get(r).name.to_string())
             .collect();
         assert_eq!(names, ["shortcut", "note-link", "note.txt"]);
 
@@ -684,33 +732,33 @@ mod tests {
         press(&mut rt, Key::Enter, Mods::default());
         wait_loaded(&mut rt);
         let shortcut = here.join("shortcut");
-        assert_eq!(rt.state.history.current(), shortcut);
-        assert_eq!(rt.state.listing.len(), 1);
-        assert_eq!(&*rt.state.listing.get(0).name, "inside");
+        assert_eq!(rt.state.pane().history.current(), shortcut);
+        assert_eq!(rt.state.pane().listing.len(), 1);
+        assert_eq!(&*rt.state.pane().listing.get(0).name, "inside");
         assert!(rt.find("crumb-0").is_some());
 
         // Deeper, then Cmd+Up twice walks back through the symlink, not to `elsewhere`.
         rt.update(|s: &mut State, _: &mut Tx| s.select("inside"));
         press(&mut rt, Key::Enter, Mods::default());
         wait_loaded(&mut rt);
-        assert_eq!(rt.state.history.current(), shortcut.join("inside"));
+        assert_eq!(rt.state.pane().history.current(), shortcut.join("inside"));
         let cmd = Mods {
             cmd: true,
             ..Mods::default()
         };
         press(&mut rt, Key::Up, cmd);
         wait_loaded(&mut rt);
-        assert_eq!(rt.state.history.current(), shortcut);
-        assert_eq!(rt.state.listing.selected(), Some("inside"));
+        assert_eq!(rt.state.pane().history.current(), shortcut);
+        assert_eq!(rt.state.pane().listing.selected(), Some("inside"));
         press(&mut rt, Key::Up, cmd);
         wait_loaded(&mut rt);
-        assert_eq!(rt.state.history.current(), here);
-        assert_eq!(rt.state.listing.selected(), Some("shortcut"));
+        assert_eq!(rt.state.pane().history.current(), here);
+        assert_eq!(rt.state.pane().listing.selected(), Some("shortcut"));
 
         // Back returns to the symlinked path too.
         press(&mut rt, Key::Command('['), cmd);
         wait_loaded(&mut rt);
-        assert_eq!(rt.state.history.current(), shortcut);
+        assert_eq!(rt.state.pane().history.current(), shortcut);
 
         fs::remove_dir_all(&root).unwrap();
     }
@@ -753,17 +801,17 @@ mod tests {
         };
 
         let mut load = Vec::new();
-        while matches!(rt.state.listing.load_state(), LoadState::Loading) {
+        while matches!(rt.state.pane().listing.load_state(), LoadState::Loading) {
             frame(&mut rt, &mut load);
             thread::sleep(Duration::from_millis(1));
         }
         eprintln!(
             "loaded {} rows in {:.1}ms",
-            rt.state.listing.len(),
+            rt.state.pane().listing.len(),
             started.elapsed().as_secs_f64() * 1e3
         );
         rt.frame(1.0 / 120.0);
-        let first = rt.state.listing.get(0).name.to_string();
+        let first = rt.state.pane().listing.get(0).name.to_string();
         assert!(
             rt.find(&first).is_some(),
             "streaming in scrolled the list away from its first row"
@@ -782,10 +830,11 @@ mod tests {
             });
             frame(&mut rt, &mut keys);
         }
-        assert_eq!(rt.state.listing.selected_row(), Some(299));
+        assert_eq!(rt.state.pane().listing.selected_row(), Some(299));
         report("arrow-down", keys);
 
-        let (x, y) = rt.find("list").expect("list viewport");
+        let list = rt.state.pane().list_key();
+        let (x, y) = rt.find(&list).expect("list viewport");
         let mut wheel = Vec::new();
         for _ in 0..300 {
             rt.wheel(x, y, -120.0);
@@ -800,7 +849,7 @@ mod tests {
         // Leaving and coming back starts at the top again.
         rt.update(|s: &mut State, tx: &mut Tx| s.parent(tx));
         rt.update(|s: &mut State, tx: &mut Tx| s.back(tx));
-        while matches!(rt.state.listing.load_state(), LoadState::Loading) {
+        while matches!(rt.state.pane().listing.load_state(), LoadState::Loading) {
             rt.frame(1.0 / 120.0);
             thread::sleep(Duration::from_millis(1));
         }
@@ -811,5 +860,83 @@ mod tests {
             rt.find(&first).is_some(),
             "navigating back did not reset the scroll to the top"
         );
+    }
+
+    /// Tabs and Split from the keyboard: each Pane keeps its own Location and history, keys go
+    /// to the Focused Pane, and Split off keeps the Focused Pane.
+    #[test]
+    fn tabs_and_split_keep_each_panes_location_and_history() {
+        let root = std::env::temp_dir().join(format!("rune_explorer_tabs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("left/inner")).unwrap();
+        fs::create_dir_all(root.join("right")).unwrap();
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let mut rt = test_runtime(root.join("left"));
+
+        // ⌘\ splits: the new right Pane opens at the same Location and takes focus.
+        press(&mut rt, Key::Command('\\'), cmd);
+        wait_loaded(&mut rt);
+        assert!(rt.state.tabs.active().is_split());
+        assert_eq!(rt.state.tabs.active().focus(), Side::Right);
+        assert_eq!(rt.state.location(), root.join("left"));
+        rt.update(|s: &mut State, tx: &mut Tx| s.navigate(root.join("right"), tx));
+        wait_loaded(&mut rt);
+
+        // ⌥⌘← focuses the left Pane; Return opens its selection there only.
+        let alt_cmd = Mods {
+            cmd: true,
+            alt: true,
+            ..Mods::default()
+        };
+        press(&mut rt, Key::Left, alt_cmd);
+        assert_eq!(rt.state.tabs.active().focus(), Side::Left);
+        press(&mut rt, Key::Down, Mods::default());
+        press(&mut rt, Key::Enter, Mods::default());
+        wait_loaded(&mut rt);
+        assert_eq!(rt.state.location(), root.join("left/inner"));
+        let locations: Vec<_> = rt
+            .state
+            .tabs
+            .active()
+            .panes()
+            .map(|(_, p)| p.location().to_path_buf())
+            .collect();
+        assert_eq!(locations, [root.join("left/inner"), root.join("right")]);
+        // Back in the left Pane walks the left history, not the right one.
+        press(&mut rt, Key::Command('['), cmd);
+        wait_loaded(&mut rt);
+        assert_eq!(rt.state.location(), root.join("left"));
+
+        // Split off keeps the Focused Pane (left), on ⌘\ again.
+        press(&mut rt, Key::Command('\\'), cmd);
+        assert!(!rt.state.tabs.active().is_split());
+        assert_eq!(rt.state.location(), root.join("left"));
+        assert!(rt.state.pane().history.can_forward(), "its history came along");
+
+        // ⌘T opens a Tab at the same Location; ⌘W closes it; ⌃Tab cycles.
+        press(&mut rt, Key::Command('t'), cmd);
+        wait_loaded(&mut rt);
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(rt.state.tabs.active_index(), 1);
+        assert_eq!(rt.state.location(), root.join("left"));
+        assert!(!rt.state.pane().history.can_back(), "a new Tab starts its own history");
+        press(
+            &mut rt,
+            Key::Tab,
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        assert_eq!(rt.state.tabs.active_index(), 0);
+        press(&mut rt, Key::Command('2'), cmd);
+        assert_eq!(rt.state.tabs.active_index(), 1);
+        press(&mut rt, Key::Command('w'), cmd);
+        assert_eq!(rt.state.tabs.len(), 1);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

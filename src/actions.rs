@@ -9,6 +9,7 @@ use rune::{Chord, ChordKey, ChordMod, KeyEvent, MenuItem, Tx};
 use crate::app::{Overlay, State};
 use crate::listing::Column;
 use crate::path_bar::home;
+use crate::tabs::Side;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -31,6 +32,16 @@ pub enum Action {
     Applications,
     Utilities,
     GoToFolder,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    /// Tab 1…8 (⌘1…⌘8); `Tab(9)` is the last Tab (⌘9), as in Safari and Finder.
+    Tab(u8),
+    ToggleSplit,
+    FocusLeftPane,
+    FocusRightPane,
+    TogglePreview,
     MakeDefaultViewer,
     RestoreFinderViewer,
 }
@@ -50,6 +61,33 @@ const fn shift_cmd(c: char) -> Chord {
 const fn alt_cmd(c: char) -> Chord {
     cmd(c).with(ChordMod::Alt)
 }
+
+const fn ctrl(key: ChordKey) -> Chord {
+    Chord::new(key).with(ChordMod::Ctrl)
+}
+
+const TAB_TITLES: [&str; 9] = [
+    "Show Tab 1",
+    "Show Tab 2",
+    "Show Tab 3",
+    "Show Tab 4",
+    "Show Tab 5",
+    "Show Tab 6",
+    "Show Tab 7",
+    "Show Tab 8",
+    "Show Last Tab",
+];
+const TAB_KEYS: [&[Chord]; 9] = [
+    &[cmd('1')],
+    &[cmd('2')],
+    &[cmd('3')],
+    &[cmd('4')],
+    &[cmd('5')],
+    &[cmd('6')],
+    &[cmd('7')],
+    &[cmd('8')],
+    &[cmd('9')],
+];
 
 /// Finder's Sort By chords.
 const fn ctrl_alt_cmd(c: char) -> Chord {
@@ -78,6 +116,23 @@ impl Action {
         Action::Applications,
         Action::Utilities,
         Action::GoToFolder,
+        Action::NewTab,
+        Action::CloseTab,
+        Action::NextTab,
+        Action::PreviousTab,
+        Action::Tab(1),
+        Action::Tab(2),
+        Action::Tab(3),
+        Action::Tab(4),
+        Action::Tab(5),
+        Action::Tab(6),
+        Action::Tab(7),
+        Action::Tab(8),
+        Action::Tab(9),
+        Action::ToggleSplit,
+        Action::FocusLeftPane,
+        Action::FocusRightPane,
+        Action::TogglePreview,
         Action::MakeDefaultViewer,
         Action::RestoreFinderViewer,
     ];
@@ -130,6 +185,35 @@ impl Action {
             Applications => ("Applications", "Go", const { &[shift_cmd('a')] }),
             Utilities => ("Utilities", "Go", const { &[shift_cmd('u')] }),
             GoToFolder => ("Go to Folder…", "Go", const { &[shift_cmd('g')] }),
+            NewTab => ("New Tab", "File", const { &[cmd('t')] }),
+            CloseTab => ("Close Tab", "File", const { &[cmd('w')] }),
+            NextTab => (
+                "Show Next Tab",
+                "Window",
+                const { &[ctrl(ChordKey::Tab), shift_cmd(']')] },
+            ),
+            PreviousTab => (
+                "Show Previous Tab",
+                "Window",
+                const { &[ctrl(ChordKey::Tab).with(ChordMod::Shift), shift_cmd('[')] },
+            ),
+            Tab(n) => (TAB_TITLES[n as usize - 1], "Window", TAB_KEYS[n as usize - 1]),
+            ToggleSplit => ("Split or Unsplit Tab", "View", const { &[cmd('\\')] }),
+            FocusLeftPane => (
+                "Focus Left Pane",
+                "View",
+                const { &[key(ChordKey::Left).with(ChordMod::Alt)] },
+            ),
+            FocusRightPane => (
+                "Focus Right Pane",
+                "View",
+                const { &[key(ChordKey::Right).with(ChordMod::Alt)] },
+            ),
+            TogglePreview => (
+                "Show or Hide Preview",
+                "View",
+                const { &[shift_cmd('p')] },
+            ),
             MakeDefaultViewer => ("Make Rune Explorer the Default File Viewer", "", &[]),
             RestoreFinderViewer => ("Make Finder the Default File Viewer", "", &[]),
         }
@@ -139,7 +223,8 @@ impl Action {
         self.row().0
     }
 
-    /// The menu-bar menu it sits in: "File", "Edit", "View", "Go", or "" for the app menu.
+    /// The menu-bar menu it sits in: "File", "Edit", "View", "Go", "Window", or "" for the app
+    /// menu.
     pub fn menu(self) -> &'static str {
         self.row().1
     }
@@ -152,10 +237,16 @@ impl Action {
     /// Whether it can run now (Back with no history can't).
     pub fn enabled(self, s: &State) -> bool {
         match self {
-            Action::Back => s.history.can_back(),
-            Action::Forward => s.history.can_forward(),
+            Action::Back => s.pane().history.can_back(),
+            Action::Forward => s.pane().history.can_forward(),
             Action::EnclosingFolder => s.location().parent().is_some(),
-            Action::Open => s.listing.selected().is_some(),
+            Action::Open => s.pane().listing.selected().is_some(),
+            Action::NextTab | Action::PreviousTab => s.tabs.len() > 1,
+            Action::Tab(n) => (n as usize) <= s.tabs.len() || n == 9,
+            Action::FocusLeftPane => s.tabs.active().focus() == Side::Right,
+            Action::FocusRightPane => {
+                s.tabs.active().is_split() && s.tabs.active().focus() == Side::Left
+            }
             _ => true,
         }
     }
@@ -187,6 +278,20 @@ impl Action {
             Action::Applications => s.navigate(PathBuf::from("/Applications"), tx),
             Action::Utilities => s.navigate(PathBuf::from("/Applications/Utilities"), tx),
             Action::GoToFolder => s.start_go_to(tx),
+            Action::NewTab => s.new_tab(tx),
+            Action::CloseTab => s.close_tab(tx),
+            Action::NextTab => s.next_tab(tx),
+            Action::PreviousTab => s.previous_tab(tx),
+            Action::Tab(9) => s.select_tab(usize::MAX, tx),
+            Action::Tab(n) => {
+                if (n as usize) <= s.tabs.len() {
+                    s.select_tab(n as usize - 1, tx);
+                }
+            }
+            Action::ToggleSplit => s.toggle_split(tx),
+            Action::FocusLeftPane => s.focus_side(Side::Left, tx),
+            Action::FocusRightPane => s.focus_side(Side::Right, tx),
+            Action::TogglePreview => s.toggle_preview(tx),
             Action::MakeDefaultViewer => s.set_default_viewer(true),
             Action::RestoreFinderViewer => s.set_default_viewer(false),
         }
@@ -229,8 +334,7 @@ pub fn menu_items() -> Vec<MenuItem<State>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::test_runtime;
-    use crate::listing::LoadState;
+    use crate::app::{test_runtime, wait_loaded};
     use rune::{Key, Mods};
 
     fn mods(cmd: bool, shift: bool) -> Mods {
@@ -246,18 +350,6 @@ mod tests {
         rt.frame(1.0 / 60.0);
     }
 
-    fn wait_loaded(rt: &mut rune::Runtime<State>) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while matches!(rt.state.listing.load_state(), LoadState::Loading) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "listing never finished loading"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            rt.frame(1.0 / 60.0);
-        }
-        rt.frame(1.0 / 60.0);
-    }
 
     fn temp_root(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

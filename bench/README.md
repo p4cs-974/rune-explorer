@@ -245,6 +245,9 @@ the quieter mode used for the v0.0.0 numbers, and each result records which mode
 - `RUNE_EXPLORER_BENCH_INACTIVE=1`: accessory app, window opens without activating.
 - `RUNE_EXPLORER_WINDOW_AT=x,y`: window origin in global top-left points (e.g. `-485,-1340` on
   the external display).
+- `RUNE_EXPLORER_WINDOW_SIZE=w,h`: window content size in points (default `960,620`). Unlike the
+  two above it also works without `RUNE_EXPLORER_BENCH`, so an outside harness can give Rune
+  Explorer and Finder the same frame.
 
 Run them with nothing else building or busy on the machine; results are published as-is.
 Windowed `historical/` entries were measured inactive on the external display.

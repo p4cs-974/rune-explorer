@@ -12,6 +12,7 @@ use crate::app::State;
 use crate::format;
 use crate::fs_reader::Kind;
 use crate::listing::{Column, Sort};
+use crate::pane::{Pane, PaneId};
 
 const ROW_H: f32 = 30.0;
 const HEADER_H: f32 = 26.0;
@@ -29,19 +30,27 @@ static CHEVRON_DOWN: Icon = Icon {
     body: r#"<path d="M5 6.5L8 9.5L11 6.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-/// The header row and the scrolling rows, sharing one set of column widths (`s.widths`).
-pub fn view(s: &State, t: Theme, accent: Color, dark: bool) -> El {
+/// One Pane's header row and scrolling rows; every Pane shares one set of column widths
+/// (`s.prefs.widths`). Rows look their Pane up by id, so a handler always reaches its own Pane.
+pub fn view(s: &State, pane: &Pane, t: Theme, accent: Color, dark: bool) -> El {
+    let id = pane.id;
     let rows = col()
         .key("rows")
         .w_full()
         .py(6.0)
         .growth(GrowthSpec::default())
-        .virtual_rows(s.listing.len(), ROW_H, row_key, move |s: &State, i| {
-            row_el(s, i, t, accent, dark)
-        })
+        .virtual_rows(
+            pane.listing.len(),
+            ROW_H,
+            move |s: &State, i| row_key(s, id, i),
+            move |s: &State, i| match s.tabs.pane(id) {
+                Some(pane) => row_el(s, pane, i, t, accent, dark),
+                None => el(),
+            },
+        )
         // The listing bumps its version on sorts and filters, re-keying the rows; widths only
         // move cells inside mounted rows, which rebuild from state each commit.
-        .virtual_rows_version((s.listing.version(), s.location(), dark))
+        .virtual_rows_version((pane.listing.version(), pane.location(), dark))
         // At the top, rows streaming in above show at once; scrolled, the reading position holds.
         .scroll_anchor_off_top()
         .virtual_overscan(0.5, 0.25);
@@ -52,7 +61,7 @@ pub fn view(s: &State, t: Theme, accent: Color, dark: bool) -> El {
         .child(header(s, t))
         .child(
             col()
-                .key("list")
+                .key(pane.list_key())
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -64,8 +73,8 @@ pub fn view(s: &State, t: Theme, accent: Color, dark: bool) -> El {
 }
 
 fn header(s: &State, t: Theme) -> El {
-    let w = s.widths;
-    let sort = s.listing.sort();
+    let w = s.prefs.widths;
+    let sort = s.prefs.sort;
     let name = header_label("Name", Column::Name, sort, false, t)
         .key("header-name")
         .grow(1.0)
@@ -147,18 +156,18 @@ fn resize_handle(column: Column, t: Theme) -> El {
         .justify_center()
         .cursor(Cursor::ResizeColumn)
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
-            let Some(width) = s.widths.get(column) else {
+            let Some(width) = s.prefs.widths.get(column) else {
                 return;
             };
             match d.phase {
                 Phase::Down => d.data = width,
                 Phase::Move => {
-                    s.set_widths(s.widths.with(column, d.data - d.dx));
+                    s.set_widths(s.prefs.widths.with(column, d.data - d.dx));
                     tx.instant();
                 }
                 Phase::Up => {
                     if d.cancelled() {
-                        s.set_widths(s.widths.with(column, d.data));
+                        s.set_widths(s.prefs.widths.with(column, d.data));
                     } else {
                         s.save_settings();
                     }
@@ -169,13 +178,17 @@ fn resize_handle(column: Column, t: Theme) -> El {
         .child(el().w(1.0).h(14.0).fill(t.separator))
 }
 
-fn row_key(s: &State, i: usize) -> Cow<'_, str> {
-    Cow::Borrowed(&s.listing.get(i).name)
+fn row_key(s: &State, id: PaneId, i: usize) -> Cow<'_, str> {
+    match s.tabs.pane(id) {
+        Some(pane) if i < pane.listing.len() => Cow::Borrowed(&pane.listing.get(i).name),
+        _ => Cow::Owned(i.to_string()),
+    }
 }
 
-fn row_el(s: &State, i: usize, t: Theme, accent: Color, dark: bool) -> El {
-    let e = s.listing.get(i);
-    let selected = s.listing.selected() == Some(&*e.name);
+fn row_el(s: &State, pane: &Pane, i: usize, t: Theme, accent: Color, dark: bool) -> El {
+    let e = pane.listing.get(i);
+    let id = pane.id;
+    let selected = pane.listing.selected() == Some(&*e.name);
     let (fg, fg2) = if selected {
         (Color::WHITE, Color::WHITE)
     } else {
@@ -193,7 +206,7 @@ fn row_el(s: &State, i: usize, t: Theme, accent: Color, dark: bool) -> El {
         Kind::Symlink | Kind::SymlinkDir => "Alias",
         _ => e.ty.kind,
     };
-    let w = s.widths;
+    let w = s.prefs.widths;
 
     // The row spans the panel; the visible pill is inset so selection reads as a rounded chip.
     row().w_full().h(ROW_H).px(6.0).child(
@@ -208,9 +221,9 @@ fn row_el(s: &State, i: usize, t: Theme, accent: Color, dark: bool) -> El {
             .hover(if selected { accent } else { t.hover })
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 tx.instant();
-                s.select(&press_name)
+                s.select_in(id, &press_name, tx)
             })
-            .on_double_press(move |s: &mut State, tx: &mut Tx| s.open(&open_name, tx))
+            .on_double_press(move |s: &mut State, tx: &mut Tx| s.open_in(id, &open_name, tx))
             .child(icon(&e.ty.glyph.icon, 16.0).color(if selected {
                 Color::WHITE
             } else {
@@ -241,7 +254,7 @@ fn row_el(s: &State, i: usize, t: Theme, accent: Color, dark: bool) -> El {
                     .truncate(),
             )
             .child(
-                text(format::date(e.modified, &s.today))
+                text(format::date(e.modified, &pane.today))
                     .key("modified")
                     .font(num_font)
                     .color(fg2)
@@ -312,7 +325,7 @@ mod tests {
     fn dragging_the_kind_divider_left_widens_the_kind_column() {
         let dir = temp_dir("resize");
         let mut rt = test_runtime(dir.clone());
-        let before = rt.state.widths.kind;
+        let before = rt.state.prefs.widths.kind;
         let (x, y) = rt
             .find("resize-kind")
             .expect("resize-kind was not rendered");
@@ -324,7 +337,7 @@ mod tests {
         }
         rt.pointer_up(x - 40.0, y);
         rt.frame(0.0);
-        let after = rt.state.widths.kind;
+        let after = rt.state.prefs.widths.kind;
         assert!(
             (after - (before + 40.0)).abs() <= 1.0,
             "kind width went from {before} to {after}, expected {}",

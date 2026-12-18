@@ -8,8 +8,11 @@ mod fs_reader;
 mod history;
 mod listing;
 mod palette;
+mod pane;
 mod path_bar;
+mod preview;
 mod settings;
+mod tabs;
 mod view;
 
 fn main() {
