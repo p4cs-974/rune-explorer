@@ -135,6 +135,106 @@ Numeric samples are unchanged; when copying to `bench/results/`, absolute home p
   not per-frame/per-batch vectors, so raw samples are not available in this JSON.
 - `raw_benchmark_lines`: the exact benchmark lines parsed from the test output.
 
+## Rune Explorer vs Finder (`finder-vs-rune-<timestamp>.json` and `.csv`)
+
+`scripts/bench-finder.sh` measures both apps the same way, from outside both processes, with
+`bench/finder/probe.swift`. Neither app is instrumented; our internal frame logs are not used.
+
+**Setup shared by every case.**
+- Built-in 120 Hz display only.
+- Window 960×620 points at (100,100). Every measured run checks the window frame through
+  Accessibility before it starts; if the frame is wrong the run is aborted, kept in the raw data
+  with `aborted` set, and retried (three attempts at most).
+- List view in both apps; hidden files hidden in both.
+- The script refuses to start while a build is running (`cargo`, `rustc`, `swiftc`, `clang`…),
+  Spaceman isn't paused (`spaceman ctl status` must report `"mode":"paused"`), or a Finder window
+  is open (with "prefer tabs" on, new windows would join it as tabs).
+- The app under test: `--rune-app` names a built `.app` and `--rune-repo` the checkout it came
+  from. Its bundle id, binary SHA-256 and source git state go in the result's `rune_explorer`
+  block. Without them, the script wraps this checkout's release build. Our app is launched
+  through LaunchServices with `RUNE_EXPLORER_BENCH=1 RUNE_EXPLORER_WINDOW_AT=100,100`; the first
+  variable is what makes the app honour the second, and it also prints a few timing lines to
+  stderr.
+- Each case runs N+1 times per app (default N=15). The first run is reported separately and the
+  two apps alternate which goes first.
+
+**Fixtures** (made fresh by the script under `/private/tmp/rvf-bench`):
+- `rvf-100k`: `scripts/make-fixture.sh`, 100,000 empty files, 1,000 folders and 5 dotfiles
+  (101,000 visible).
+- `rvf-typical`: a documents-style folder with 14 folders and 120 files of common types
+  (PDF, JPEG, PNG, Markdown, spreadsheets…), sizes 2 KB to 4 MB (sparse files).
+- Each sits alone in a parent folder (`rvf-p-100k`, `rvf-p-typical`) for the navigate case.
+
+**Cache states.**
+- `warm`: the same folder, listed by both apps in earlier runs.
+- `fresh`: a new copy made right before the run, never listed by either app. `sudo purge` isn't
+  available, so this isn't a cold disk: the copy's metadata is probably still in the kernel's
+  cache because it was just written. It is a first open for the app, not for the disk.
+
+**Open cases.**
+- `navigate-*`: the window shows the parent; Down selects the folder and ⌘↓ opens it in place
+  (the same keys in both apps). Timed from posting ⌘↓.
+- `open-*`: Finder is already running and gets `open <dir>` (a new window via LaunchServices).
+  Rune Explorer is launched through LaunchServices with the folder as its argument (a new process;
+  it has no running instance to send a folder to). Timed from the LaunchServices call.
+  **Not symmetric:** ours includes starting a process, Finder's doesn't.
+  - **Window frame in `open-fresh-*`.** Finder remembers window frames only for folders it has
+    shown, so it opens a fresh copy at its default 920×492 at (440,200), and the shared frame can't
+    be set beforehand.
+  - Finder's open-fresh runs therefore use that frame (`window_override` in each run).
+  - Ours was rerun at the same origin, at 960×620: the app only takes a launch position, so it
+    draws a larger window than Finder.
+  - The first full run's open-fresh cases (ours at 100,100, Finder aborted for the frame) stay in
+    that file as recorded.
+- `relaunch-finder-typical` (cold start, Finder only, 10 relaunches in total): Finder is sent
+  SIGTERM (as `killall Finder`). Once it has exited, `open <dir>` is timed until the folder shows.
+  `finder_running_at_t0` records whether macOS had already restarted Finder by then. Compare it
+  with ours from `open-*-typical`, which always starts a process. **Not symmetric:** Finder may
+  restore windows and restarts the desktop as well.
+
+**What the open times mean.**
+- `visible_ms`, from pixels: ScreenCaptureKit captures the window (navigate) or the shared window
+  rectangle, leaving out every window on screen before the trigger (open, relaunch). Each changed
+  frame is scored by its inked lines: scanlines in the list area whose luminance range is over 60,
+  where the list area is x 30–95 % and y 18–88 % of the window (right of Finder's sidebar, below
+  its column header, above its path bar). `visible_ms` is the display time of the first frame with
+  at least half the inked lines of the run's last frame (the settled, listed folder), and at
+  least 8.
+- `first_ms`, from Accessibility: the window titled with the folder's name lists a row naming one
+  of the folder's entries. Polled about every 1 ms.
+- `loaded_ms`, from Accessibility: the app's item count equals the folder's (Finder: the list
+  outline's `AXRows` count; ours: the count in the title bar).
+- Accessibility times can only be as early as the app answers. Finder doesn't answer while its
+  main thread is loading a folder, and ours answers late while it is animating. `worst_poll_ms`
+  records the longest single query in each run. That's why `visible_ms`, from the screen, is the
+  headline number. The full count can only be read through Accessibility, so `loaded_ms` is the
+  only "fully loaded" number.
+
+**Scrolling and arrow keys** (`input-*-100k`, warm 100k folder).
+- A click in the list selects a row, then ScreenCaptureKit records the display time of every
+  changed window frame.
+- `arrows`: 60 Down presses, 150 ms apart (HID event tap). Latency is each press to the first
+  changed frame displayed after it; a press with no frame within 150 ms counts as missed.
+- Three scroll streams, each sent to both apps (pixel units, -30 px per event, 120 Hz):
+  - `scroll-phased`: a trackpad flick. A 2 s two-finger gesture (phase began, changed…, ended),
+    then momentum events decaying 6 % per event until under 1 px (begin, continue…, end).
+  - `scroll-phaseless`: 2 s with no gesture or momentum phases and not marked continuous, as a
+    mouse wheel sends.
+  - `scroll-phaseless-continuous`: the same, but marked continuous. This is what smooth-scrolling
+    mice and synthetic events send, and the case where Rune paces frames differently.
+- Reported per stream: frames shown, fps, frame-to-frame intervals, and how many intervals exceed
+  12.5 ms (a missed 120 Hz frame), from the first event to one frame after the last.
+- Both apps get the same event stream, but they turn it into motion differently (Finder's
+  `NSScrollView` vs our virtual list), so cadence compares what the user sees, not equal work.
+
+**Raw data.**
+- Every run, including first runs and aborted attempts, is in `runs`, with:
+  - its Accessibility times and the probe's poll statistics;
+  - the per-frame inked-line counts (`ink_frames`, first 400 frames);
+  - for input runs, every event post time and frame display time.
+- `summary` gives n/min/p50/p95/max per case and app.
+- The `.csv` has one row per run.
+
 ## Launch modes (windowed benchmarks)
 
 `bench-startup.sh` and `bench-frames.sh` open a real window. By default it is a normal launch:
