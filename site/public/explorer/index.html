@@ -28,7 +28,9 @@
       src: url(/explorer/OpenMono-Regular.woff2) format("woff2");
       font-display: swap;
     }
+    html { color-scheme: dark; }
     body {
+      --brush: url(/explorer/brush.svg) center / 100% 100% no-repeat;
       margin: 0;
       background: #000;
       color: #fff;
@@ -45,7 +47,7 @@
       text-align: center;
     }
     img {
-      width: min(58vw, 38svh, 400px);
+      width: min(50vw, 29svh, 300px);
       height: auto;
       margin-bottom: clamp(24px, 4svh, 48px);
     }
@@ -73,13 +75,37 @@
       a:hover { text-decoration: underline; }
     }
     a:active { opacity: .65; }
+    .highlights {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      width: min(100%, 640px);
+      margin: clamp(24px, 5svh, 64px) 0;
+      row-gap: 20px;
+    }
+    .highlights h2 {
+      grid-column: 1 / -1;
+      font: inherit;
+      letter-spacing: normal;
+      text-wrap: balance;
+    }
+    .highlights a {
+      flex-direction: column;
+      gap: 10px;
+      padding: 0;
+      color: #aaa;
+    }
+    .highlights .result {
+      margin: 0;
+      color: #fff;
+      font-size: clamp(42px, 13vw, 80px);
+      font-variant-numeric: tabular-nums;
+    }
     .sources {
       display: flex;
       justify-content: center;
       flex-wrap: wrap;
     }
     #benchmarks {
-      --brush: url(/explorer/brush.svg) center / 100% 100% no-repeat;
       max-width: 960px;
       margin: auto;
       padding: 48px 20px;
@@ -151,6 +177,7 @@
       padding-top: 16px;
       text-align: center;
     }
+    .pairs figure[id] { scroll-margin-top: 24px; }
     .sources { margin-top: 8px; }
     .sources a { text-decoration: underline; text-decoration-color: #666; }
     @media (hover: hover) and (pointer: fine) {
@@ -192,9 +219,14 @@
 <body>
   <main>
     <img src="/explorer/icon-512.png" srcset="/explorer/icon-192.png 192w, /explorer/icon-512.png 512w"
-         sizes="min(58vw, 38svh, 400px)" alt="" width="512" height="512">
+         sizes="min(50vw, 29svh, 300px)" alt="" width="512" height="512">
     <h1>Rune Explorer</h1>
     <p>A file manager for macOS.</p>
+    <section class="highlights" aria-labelledby="highlights-title">
+      <h2 id="highlights-title">Speedup over Finder when entering a 101,000-item folder</h2>
+      <a href="#warm-folder"><strong class="result">11.2×</strong>Warm folder</a>
+      <a href="#fresh-folder"><strong class="result">45.7×</strong>Freshly copied</a>
+    </section>
     <a href="#benchmarks">Benchmarks ↓</a>
   </main>
   <section id="benchmarks" aria-labelledby="bench-title">
@@ -208,14 +240,14 @@
         <h4>Inside an open window</h4>
         <p>Press ⌘↓ to enter the selected folder. Warm means both apps have listed it before. A fresh copy is new to both apps, but disk caches may still be warm.</p>
         <div class="pairs">
-          <figure>
+          <figure id="warm-folder">
             <figcaption>101,000 items · warm</figcaption>
             <div class="row"><span>Rune Explorer</span>39.6 / 57.6</div>
             <div class="track" aria-hidden="true"><i style="width:8.9572%"></i></div>
             <div class="row"><span>Finder</span>441.9 / 450.3</div>
             <div class="track" aria-hidden="true"><i class="muted" style="width:100.0000%"></i></div>
           </figure>
-          <figure>
+          <figure id="fresh-folder">
             <figcaption>101,000 items · fresh copy</figcaption>
             <div class="row"><span>Rune Explorer</span>36.1 / 56.9</div>
             <div class="track" aria-hidden="true"><i style="width:2.1888%"></i></div>
