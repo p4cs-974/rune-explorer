@@ -464,6 +464,28 @@ fn spec() -> AppSpec<State> {
     }
 }
 
+/// A headless window on `dir` (settings in memory), loaded and drawn: for tests in any module.
+#[cfg(test)]
+pub fn test_runtime(dir: PathBuf) -> rune::Runtime<State> {
+    let mut rt = rune::Runtime::new(
+        state_at(dir, Settings::memory()),
+        crate::view::view,
+        (900.0, 600.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.poll = Some(poll);
+    rt.on_key = Some(on_key);
+    rt.update(|s: &mut State, tx: &mut Tx| s.load(tx));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while matches!(rt.state.listing.load_state(), LoadState::Loading) {
+        assert!(std::time::Instant::now() < deadline, "listing never finished loading");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        rt.frame(1.0 / 60.0);
+    }
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
