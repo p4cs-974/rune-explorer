@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# bench-finder.sh [--runs N=15] [--input-runs N=10] [--relaunches N=10] [--cases a,b,...] [--smoke]
+# bench-finder.sh [--runs N=15] [--input-runs N=10] [--relaunches N=10] [--copy-runs N=5]
+#                 [--cases a,b,...] [--smoke]
 #
 # Rune Explorer vs Finder, measured the same way from outside both processes by
 # bench/finder/probe.swift (Accessibility polling for "folder visible", ScreenCaptureKit frame
@@ -37,6 +38,7 @@ ap = argparse.ArgumentParser(prog="bench-finder.sh")
 ap.add_argument("--runs", type=int, default=15, help="measured runs per app per open/navigate case (plus a first run)")
 ap.add_argument("--input-runs", type=int, default=10, help="runs per app per scroll/arrow case (plus a first run)")
 ap.add_argument("--relaunches", type=int, default=10, help="Finder relaunches in total (bounded)")
+ap.add_argument("--copy-runs", type=int, default=5, help="runs per app per copy case (plus a first run)")
 ap.add_argument("--cases", default="", help="comma-separated subset of case names")
 ap.add_argument("--rune-app", help="a built Rune Explorer .app to measure (default: wrap this checkout's release build)")
 ap.add_argument("--rune-repo", help="the checkout --rune-app was built from (its git state is recorded)")
@@ -45,7 +47,7 @@ ap.add_argument("--apps", default="finder,rune", help="comma-separated subset of
 ap.add_argument("--smoke", action="store_true")
 opt = ap.parse_args(sys.argv[2:])
 if opt.smoke:
-    opt.runs, opt.input_runs, opt.relaunches = 1, 0, 1
+    opt.runs, opt.input_runs, opt.relaunches, opt.copy_runs = 1, 0, 1, 1
 
 FIX = Path("/private/tmp/rvf-bench")
 TARGET = root / "target" / "finder"
@@ -158,6 +160,61 @@ def place_fixture(kind: str, base: Path) -> tuple[Path, list[str]]:
     folder.parent.mkdir(parents=True)
     names = FIXTURES[kind][0](folder)
     return folder, names
+
+
+# Copy cases paste into a fresh folder holding one file (so "loaded" can be seen): on the fixtures'
+# own volume, where both apps clone, or on another one (a disk image), where data really moves.
+COPY_SOURCES = {
+    "folder-10k": "a folder of 10,000 files of 4 KB",
+    "files-10k": "10,000 selected files of 4 KB",
+    "large": "two files of 1 GB",
+}
+VOLUME = FIX / "volume"
+
+
+def make_copy_sources() -> dict[str, Path]:
+    """The files to copy, and a list of the paths each case puts on the clipboard."""
+    base = FIX / "copy-sources"
+    small, large = base / "10k", base / "large"
+    if not large.exists():
+        shutil.rmtree(base, ignore_errors=True)
+        small.mkdir(parents=True)
+        rng = random.Random(7)
+        for i in range(1, 10_001):
+            (small / f"file-{i:05d}.dat").write_bytes(rng.randbytes(4096))
+        large.mkdir()
+        for i in (1, 2):
+            with open(large / f"large-{i}.dat", "wb") as f:
+                for _ in range(1024):
+                    f.write(rng.randbytes(1 << 20))
+    lists = {}
+    for name, paths in {"folder-10k": [small], "files-10k": sorted(small.iterdir()), "large": sorted(large.iterdir())}.items():
+        lists[name] = FIX / f"copy-{name}.txt"
+        lists[name].write_text("\n".join(map(str, paths)) + "\n")
+    return lists
+
+
+def mount_volume():
+    image = FIX / "volume.sparseimage"
+    unmount_volume()
+    image.unlink(missing_ok=True)
+    VOLUME.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["hdiutil", "create", "-quiet", "-type", "SPARSE", "-size", "4g", "-fs", "APFS", "-volname", "rvf-volume",
+                    str(image)], check=True)
+    subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(VOLUME), str(image)], check=True)
+
+
+def unmount_volume():
+    if VOLUME.is_mount():
+        subprocess.run(["hdiutil", "detach", "-quiet", "-force", str(VOLUME)], check=True)
+    (FIX / "volume.sparseimage").unlink(missing_ok=True)
+
+
+def copy_destination(where: str, tag: str) -> Path:
+    folder = (VOLUME if where == "volume" else FIX / "copies") / f"rvf-{tag}"
+    folder.mkdir(parents=True)
+    (folder / "here.txt").write_text("here")
+    return folder
 
 
 def probe(*args, env_extra=None) -> tuple[int, dict]:
@@ -273,21 +330,34 @@ for mode in ("arrows", "scroll-phased", "scroll-phaseless", "scroll-phaseless-co
                   "runs": opt.input_runs})
 cases.append({"case": "relaunch-finder-typical", "how": "relaunch", "fixture": "typical", "cache": "warm",
               "runs": opt.relaunches - 1, "apps": ["finder"]})
+for what in COPY_SOURCES:
+    for where in ("same", "volume"):
+        cases.append({"case": f"copy-{what}-{where}", "how": "copy", "what": what, "where": where, "fixture": "copy", "cache": "warm",
+                      "runs": opt.copy_runs})
 if opt.cases:
     wanted = set(opt.cases.split(","))
     cases = [c for c in cases if c["case"] in wanted]
 
+copies = any(c["how"] == "copy" for c in cases)
+if copies:
+    copy_lists = make_copy_sources()
+    shutil.rmtree(FIX / "copies", ignore_errors=True)
+    mount_volume()
+
 runs = []
 for c in cases:
     apps = [a for a in c.get("apps", APPS) if a in APPS]
-    expected = FIXTURES[c["fixture"]][1]
+    expected = 1 if c["how"] == "copy" else FIXTURES[c["fixture"]][1]
     log(f"{c['case']}: {c['runs'] + 1} runs x {apps}")
     for i in range(c["runs"] + 1):
         # Alternate which app goes first, so drift and leftover cache effects don't favour one.
         order = apps if i % 2 == 0 else list(reversed(apps))
         for app in order:
             tag = f"{c['case']}-{app}-{i}"
-            folder, names_file = fixture_for(c["fixture"], c["cache"], tag)
+            if c["how"] == "copy":
+                folder = copy_destination(c["where"], tag)
+            else:
+                folder, names_file = fixture_for(c["fixture"], c["cache"], tag)
             record = {"case": c["case"], "app": app, "fixture": c["fixture"], "cache": c["cache"], "index": i,
                       "first": i == 0, "expected_count": expected, "busy_at_start": busy_processes(),
                       "tiler_running": tiler_running(), "t_offset_s": round(time.monotonic() - t_start, 3)}
@@ -304,6 +374,12 @@ for c in cases:
                 fn = lambda: probe("open", app, folder, expected, names_file, env_extra=frame)
             elif c["how"] == "input":
                 fn = lambda: probe("input", app, folder, expected, c["mode"])
+            elif c["how"] == "copy":
+                # A retry needs an empty folder again.
+                def fn():
+                    shutil.rmtree(folder)
+                    copy_destination(c["where"], tag)
+                    return probe("copy", app, folder, expected, copy_lists[c["what"]])
             else:
                 fn = lambda: probe("relaunch-finder", folder, expected, names_file)
             measured(fn, record)
@@ -315,7 +391,9 @@ for c in cases:
             runs.append(record)
             if c["cache"] == "fresh":
                 drop_fresh(tag)
-            summary = {k: record.get(k) for k in ("visible_ms", "first_ms", "loaded_ms", "valid")}
+            if c["how"] == "copy":
+                shutil.rmtree(folder)
+            summary = {k: record.get(k) for k in ("done_ms", "visible_ms", "first_ms", "loaded_ms", "valid")}
             log(f"  {tag}: {summary}{' ABORTED ' + str(record.get('aborted')) if record.get('aborted') else ''}")
             time.sleep(0.3)
 
@@ -338,6 +416,10 @@ for c in cases:
             keys = ("visible_ms", "first_ms", "loaded_ms")
             s["first_run"] = {k: first.get(k) for k in (*keys, "valid")} if first else None
             for k in keys:
+                s[k] = stats([r.get(k) for r in rest])
+        elif c["how"] == "copy":
+            s["first_run"] = {"done_ms": first.get("done_ms")} if first else None
+            for k in ("first_item_ms", "done_ms"):
                 s[k] = stats([r.get(k) for r in rest])
         elif c["mode"] == "arrows":
             lat = [x for r in rest for x in r["latencies_ms"]]
@@ -373,6 +455,7 @@ result = {
         "apps": APPS,
         "fixture_root": str(FIX),
         "fixtures": {k: {"expected_count": v[1]} for k, v in FIXTURES.items()},
+        "copy_sources": COPY_SOURCES if copies else None,
         "cases": cases,
         "smoke": opt.smoke,
         "duration_s": round(time.monotonic() - t_start, 1),
@@ -389,8 +472,12 @@ else:
     bench_meta.write_json(out_dir / f"{stem}.json", result)
     bench_meta.write_csv(out_dir / f"{stem}.csv",
                          ["case", "app", "fixture", "cache", "index", "first", "valid", "window_ms", "visible_ms", "first_ms",
-                          "loaded_ms", "worst_poll_ms", "polls", "aborted", "t_offset_s"], runs)
+                          "loaded_ms", "first_item_ms", "done_ms", "worst_poll_ms", "polls", "aborted", "t_offset_s"], runs)
     log(f"wrote {out_dir / stem}.json and .csv")
 shutil.rmtree(FIX / "fresh", ignore_errors=True)
+if copies:
+    unmount_volume()
+    shutil.rmtree(FIX / "copy-sources", ignore_errors=True)
+    shutil.rmtree(FIX / "copies", ignore_errors=True)
 log(f"done in {time.monotonic() - t_start:.0f} s")
 PY
