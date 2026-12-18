@@ -7,6 +7,7 @@ mod format;
 mod fs_reader;
 mod history;
 mod listing;
+mod ops;
 mod palette;
 mod pane;
 mod path_bar;
