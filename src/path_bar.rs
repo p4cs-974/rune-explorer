@@ -139,15 +139,7 @@ fn complete(text: &str, location: &Path, home: &Path) -> Option<String> {
     if partial.is_empty() {
         return None;
     }
-    let parent = if let Some(rest) = dir_part.strip_prefix("~/") {
-        home.join(rest)
-    } else if dir_part.starts_with('/') {
-        PathBuf::from(dir_part)
-    } else if dir_part.is_empty() {
-        location.to_path_buf()
-    } else {
-        location.join(dir_part)
-    };
+    let parent = resolve(dir_part, location, home);
     let mut found: Option<String> = None;
     for entry in std::fs::read_dir(&parent).ok()?.flatten() {
         let name = entry.file_name();
@@ -166,7 +158,8 @@ fn complete(text: &str, location: &Path, home: &Path) -> Option<String> {
     Some(format!("{dir_part}{}/", found?))
 }
 
-fn home_dir() -> PathBuf {
+/// $HOME, or `/` without one.
+pub fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
 
@@ -176,7 +169,7 @@ fn complete_field(s: &mut State) -> bool {
         let Overlay::GoTo(edit) = &s.overlay else {
             return false;
         };
-        complete(&edit.text, s.location(), &home_dir())
+        complete(&edit.text, s.location(), &home())
     }) else {
         return false;
     };

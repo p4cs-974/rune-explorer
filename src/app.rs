@@ -34,7 +34,6 @@ pub struct State {
     pub notice: Option<String>,
     settings: Settings,
     /// What `settings` holds on disk, so a save writes only what changed.
-    saved: Saved,
     reader: Reader,
     wake: Waker,
     notices: (Sender<String>, Receiver<String>),
@@ -47,12 +46,7 @@ fn start_dir() -> PathBuf {
     std::env::args_os()
         .nth(1)
         .filter(|a| !a.to_string_lossy().starts_with('-'))
-        .or_else(|| std::env::var_os("HOME"))
-        .map_or_else(|| PathBuf::from("/"), PathBuf::from)
-}
-
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+        .map_or_else(path_bar::home, PathBuf::from)
 }
 
 fn folder_title(path: &Path) -> String {
@@ -74,7 +68,6 @@ fn state_at(path: PathBuf, settings: Settings) -> State {
         overlay: Overlay::None,
         notice: None,
         settings,
-        saved,
         reader: Reader::new(no_wake.clone()),
         wake: no_wake,
         notices: mpsc::channel(),
@@ -186,17 +179,13 @@ impl State {
         self.widths = widths;
     }
 
-    /// Persists hidden files, sort and widths if they changed since the last save.
+    /// Persists hidden files, sort and widths, writing only what changed.
     pub fn save_settings(&mut self) {
-        let now = Saved {
+        self.settings.save(&Saved {
             show_hidden: self.listing.show_hidden(),
             sort: self.listing.sort(),
             widths: self.widths,
-        };
-        if now != self.saved {
-            self.settings.save(&self.saved, &now);
-            self.saved = now;
-        }
+        });
     }
 
     pub fn open_palette(&mut self, tx: &mut Tx) {
@@ -224,7 +213,7 @@ impl State {
     /// Goes where typed text points: a folder opens, an item opens its folder with it
     /// selected, nothing there leaves the field open with a notice.
     pub fn go_to(&mut self, input: &str, tx: &mut Tx) {
-        let path = path_bar::resolve(input, self.location(), &home());
+        let path = path_bar::resolve(input, self.location(), &path_bar::home());
         match path_bar::classify(path) {
             Target::Folder(folder) => {
                 self.close_overlay(tx);
@@ -262,8 +251,14 @@ impl State {
         let wake = self.wake.clone();
         file_viewer::set_default(on, move |result| {
             let text = match (result, on) {
-                (Ok(()), true) => "Rune Explorer is the default file viewer. Apps pick it up when they restart.".to_string(),
-                (Ok(()), false) => "Finder is the default file viewer again. Apps pick it up when they restart.".to_string(),
+                (Ok(()), true) => {
+                    "Rune Explorer is the default file viewer. Apps pick it up when they restart."
+                        .to_string()
+                }
+                (Ok(()), false) => {
+                    "Finder is the default file viewer again. Apps pick it up when they restart."
+                        .to_string()
+                }
                 (Err(err), _) => format!("Could not change the default file viewer: {err}"),
             };
             let _ = notices.send(text);
@@ -478,7 +473,10 @@ pub fn test_runtime(dir: PathBuf) -> rune::Runtime<State> {
     rt.update(|s: &mut State, tx: &mut Tx| s.load(tx));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while matches!(rt.state.listing.load_state(), LoadState::Loading) {
-        assert!(std::time::Instant::now() < deadline, "listing never finished loading");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "listing never finished loading"
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
         rt.frame(1.0 / 60.0);
     }

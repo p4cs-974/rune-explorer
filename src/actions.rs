@@ -4,10 +4,11 @@
 
 use std::path::PathBuf;
 
-use rune::{Key, KeyEvent, MenuItem, Tx};
+use rune::{Chord, ChordKey, ChordMod, KeyEvent, MenuItem, Tx};
 
 use crate::app::{Overlay, State};
 use crate::listing::Column;
+use crate::path_bar::home;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -34,139 +35,25 @@ pub enum Action {
     RestoreFinderViewer,
 }
 
-/// The key a shortcut uses, as printed on a US keyboard without Shift.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Base {
-    /// A lowercase letter, digit or punctuation: 'k', '[', '.', '1'.
-    Char(char),
-    Up,
-    Down,
-    Left,
-    Right,
+const fn key(key: ChordKey) -> Chord {
+    Chord::new(key).with(ChordMod::Primary)
 }
 
-/// One shortcut: modifiers plus a base key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Keys {
-    pub ctrl: bool,
-    pub alt: bool,
-    pub shift: bool,
-    pub cmd: bool,
-    pub key: Base,
+const fn cmd(c: char) -> Chord {
+    key(ChordKey::Char(c))
 }
 
-const fn cmd(key: Base) -> Keys {
-    Keys {
-        ctrl: false,
-        alt: false,
-        shift: false,
-        cmd: true,
-        key,
-    }
+const fn shift_cmd(c: char) -> Chord {
+    cmd(c).with(ChordMod::Shift)
 }
 
-const fn shift_cmd(c: char) -> Keys {
-    Keys {
-        shift: true,
-        ..cmd(Base::Char(c))
-    }
-}
-
-const fn alt_cmd(c: char) -> Keys {
-    Keys {
-        alt: true,
-        ..cmd(Base::Char(c))
-    }
+const fn alt_cmd(c: char) -> Chord {
+    cmd(c).with(ChordMod::Alt)
 }
 
 /// Finder's Sort By chords.
-const fn ctrl_alt_cmd(c: char) -> Keys {
-    Keys {
-        ctrl: true,
-        alt: true,
-        ..cmd(Base::Char(c))
-    }
-}
-
-/// The unshifted US key for a character typed with Shift: AppKit's
-/// `charactersIgnoringModifiers` keeps Shift, so ⇧⌘. can arrive as `Command('>')`.
-fn us_unshifted(c: char) -> Option<char> {
-    const SHIFTED: &str = "~!@#$%^&*()_+{}|:\"<>?";
-    const PLAIN: &str = "`1234567890-=[]\\;',./";
-    SHIFTED
-        .chars()
-        .zip(PLAIN.chars())
-        .find(|&(shifted, _)| shifted == c)
-        .map(|(_, plain)| plain)
-}
-
-impl Keys {
-    /// Whether `k` is this shortcut. Modifiers must match exactly (`logo` mirrors ⌘).
-    pub fn matches(&self, k: &KeyEvent) -> bool {
-        let m = &k.mods;
-        if m.cmd != self.cmd || m.shift != self.shift || m.alt != self.alt || m.ctrl != self.ctrl {
-            return false;
-        }
-        match self.key {
-            Base::Up => k.key == Key::Up,
-            Base::Down => k.key == Key::Down,
-            Base::Left => k.key == Key::Left,
-            Base::Right => k.key == Key::Right,
-            Base::Char(want) => {
-                let Key::Command(c) = &k.key else {
-                    return false;
-                };
-                let c = c.to_ascii_lowercase();
-                c == want || (self.shift && us_unshifted(c) == Some(want))
-            }
-        }
-    }
-
-    /// The label macOS menus print, modifiers in ⌃⌥⇧⌘ order: "⌘K", "⇧⌘.", "⌃⌥⌘1", "⌘↑".
-    pub fn label(&self) -> String {
-        let mut s = String::new();
-        for (on, glyph) in [
-            (self.ctrl, '⌃'),
-            (self.alt, '⌥'),
-            (self.shift, '⇧'),
-            (self.cmd, '⌘'),
-        ] {
-            if on {
-                s.push(glyph);
-            }
-        }
-        s.push(match self.key {
-            Base::Char(c) => c.to_ascii_uppercase(),
-            Base::Up => '↑',
-            Base::Down => '↓',
-            Base::Left => '←',
-            Base::Right => '→',
-        });
-        s
-    }
-
-    /// The same shortcut as a menu key equivalent.
-    pub fn shortcut(&self) -> rune::Shortcut {
-        let mut s = String::new();
-        for (on, name) in [
-            (self.ctrl, "ctrl+"),
-            (self.alt, "alt+"),
-            (self.shift, "shift+"),
-            (self.cmd, "mod+"),
-        ] {
-            if on {
-                s.push_str(name);
-            }
-        }
-        match self.key {
-            Base::Char(c) => s.push(c),
-            Base::Up => s.push_str("up"),
-            Base::Down => s.push_str("down"),
-            Base::Left => s.push_str("left"),
-            Base::Right => s.push_str("right"),
-        }
-        s.parse().expect("action shortcut parses")
-    }
+const fn ctrl_alt_cmd(c: char) -> Chord {
+    cmd(c).with(ChordMod::Ctrl).with(ChordMod::Alt)
 }
 
 impl Action {
@@ -197,18 +84,18 @@ impl Action {
 
     /// The table: title, menu-bar menu ("" is the app menu) and shortcuts, the first of which
     /// menus and the palette show. Finder's shortcuts wherever Finder has one.
-    fn row(self) -> (&'static str, &'static str, &'static [Keys]) {
+    fn row(self) -> (&'static str, &'static str, &'static [Chord]) {
         use Action::*;
         match self {
             CommandPalette => (
                 "Command Palette…",
                 "View",
-                const { &[cmd(Base::Char('k'))] },
+                const { &[cmd('k')] },
             ),
             Open => (
                 "Open",
                 "File",
-                const { &[cmd(Base::Down), cmd(Base::Char('o'))] },
+                const { &[key(ChordKey::Down), cmd('o')] },
             ),
             CopyPath => ("Copy Path", "Edit", const { &[alt_cmd('c')] }),
             ToggleHidden => (
@@ -227,14 +114,14 @@ impl Action {
             Back => (
                 "Back",
                 "Go",
-                const { &[cmd(Base::Char('[')), cmd(Base::Left)] },
+                const { &[cmd('['), key(ChordKey::Left)] },
             ),
             Forward => (
                 "Forward",
                 "Go",
-                const { &[cmd(Base::Char(']')), cmd(Base::Right)] },
+                const { &[cmd(']'), key(ChordKey::Right)] },
             ),
-            EnclosingFolder => ("Enclosing Folder", "Go", const { &[cmd(Base::Up)] }),
+            EnclosingFolder => ("Enclosing Folder", "Go", const { &[key(ChordKey::Up)] }),
             Computer => ("Computer", "Go", const { &[shift_cmd('c')] }),
             Home => ("Home", "Go", const { &[shift_cmd('h')] }),
             Desktop => ("Desktop", "Go", const { &[shift_cmd('d')] }),
@@ -258,7 +145,7 @@ impl Action {
     }
 
     /// Its shortcuts; the first is the one menus and the palette show. Empty: none.
-    pub fn keys(self) -> &'static [Keys] {
+    pub fn keys(self) -> &'static [Chord] {
         self.row().2
     }
 
@@ -274,7 +161,6 @@ impl Action {
     }
 
     pub fn run(self, s: &mut State, tx: &mut Tx) {
-        let home = || std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
         match self {
             Action::CommandPalette => {
                 if matches!(s.overlay, Overlay::Palette(_)) {
@@ -331,7 +217,9 @@ pub fn menu_items() -> Vec<MenuItem<State>> {
                 item = item.menu(action.menu());
             }
             if let Some(primary) = action.keys().first() {
-                item = item.key_equivalent(primary.shortcut());
+                item = item.key_equivalent(
+                    primary.to_string().parse().expect("action shortcut parses"),
+                );
             }
             item
         })
@@ -343,7 +231,7 @@ mod tests {
     use super::*;
     use crate::app::test_runtime;
     use crate::listing::LoadState;
-    use rune::Mods;
+    use rune::{Key, Mods};
 
     fn mods(cmd: bool, shift: bool) -> Mods {
         Mods {
@@ -386,7 +274,7 @@ mod tests {
 
     #[test]
     fn shortcuts_are_unique_and_labels_and_shortcuts_are_valid() {
-        let mut seen: Vec<Keys> = Vec::new();
+        let mut seen: Vec<Chord> = Vec::new();
         for &action in Action::ALL {
             for &k in action.keys() {
                 assert!(
@@ -397,7 +285,7 @@ mod tests {
                 );
                 seen.push(k);
                 assert!(!k.label().is_empty(), "{} has empty label", action.title());
-                let _ = k.shortcut();
+                let _: rune::Shortcut = k.to_string().parse().expect("shortcut parses");
             }
         }
         assert_eq!(Action::CommandPalette.keys()[0].label(), "⌘K");

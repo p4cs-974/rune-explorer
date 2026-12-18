@@ -32,7 +32,6 @@ const MAX_GAP_PENALTY: i32 = 6;
 pub fn score(query: &str, text: &str) -> Option<i32> {
     let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
     let t: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = t.iter().map(|c| c.to_ascii_lowercase()).collect();
     let Some(&q0) = q.first() else {
         return Some(0);
     };
@@ -41,7 +40,7 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
         i == 0 || !t[i - 1].is_alphanumeric() || (t[i].is_uppercase() && t[i - 1].is_lowercase())
     };
     let mut best = None;
-    for start in (0..lower.len()).filter(|&i| lower[i] == q0) {
+    for start in (0..t.len()).filter(|&i| t[i].to_ascii_lowercase() == q0) {
         let mut total = 1 + if start == 0 {
             PREFIX_BONUS
         } else if word_start(start) {
@@ -52,7 +51,7 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
         let mut prev = start;
         let mut matched = true;
         for &qc in &q[1..] {
-            let Some(i) = (prev + 1..lower.len()).find(|&i| lower[i] == qc) else {
+            let Some(i) = (prev + 1..t.len()).find(|&i| t[i].to_ascii_lowercase() == qc) else {
                 matched = false;
                 break;
             };

@@ -85,7 +85,8 @@ impl Settings {
         }
     }
 
-    /// Nothing on disk: tests and headless runs.
+    /// Nothing on disk, for tests.
+    #[cfg(test)]
     pub fn memory() -> Settings {
         Settings {
             prefs: Prefs::memory(),
@@ -122,8 +123,9 @@ impl Settings {
         }
     }
 
-    /// Writes only what changed since `before`, so a column drag rewrites one key.
-    pub fn save(&mut self, before: &Saved, now: &Saved) {
+    /// Writes only what differs from what is saved, so a column drag rewrites one key.
+    pub fn save(&mut self, now: &Saved) {
+        let before = self.load();
         let result = (|| {
             if before.show_hidden != now.show_hidden {
                 self.prefs.set(HIDDEN, &now.show_hidden)?;
@@ -187,7 +189,7 @@ mod tests {
             },
             widths: Widths::default().with(Column::Kind, 5000.0),
         };
-        s.save(&Saved::default(), &now);
+        s.save(&now);
         let reopened = Settings {
             prefs: Prefs::at(&path),
         };
