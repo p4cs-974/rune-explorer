@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "benchmark": "frames-historical",
+  "timestamp": "2026-12-18T04:20:31Z",
+  "timestamp_note": "Metadata JSON generated at import time; the raw frame log predates bench/results.",
+  "source_file": "artifacts/stage3/h1-frames.jsonl",
+  "raw_file": "h1-frames.jsonl",
+  "raw_sha256": "a270e7df5986fd14c0c409808b66b4946725fab4c425ab51de043a432374906b",
+  "raw_bytes": 623275,
+  "summary_file": "h1-frames.summary.json",
+  "command": "RUNE_FRAME_LOG_PATH=artifacts/stage3/h1-frames.jsonl RUNE_EXPLORER_BIN=target/bench/release/rune-explorer scripts/bench-frames.sh",
+  "command_note": "As recorded in artifacts/stage3/h1-report.md (script version at the time predates bench/results output and window-guard/accessory rule).",
+  "measurement_context": "Real window (not guarded, predates the accessory + window-guard rule), same script and /tmp/rune-explorer-fixture-100k fixture, 12 s arrow-scroll script; 882 frames.",
+  "measured_code_state": {
+    "label": "after-h1-load-stall-fix-pre-lean-features",
+    "description": "After the H1 fix: src/listing.rs u128 sort keys + batch sort + linear merge, reader-thread batch sorting in src/fs_reader.rs, poll bounded at MAX_ENTRIES_PER_POLL=131_072 in src/app.rs. Still on the pre-H2 Cargo manifest (artifacts/stage3/Cargo.toml.before-h2), before the lean feature/profile work of H2.",
+    "evidence": "artifacts/stage3/h1-report.md: 'What changed and why', and 'After (artifacts/stage3/h1-frames.jsonl, 882 frames, same script/fixture after final app code)'; max frame cpu 13.43 ms (frame 0 startup), max streaming frame 7.26 ms (frame 8), 1 frame >8.33 ms."
+  },
+  "headline": {
+    "frames": 882,
+    "max_cpu_ms": 13.43,
+    "max_streaming_cpu_ms": 7.26,
+    "frames_over_8_33ms_cpu": 1,
+    "note": "From artifacts/stage3/h1-report.md; recomputable from h1-frames.summary.json."
+  },
+  "machine_metadata_captured_at_import": true,
+  "machine_metadata_note": "Machine metadata was captured at import time (2026-12-18T04:20:31Z), not when the historical run was recorded; the original run predates bench/results and saved no machine metadata.",
+  "git_at_import": {
+    "head": "4ade380e4a815a3c9bba7afc2a248c4570219709",
+    "branch": "feat/rune-file-manager",
+    "dirty": true,
+    "porcelain_count": 7
+  },
+  "build_config_at_import": {
+    "cargo_profile": "release",
+    "cargo_features": null,
+    "cargo_features_inferred_from_path": false,
+    "cargo_toml_profile_release": {
+      "opt-level": 3,
+      "lto": "thin",
+      "codegen-units": 1,
+      "panic": "abort",
+      "build-override": {
+        "opt-level": 0
+      }
+    },
+    "cargo_toml_crate_features": {
+      "bench": [
+        "rune/frame-profile"
+      ]
+    },
+    "rune_dependency": {
+      "git": "https://github.com/anomalyco/rune",
+      "rev": "97bf84654829ef1f25c41700daa033b90bfc7c77",
+      "default_features": false,
+      "features": [
+        "full-runtime",
+        "metal-backend",
+        "virtual-list",
+        "desktop-shell",
+        "text-full",
+        "embedded-fonts",
+        "uber-shaders",
+        "a11y-tree",
+        "accessibility",
+        "macos-standard-menus",
+        "retained-paint",
+        "partial-damage",
+        "cpu-boot"
+      ]
+    }
+  },
+  "machine_at_import": {
+    "model": "Mac16,8",
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 25769803776,
+    "memory_gib": 24.0,
+    "macos": {
+      "product_name": "macOS",
+      "version": "27.2.1",
+      "build": "26B131"
+    },
+    "displays": [
+      {
+        "name": "Color LCD",
+        "connection": "spdisplays_internal",
+        "resolution": "1800 x 1169",
+        "refresh_hz": 120.0,
+        "pixels": "3600 x 2338",
+        "main": true,
+        "online": true
+      },
+      {
+        "name": "LU28R55",
+        "connection": null,
+        "resolution": "2560 x 1440",
+        "refresh_hz": 60.0,
+        "pixels": "5120 x 2880",
+        "main": false,
+        "online": true
+      }
+    ]
+  },
+  "raw_path_sanitization": "Absolute home paths in Rune `asked` waker call-site strings were rewritten to `~` so the raw log is safe to publish; all numeric frame fields are unchanged."
+}
