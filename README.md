@@ -22,6 +22,16 @@ selected item's path. ⇧⌘C/H/D/O/A/U and ⌥⌘L go to Computer, Home, Deskto
 Applications, Utilities and Downloads. Double-click opens; files open in their default app, folders
 and symlinks to folders open in place.
 
+**Tabs and Split.** ⌘T opens a Tab at the current folder, ⌘W closes it (on the last Tab it closes
+the window; the Dock icon brings it back), ⌃Tab / ⌃⇧Tab or ⇧⌘] / ⇧⌘[ cycle, ⌘1…⌘8 pick a Tab and
+⌘9 the last one. ⌘\ splits the Tab into two Panes side by side, each with its own folder and
+back/forward history; ⌥⌘← / ⌥⌘→ or a click choose which Pane the keyboard drives (its border
+lights up). Unsplitting keeps that Pane.
+
+**Preview Panel.** ⇧⌘P shows or hides a panel on the right with the focused Pane's selected item:
+images, PDF pages, text and code with highlighting, Markdown, audio and video are drawn by Rune;
+everything else goes through an embedded QuickLook view. Size, dates and kind show for all.
+
 **Path bar.** Click the path at the top (or press ⇧⌘G) to type a location: `~` and `..` work,
 Tab completes a folder name, Return goes there, Escape cancels. Clicking a folder in the path goes
 straight to it.
