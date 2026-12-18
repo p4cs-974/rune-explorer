@@ -79,7 +79,7 @@
       flex-wrap: wrap;
     }
     #benchmarks {
-      --accent: #a5f3cf;
+      --brush: url(/explorer/brush.svg) center / 100% 100% no-repeat;
       max-width: 960px;
       margin: auto;
       padding: 48px 20px;
@@ -95,9 +95,17 @@
     .result {
       display: block;
       margin-top: 8px;
-      color: var(--accent);
+      width: fit-content;
       font: 500 clamp(46px, 5vw, 64px)/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
       letter-spacing: -.055em;
+    }
+    .result::after {
+      content: "";
+      display: block;
+      height: .22em;
+      margin-top: .06em;
+      background: var(--brush);
+      transform: rotate(-1deg);
     }
     figure {
       align-items: center;
@@ -113,18 +121,18 @@
     .track {
       display: flex;
       position: relative;
-      height: 12px;
+      height: 16px;
       background: #282828;
       margin: 6px 0 16px;
     }
-    .track i { background: var(--tone, var(--accent)); }
+    .track i { background: var(--tone, white var(--brush)); }
     .key::before {
       content: "";
       display: inline-block;
       width: .7em;
       height: .7em;
       margin-right: .6em;
-      background: var(--tone, var(--accent));
+      background: var(--tone, white var(--brush));
     }
     .muted { --tone: #696969; }
     .window { --tone: #999; }
@@ -149,16 +157,7 @@
       .sources a:hover { text-decoration-color: currentColor; }
     }
     @media (max-width: 760px) {
-      h3 { font-size: 23px; }
-    .result {
-      display: block;
-      margin-top: 8px;
-      color: var(--accent);
-      font: 500 clamp(46px, 5vw, 64px)/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
-      letter-spacing: -.055em;
-    }
-    figure {
-      align-items: center; grid-template-columns: 1fr; gap: 20px; }
+      figure { grid-template-columns: 1fr; gap: 20px; }
     }
   </style>
 </head>
@@ -181,8 +180,8 @@
       <div>
         <div class="row"><span>0 ms</span><span>108.76 ms · p50</span></div>
         <div class="track" aria-hidden="true">
-          <i class="muted" style="width:64.07%"></i>
-          <i class="window" style="width:20.55%"></i>
+          <i class="muted" style="width:calc(100% * 69.686 / 108.76)"></i>
+          <i class="window" style="width:calc(100% * 22.348 / 108.76)"></i>
           <i style="flex:1"></i>
         </div>
         <div class="row"><span class="key muted">AppKit object</span>69.686 ms</div>
@@ -198,9 +197,9 @@
       </figcaption>
       <div>
         <div class="row"><span>Before · 457 frames</span>94.66 ms</div>
-        <div class="track budget" aria-hidden="true"><i class="muted" style="width:94.66%"></i></div>
+        <div class="track budget" aria-hidden="true"><i class="muted" style="width:94.660083%"></i></div>
         <div class="row"><span>Now · 572 frames</span>7.61 ms</div>
-        <div class="track budget" aria-hidden="true"><i style="width:7.61%"></i></div>
+        <div class="track budget" aria-hidden="true"><i style="width:7.612792%"></i></div>
         <div class="row axis"><span>0 ms</span>100 ms</div>
         <p>Vertical line · 8.33 ms at 120 Hz</p>
       </div>
@@ -208,16 +207,16 @@
     <figure>
       <figcaption>
         <h3>Sorting 101,000 names</h3>
-        <strong class="result">4.66× faster</strong>
-        <p>Packed keys vs. no keys at p50 for sorted insertion. Each method ran 20 times. Bars show p50, with p50 / p95 in ms.</p>
+        <strong class="result">4.2× faster</strong>
+        <p>Rune Explorer’s built-in natural-order sort vs. no keys at p50. Each method ran 20 times. Bars show p50, with p50 / p95 in ms.</p>
       </figcaption>
       <div>
         <div class="row"><span>No keys</span>31.06 / 34.23</div>
-        <div class="track" aria-hidden="true"><i class="muted" style="width:88.75%"></i></div>
+        <div class="track" aria-hidden="true"><i class="muted" style="width:calc(100% * 31.0635 / 35)"></i></div>
         <div class="row"><span>Packed keys</span>6.66 / 7.26</div>
-        <div class="track" aria-hidden="true"><i style="width:19.03%"></i></div>
+        <div class="track" aria-hidden="true"><i class="muted" style="width:calc(100% * 6.6622 / 35)"></i></div>
         <div class="row"><span>Natural packed keys</span>7.44 / 8.13</div>
-        <div class="track" aria-hidden="true"><i class="muted" style="width:21.26%"></i></div>
+        <div class="track" aria-hidden="true"><i style="width:calc(100% * 7.4413 / 35)"></i></div>
         <div class="row axis"><span>0 ms</span>35 ms</div>
       </div>
     </figure>
