@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="brand/dist/web/icon-512.png" width="160" alt="Rune Explorer icon">
+  <img src="brand/dist/macos/AppIcon-Split.png" width="160" alt="Rune Explorer icon">
 </p>
 
 # Rune Explorer
