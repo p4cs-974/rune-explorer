@@ -103,7 +103,6 @@ def social_preview(mac, out):
             x += font.getlength(ch) + gap
 
     centered("Rune Explorer", 438, title, -0.045, "white")
-    draw.line((340, 486, 940, 486), fill=gray)
     centered("FILE MANAGER FOR MACOS", 535, label, 0.14, gray)
     img.save(out)
 
