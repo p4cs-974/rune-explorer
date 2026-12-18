@@ -192,6 +192,7 @@ pub fn view(s: &State, t: Theme) -> El {
         .key("breadcrumbs")
         .grow(1.0)
         .min_w(0.0)
+        .clip_x()
         .gap(2.0)
         .center_y()
         .help(full.clone())
@@ -202,8 +203,12 @@ pub fn view(s: &State, t: Theme) -> El {
             crumbs = crumbs.child(text("/").font(type_::BODY).color(t.text_secondary));
         }
         let last = i == last_index;
+        // Too long for the bar: the folders above give up width (long names most), each down to
+        // an ellipsis, so the current folder keeps its name.
         let mut crumb = row()
             .key(format!("crumb-{i}"))
+            .shrink_by(if last { 0.0 } else { 1.0 })
+            .min_w(28.0)
             .h(24.0)
             .px(5.0)
             .center_y()
@@ -215,6 +220,7 @@ pub fn view(s: &State, t: Theme) -> El {
                 text(label)
                     .font(if last { type_::TITLE } else { type_::BODY })
                     .color(if last { t.text } else { t.text_secondary })
+                    .shrink()
                     .truncate(),
             );
         if last {
