@@ -51,8 +51,8 @@ over (see `docs/adr/0002-*`).
 **Finder Extension.** The bundled app embeds a Finder Sync extension (built and signed by
 `scripts/bundle.sh`) that adds *Open in Rune Explorer* for a single folder and *Reveal in Rune
 Explorer* for a file to Finder's right-click menu. It must be enabled once by hand: System
-Settings → General → Login Items & Extensions → Extensions → By App → Rune Explorer, or By
-Category → File Providers (exact wording to be confirmed by the owner). Check it with
+Settings → General → Login Items & Extensions → Extensions → By App → Rune Explorer (its
+category reads File Providers), then turn on its Finder extension. Check it with
 `pluginkit -m -v -i br.com.p4cs.RuneExplorer.FinderExtension` (a leading `+` means enabled). It
 covers only the startup volume (`/`); external volumes under `/Volumes` are not covered.
 
