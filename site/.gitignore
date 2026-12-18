@@ -1,0 +1,5 @@
+.wrangler/
+node_modules/
+live.png
+public/explorer/*
+!public/explorer/index.html

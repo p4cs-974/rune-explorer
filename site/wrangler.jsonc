@@ -1,0 +1,11 @@
+{
+  "name": "rune-explorer-site",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "p4cs.com.br/explorer", "zone_name": "p4cs.com.br" },
+    { "pattern": "p4cs.com.br/explorer/*", "zone_name": "p4cs.com.br" }
+  ],
+  "assets": { "directory": "./public", "html_handling": "none" }
+}
