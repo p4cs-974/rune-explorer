@@ -11,13 +11,39 @@ A macOS file explorer project built on [Rune](https://github.com/anomalyco/rune)
 ```sh
 cargo build --release
 ./target/release/rune-explorer [PATH]   # opens PATH, or your home folder
+scripts/bundle.sh [--install]           # target/Rune Explorer.app, signed; --install copies it to ~/Applications
 ```
 
-Keys: ↑/↓, Home/End select; type a name's first letters to jump to it; Return or ⌘↓ opens;
-⌘↑ goes to the enclosing folder; ⌘[ / ⌘] (or ⌘← / ⌘→) go back and forward; ⌘⇧. shows hidden
-files (or use the eye button at the top right). Double-click opens; files open in their default
-app, folders and symlinks to folders open in place. Names sort folders first, then naturally
-(`file9` before `file10`). File icons are Pierre's file-tree set (see THIRD_PARTY_NOTICES.md).
+**Keys** follow Finder. ⌘K opens the command palette: every command with its shortcut, fuzzy
+matched as you type, ↑/↓ and Return to run, Escape to close. In the list: ↑/↓, Home/End select;
+type a name's first letters to jump to it; Return, ⌘↓ or ⌘O opens; ⌘↑ goes to the enclosing
+folder; ⌘[ / ⌘] (or ⌘← / ⌘→) go back and forward; ⇧⌘. shows hidden files; ⌥⌘C copies the
+selected item's path. ⇧⌘C/H/D/O/A/U and ⌥⌘L go to Computer, Home, Desktop, Documents,
+Applications, Utilities and Downloads. Double-click opens; files open in their default app, folders
+and symlinks to folders open in place.
+
+**Path bar.** Click the path at the top (or press ⇧⌘G) to type a location: `~` and `..` work,
+Tab completes a folder name, Return goes there, Escape cancels. Clicking a folder in the path goes
+straight to it.
+
+**Columns.** Click a column header to sort by it, again to reverse; ⌃⌥⌘1/2/5/6 sort by name,
+kind, date modified and size. Drag a header's edge to resize. Names sort folders first, then
+naturally (`file9` before `file10`). Sort, column widths and hidden files are remembered in
+`~/Library/Application Support/br.com.p4cs.RuneExplorer/prefs.json`.
+
+**Default File Viewer.** From the app menu, *Make Rune Explorer the Default File Viewer* sets
+`NSFileViewer`, so "Show in Finder" and "Reveal in Finder" in other apps open the item's folder
+here with the item selected; *Make Finder the Default File Viewer* gives the role back. Apps pick
+up the change when they restart. It needs the bundled app (`scripts/bundle.sh --install`), which
+declares the bundle id `br.com.p4cs.RuneExplorer`. Folder double-clicks in Finder are not taken
+over (see `docs/adr/0002-*`).
+
+**Signing.** `scripts/bundle.sh` signs with one persistent self-signed certificate, *Rune
+Explorer Local Signing*, so the code identity (and with it Accessibility and other privacy grants)
+survives rebuilds. `scripts/signing-identity.sh` creates it once in a dedicated keychain,
+`~/Library/Keychains/rune-explorer-signing.keychain-db`, never the login keychain.
+
+File icons are Pierre's file-tree set (see THIRD_PARTY_NOTICES.md).
 
 ## Tests and benchmarks
 

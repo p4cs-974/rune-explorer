@@ -149,6 +149,61 @@ the quieter mode used for the v0.0.0 numbers, and each result records which mode
 Run them with nothing else building or busy on the machine; results are published as-is.
 Windowed `historical/` entries were measured inactive on the external display.
 
+### Bundled launches
+
+`RUNE_EXPLORER_BIN="target/Rune Explorer.app/Contents/MacOS/rune-explorer"` times the signed
+bundle from `scripts/bundle.sh`. A normal launch through the bundle is the real first-launch path:
+it activates, gets Rune's warm-launch path and costs about 25 ms more than the inactive accessory
+mode (both are reported side by side below).
+
+## v0.1 results (built-in 120 Hz display, M4 Pro)
+
+Machine: built-in 3024x1964 XDR display at 120 Hz (no external display); v0.0.0 was re-measured
+on the same setup in `startup-20261218T112017Z`, `frames-20261218T112045Z` and
+`headless-20261218T112102Z`. The frames runs are active windows (an inactive accessory window is
+occluded on the built-in display and draws almost nothing).
+
+| Measure | v0.0.0 | v0.1 | Raw |
+|---|---|---|---|
+| Cold start, inactive accessory, p50 / p95 | 118.6 / 121.8 ms | 121.0 / 127.3 ms | `startup-20261218T112017Z`, `startup-20261218T123109Z` |
+| of which AppKit (app object + window), p50 | 91.6 ms | 88.4 ms | same |
+| of which ours, p50 | 26.4 ms | 32.9 ms | same |
+| Cold start, signed .app, normal launch, p50 / p95 | not measured | 145.4 / 155.7 ms (AppKit 102.1, ours 42.3) | `startup-20261218T123125Z` |
+| Headless arrow-down frame, p50 | 0.53 ms | 0.30 ms | `headless-20261218T112102Z`, `headless-20261218T123704Z` |
+| Headless wheel frame, p50 | 0.21 ms | 0.15 ms | same |
+| Real-window frame CPU, p50 / p99 / max | 0.80 / 5.67 / 6.90 ms | 1.41 / 4.51 / 13.90 ms | `frames-20261218T112045Z`, `frames-20261218T123756Z` |
+
+Where the time went:
+
+- The 6.5 ms more of "ours" at startup is Rune installing a custom menu bar: any custom
+  `MenuItem` costs about 5.4 ms between `app.setup.done` and `window.create`, the same for 1 or 21
+  items (measured with 0/1/5/10/21 items). v0.1 adds the Finder-style menus, so it pays it once.
+- The real-window CPU max is the startup frame (13.9 ms, frame 0); the next largest (10.8 ms) is
+  the one poll that merges the whole 100k listing once the faster bulk reader delivers it. A
+  smaller per-poll cap (4096 or 32768 entries) spreads it out but made the 100k folder take 8-80 ms
+  longer to finish loading, so the v0.0.0 cap stays.
+- The per-row date formatting no longer stats `/etc/localtime` for every row (Rune's
+  `LocalTime::at` does), which is the arrow-key frame drop; the bulk reader (`getattrlistbulk`)
+  reads the 100k fixture in about 70 ms instead of about 134 ms (`cargo test --release
+  bench_read_100k -- --ignored --nocapture`).
+- `headless-20261218T123603Z` is the same build right after a rebuild (colder file cache: 100k
+  loaded in 203.5 ms, first frame 13.8 ms); `headless-20261218T123704Z` is the warm rerun.
+
+### Scrolling, measured from outside
+
+The Finder harness (`bench/finder/probe.swift` on `bench/finder-baseline`) records every changed
+frame with ScreenCaptureKit while posting 240 pixel wheel events of 30 px at 120 Hz. Its events
+carry no scroll phase, like a smooth-scrolling mouse. With those, Rune Explorer drew 143-187 frames
+(about 60-90 fps). With the same events marked as a trackpad gesture (scroll phase Began, then
+Changed, then Ended), it drew 238 and 240 frames with a gap p50 of 8.36 and 8.34 ms, that is
+120 Hz. The cause is Rune's pacing, not the app: it keeps the display link running (and its
+120 Hz ProMotion vote) only during a phased wheel gesture
+(`rune-host/src/window/host/draw/settle_pace.rs:726-742`,
+`rune-runtime/src/runtime/input/pointer/wheel.rs:549`). After every unphased wheel frame it pauses
+the link and resets the frame rate range (`rune-host/src/platform/display_link/slots.rs:441-460`,
+`platform/display_link/backend.rs:88-93`), so the next event waits for a 60 Hz-paced tick. Trackpads send phases, so trackpad
+scrolling is 120 Hz; continuous mice without phases get about 60 Hz until Rune changes this.
+
 ## Historical data (imported from `artifacts/stage3/`)
 
 Raw data predating `bench/results/` was copied into `bench/results/historical/` unchanged. Each

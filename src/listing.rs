@@ -3,7 +3,8 @@
 //! Selection is stored by name (single source of truth); its row is derived,
 //! so it stays stable while batches arrive and can be set before load.
 
-use crate::fs_reader::Entry;
+use crate::fs_reader::{Entry, Kind};
+use std::cell::Cell;
 use std::cmp::Ordering;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,6 +12,32 @@ pub enum LoadState {
     Loading,
     Done,
     Failed(String),
+}
+
+/// A list column; every column but Name has a width in `settings::Widths`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Name,
+    Kind,
+    Size,
+    Modified,
+}
+
+/// The global sort: folders stay above files in every column and direction; ties fall back to
+/// ascending natural name order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sort {
+    pub column: Column,
+    pub descending: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Sort {
+        Sort {
+            column: Column::Name,
+            descending: false,
+        }
+    }
 }
 
 pub struct Listing {
@@ -23,7 +50,10 @@ pub struct Listing {
     keys: Vec<u128>,
     order: Vec<u32>,
     show_hidden: bool,
+    sort: Sort,
     selected: Option<Box<str>>,
+    /// Last known row of `selected`, revalidated by name before use.
+    selected_hint: Cell<Option<usize>>,
     state: LoadState,
     version: u64,
 }
@@ -324,14 +354,171 @@ fn cmp_idx(a: u32, b: u32, entries: &[Entry], keys: &[u128]) -> Ordering {
     )
 }
 
+/// Descending natural name order within each folder/file group.
+#[inline]
+fn cmp_name_desc(a: u32, b: u32, entries: &[Entry], keys: &[u128]) -> Ordering {
+    let ka = keys[a as usize];
+    let kb = keys[b as usize];
+    let fa = ka & FILE_BIT != 0;
+    let fb = kb & FILE_BIT != 0;
+    fa.cmp(&fb).then_with(|| {
+        let ord = if (ka | kb) & NON_ASCII_KEY == 0 {
+            kb.cmp(&ka)
+        } else {
+            Ordering::Equal
+        };
+        ord.then_with(|| cmp_name(&entries[b as usize].name, &entries[a as usize].name))
+    })
+}
+
+#[inline]
+fn kind_text(e: &Entry) -> &'static str {
+    match e.kind {
+        Kind::Symlink | Kind::SymlinkDir => "Alias",
+        _ => e.ty.kind,
+    }
+}
+
+#[inline]
+fn cmp_kind(a: &Entry, b: &Entry) -> Ordering {
+    let ka = kind_text(a);
+    let kb = kind_text(b);
+    ka.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(kb.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+/// Primary column order inside each folder/file group, optionally reversed; ties
+/// always fall back to ascending natural name order.
+#[inline]
+fn cmp_by<const DESC: bool, F: Fn(&Entry, &Entry) -> Ordering>(
+    a: u32,
+    b: u32,
+    entries: &[Entry],
+    keys: &[u128],
+    primary: F,
+) -> Ordering {
+    let ea = &entries[a as usize];
+    let eb = &entries[b as usize];
+    let fa = is_dir(ea);
+    let fb = is_dir(eb);
+    if fa != fb {
+        return if fa {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let ord = primary(ea, eb);
+    let ord = if DESC { ord.reverse() } else { ord };
+    ord.then_with(|| cmp_idx(a, b, entries, keys))
+}
+
+/// Dispatches on `sort` once per call, binding a comparator closure specialized for it.
+macro_rules! with_sort {
+    ($sort:expr, $entries:expr, $keys:expr, |$cmp:ident| $body:expr) => {
+        match $sort {
+            Sort {
+                column: Column::Name,
+                descending: false,
+            } => {
+                let $cmp = |a: u32, b: u32| cmp_idx(a, b, $entries, $keys);
+                $body
+            }
+            Sort {
+                column: Column::Name,
+                descending: true,
+            } => {
+                let $cmp = |a: u32, b: u32| cmp_name_desc(a, b, $entries, $keys);
+                $body
+            }
+            Sort {
+                column: Column::Kind,
+                descending: false,
+            } => {
+                let $cmp = |a: u32, b: u32| cmp_by::<false, _>(a, b, $entries, $keys, cmp_kind);
+                $body
+            }
+            Sort {
+                column: Column::Kind,
+                descending: true,
+            } => {
+                let $cmp = |a: u32, b: u32| cmp_by::<true, _>(a, b, $entries, $keys, cmp_kind);
+                $body
+            }
+            Sort {
+                column: Column::Size,
+                descending: false,
+            } => {
+                let $cmp = |a: u32, b: u32| {
+                    cmp_by::<false, _>(a, b, $entries, $keys, |a, b| a.size.cmp(&b.size))
+                };
+                $body
+            }
+            Sort {
+                column: Column::Size,
+                descending: true,
+            } => {
+                let $cmp = |a: u32, b: u32| {
+                    cmp_by::<true, _>(a, b, $entries, $keys, |a, b| a.size.cmp(&b.size))
+                };
+                $body
+            }
+            Sort {
+                column: Column::Modified,
+                descending: false,
+            } => {
+                let $cmp = |a: u32, b: u32| {
+                    cmp_by::<false, _>(a, b, $entries, $keys, |a, b| a.modified.cmp(&b.modified))
+                };
+                $body
+            }
+            Sort {
+                column: Column::Modified,
+                descending: true,
+            } => {
+                let $cmp = |a: u32, b: u32| {
+                    cmp_by::<true, _>(a, b, $entries, $keys, |a, b| a.modified.cmp(&b.modified))
+                };
+                $body
+            }
+        }
+    };
+}
+
+fn merge_visible<F: Fn(u32, u32) -> Ordering>(
+    old: &[u32],
+    mut added: Vec<u32>,
+    cmp: F,
+) -> Vec<u32> {
+    added.sort_unstable_by(|&a, &b| cmp(a, b));
+    // Merge the sorted batch into the already-sorted visible order in O(n + k).
+    let mut merged = Vec::with_capacity(old.len() + added.len());
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() && j < added.len() {
+        if cmp(old[i], added[j]) == Ordering::Greater {
+            merged.push(added[j]);
+            j += 1;
+        } else {
+            merged.push(old[i]);
+            i += 1;
+        }
+    }
+    merged.extend_from_slice(&old[i..]);
+    merged.extend_from_slice(&added[j..]);
+    merged
+}
+
 impl Listing {
-    pub fn new(show_hidden: bool) -> Listing {
+    pub fn new(show_hidden: bool, sort: Sort) -> Listing {
         Listing {
             entries: Vec::new(),
             keys: Vec::new(),
             order: Vec::new(),
             show_hidden,
+            sort,
             selected: None,
+            selected_hint: Cell::new(None),
             state: LoadState::Loading,
             version: 0,
         }
@@ -356,22 +543,9 @@ impl Listing {
         }
         let entries = &self.entries;
         let keys = &self.keys;
-        added.sort_unstable_by(|&a, &b| cmp_idx(a, b, entries, keys));
-        // Merge the sorted batch into the already-sorted visible order in O(n + k).
-        let old = &self.order;
-        let mut merged = Vec::with_capacity(old.len() + added.len());
-        let (mut i, mut j) = (0, 0);
-        while i < old.len() && j < added.len() {
-            if cmp_idx(old[i], added[j], entries, keys) == Ordering::Greater {
-                merged.push(added[j]);
-                j += 1;
-            } else {
-                merged.push(old[i]);
-                i += 1;
-            }
-        }
-        merged.extend_from_slice(&old[i..]);
-        merged.extend_from_slice(&added[j..]);
+        let merged = with_sort!(self.sort, entries, keys, |cmp| {
+            merge_visible(&self.order, added, cmp)
+        });
         self.order = merged;
         self.version += 1;
     }
@@ -404,8 +578,24 @@ impl Listing {
         }
         let entries = &self.entries;
         let keys = &self.keys;
-        self.order
-            .sort_unstable_by(|&a, &b| cmp_idx(a, b, entries, keys));
+        with_sort!(self.sort, entries, keys, |cmp| {
+            self.order.sort_unstable_by(|&a, &b| cmp(a, b));
+        });
+        self.version += 1;
+    }
+
+    pub fn sort(&self) -> Sort {
+        self.sort
+    }
+
+    /// Re-sorts the visible rows; the selection (a name) is kept.
+    pub fn set_sort(&mut self, sort: Sort) {
+        self.sort = sort;
+        let entries = &self.entries;
+        let keys = &self.keys;
+        with_sort!(self.sort, entries, keys, |cmp| {
+            self.order.sort_unstable_by(|&a, &b| cmp(a, b));
+        });
         self.version += 1;
     }
 
@@ -431,17 +621,44 @@ impl Listing {
     }
 
     pub fn selected_row(&self) -> Option<usize> {
-        self.row_of(self.selected.as_deref()?)
+        let name = self.selected.as_deref()?;
+        if let Some(row) = self.selected_hint.get() {
+            if self
+                .order
+                .get(row)
+                .is_some_and(|&i| &*self.entries[i as usize].name == name)
+            {
+                return Some(row);
+            }
+        }
+        let row = self.row_of(name);
+        self.selected_hint.set(row);
+        row
     }
 
-    /// Visible row of the entry named `name`, by binary search in each kind partition.
+    /// Visible row of the entry named `name`: binary search for Name, scan otherwise.
     pub fn row_of(&self, name: &str) -> Option<usize> {
         let entries = &self.entries;
+        let descending = match self.sort {
+            Sort {
+                column: Column::Name,
+                descending,
+            } => descending,
+            _ => {
+                return self
+                    .order
+                    .iter()
+                    .position(|&i| &*entries[i as usize].name == name);
+            }
+        };
         let dirs = self
             .order
             .partition_point(|&i| is_dir(&entries[i as usize]));
         let (dir_rows, file_rows) = self.order.split_at(dirs);
-        let by_name = |&i: &u32| cmp_name(&entries[i as usize].name, name);
+        let by_name = |&i: &u32| {
+            let ord = cmp_name(&entries[i as usize].name, name);
+            if descending { ord.reverse() } else { ord }
+        };
         if let Ok(row) = dir_rows.binary_search_by(by_name) {
             return Some(row);
         }
@@ -453,6 +670,7 @@ impl Listing {
 
     pub fn select_name(&mut self, name: Option<Box<str>>) {
         self.selected = name;
+        self.selected_hint.set(None);
     }
 
     pub fn select_row(&mut self, row: usize) {
@@ -461,6 +679,7 @@ impl Listing {
         }
         let row = row.min(self.order.len() - 1);
         self.selected = Some(self.get(row).name.clone());
+        self.selected_hint.set(Some(row));
     }
 
     pub fn move_selection(&mut self, delta: isize) {
@@ -479,13 +698,10 @@ impl Listing {
         if prefix.is_empty() {
             return None;
         }
+        let wanted: Vec<char> = prefix.chars().flat_map(char::to_lowercase).collect();
         self.order.iter().position(|&i| {
-            let name = &self.entries[i as usize].name;
-            let mut it = name.chars().flat_map(char::to_lowercase);
-            prefix
-                .chars()
-                .flat_map(char::to_lowercase)
-                .all(|pc| it.next() == Some(pc))
+            let mut it = self.entries[i as usize].name.chars().flat_map(char::to_lowercase);
+            wanted.iter().all(|&pc| it.next() == Some(pc))
         })
     }
 }
@@ -515,9 +731,186 @@ mod tests {
     }
 
     fn assert_sorted(input: &[&str], expected: &[&str]) {
-        let mut l = Listing::new(true);
+        let mut l = Listing::new(true, Sort::default());
         l.push(input.iter().map(|name| file(name)).collect());
         assert_eq!(visible(&l), expected);
+    }
+
+    fn all_sorts() -> impl Iterator<Item = Sort> {
+        [Column::Name, Column::Kind, Column::Size, Column::Modified]
+            .into_iter()
+            .flat_map(|column| [false, true].map(|descending| Sort { column, descending }))
+    }
+
+    fn sample_entries() -> Vec<Entry> {
+        vec![
+            Entry {
+                modified: 100,
+                ..dir("zebra")
+            },
+            Entry {
+                modified: 100,
+                ..dir("alpha")
+            },
+            Entry {
+                modified: 300,
+                ..entry("beta-link", Kind::SymlinkDir)
+            },
+            Entry {
+                size: 10,
+                modified: 100,
+                ..file("a.txt")
+            },
+            Entry {
+                size: 30,
+                modified: 300,
+                ..file("b.txt")
+            },
+            Entry {
+                size: 20,
+                modified: 200,
+                ..file("c.rs")
+            },
+            Entry {
+                size: 20,
+                modified: 200,
+                ..file("report.pdf")
+            },
+            Entry {
+                size: 5,
+                modified: 400,
+                ..file("package.json")
+            },
+            Entry {
+                size: 10,
+                modified: 300,
+                ..entry("sym", Kind::Symlink)
+            },
+        ]
+    }
+
+    fn expected_for(sort: Sort) -> Vec<&'static str> {
+        let folders: &[&str] = match sort {
+            Sort {
+                column: Column::Name,
+                descending: false,
+            } => &["alpha", "beta-link", "zebra"],
+            Sort {
+                column: Column::Name,
+                descending: true,
+            } => &["zebra", "beta-link", "alpha"],
+            Sort {
+                column: Column::Kind,
+                descending: false,
+            } => &["beta-link", "alpha", "zebra"],
+            Sort {
+                column: Column::Kind,
+                descending: true,
+            } => &["alpha", "zebra", "beta-link"],
+            Sort {
+                column: Column::Size,
+                ..
+            } => &["alpha", "beta-link", "zebra"],
+            Sort {
+                column: Column::Modified,
+                descending: false,
+            } => &["alpha", "zebra", "beta-link"],
+            Sort {
+                column: Column::Modified,
+                descending: true,
+            } => &["beta-link", "alpha", "zebra"],
+        };
+        let files: &[&str] = match sort {
+            Sort {
+                column: Column::Name,
+                descending: false,
+            } => &[
+                "a.txt",
+                "b.txt",
+                "c.rs",
+                "package.json",
+                "report.pdf",
+                "sym",
+            ],
+            Sort {
+                column: Column::Name,
+                descending: true,
+            } => &[
+                "sym",
+                "report.pdf",
+                "package.json",
+                "c.rs",
+                "b.txt",
+                "a.txt",
+            ],
+            Sort {
+                column: Column::Kind,
+                descending: false,
+            } => &[
+                "sym",
+                "package.json",
+                "report.pdf",
+                "a.txt",
+                "b.txt",
+                "c.rs",
+            ],
+            Sort {
+                column: Column::Kind,
+                descending: true,
+            } => &[
+                "c.rs",
+                "a.txt",
+                "b.txt",
+                "report.pdf",
+                "package.json",
+                "sym",
+            ],
+            Sort {
+                column: Column::Size,
+                descending: false,
+            } => &[
+                "package.json",
+                "a.txt",
+                "sym",
+                "c.rs",
+                "report.pdf",
+                "b.txt",
+            ],
+            Sort {
+                column: Column::Size,
+                descending: true,
+            } => &[
+                "b.txt",
+                "c.rs",
+                "report.pdf",
+                "a.txt",
+                "sym",
+                "package.json",
+            ],
+            Sort {
+                column: Column::Modified,
+                descending: false,
+            } => &[
+                "a.txt",
+                "c.rs",
+                "report.pdf",
+                "b.txt",
+                "sym",
+                "package.json",
+            ],
+            Sort {
+                column: Column::Modified,
+                descending: true,
+            } => &[
+                "package.json",
+                "b.txt",
+                "sym",
+                "c.rs",
+                "report.pdf",
+                "a.txt",
+            ],
+        };
+        folders.iter().chain(files).copied().collect()
     }
 
     struct Rng(u64);
@@ -572,7 +965,7 @@ mod tests {
 
     #[test]
     fn sort_order() {
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         l.push(vec![
             file("c"),
             dir("z"),
@@ -584,14 +977,80 @@ mod tests {
         ]);
         assert_eq!(visible(&l), ["a", "z", "a", "B", "b", "c", "s"]);
 
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         l.push(vec![file("c"), file("B"), file("a")]);
         assert_eq!(visible(&l), ["a", "B", "c"]);
 
         // Case-insensitive ties fall back to raw bytes: "A" < "a".
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         l.push(vec![file("a"), file("A")]);
         assert_eq!(visible(&l), ["A", "a"]);
+    }
+
+    #[test]
+    fn sorts_each_column_in_both_directions() {
+        for sort in all_sorts() {
+            let mut l = Listing::new(true, sort);
+            l.push(sample_entries());
+            assert_eq!(visible(&l), expected_for(sort), "{sort:?}");
+        }
+    }
+
+    #[test]
+    fn set_sort_keeps_selection_and_rows_follow_display_order() {
+        let mut l = Listing::new(false, Sort::default());
+        l.push(sample_entries());
+        l.select_name(Some("report.pdf".into()));
+        let before = visible(&l).iter().position(|&name| name == "report.pdf");
+        assert_eq!(l.selected_row(), before);
+        let mut version = l.version();
+        for sort in all_sorts() {
+            l.set_sort(sort);
+            version += 1;
+            assert_eq!(l.version(), version, "{sort:?}");
+            assert_eq!(l.selected(), Some("report.pdf"), "{sort:?}");
+            let shown = visible(&l);
+            let selected_row = shown.iter().position(|&name| name == "report.pdf");
+            assert_eq!(l.selected_row(), selected_row, "{sort:?}");
+            for (row, name) in shown.into_iter().enumerate() {
+                assert_eq!(l.row_of(name), Some(row), "{sort:?} {name}");
+            }
+            let row = l.selected_row().unwrap();
+            assert_eq!(&*l.get(row).name, "report.pdf", "{sort:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_toggle_under_size_descending() {
+        let sort = Sort {
+            column: Column::Size,
+            descending: true,
+        };
+        let mut l = Listing::new(false, sort);
+        l.push(vec![
+            Entry {
+                size: 1,
+                ..file("small")
+            },
+            Entry {
+                size: 100,
+                ..entry(".big", Kind::File)
+            },
+            Entry {
+                size: 50,
+                ..file("large")
+            },
+            entry(".dir", Kind::Dir),
+        ]);
+        assert_eq!(visible(&l), ["large", "small"]);
+        let version = l.version();
+        l.set_show_hidden(true);
+        assert_eq!(l.version(), version + 1);
+        // Folders stay first; hidden files sort by size with the rest.
+        assert_eq!(visible(&l), [".dir", ".big", "large", "small"]);
+        l.set_show_hidden(false);
+        assert_eq!(l.version(), version + 2);
+        assert_eq!(visible(&l), ["large", "small"]);
     }
 
     #[test]
@@ -620,7 +1079,7 @@ mod tests {
         let one_zero40 = format!("file-1{}", "0".repeat(40));
         let many_zeros = format!("file-{}1", "0".repeat(30));
         let one = "file-1".to_string();
-        let mut l = Listing::new(true);
+        let mut l = Listing::new(true, Sort::default());
         l.push(vec![
             file(&one_zero40),
             file(&nine40),
@@ -640,7 +1099,7 @@ mod tests {
 
     #[test]
     fn row_of_follows_natural_order() {
-        let mut l = Listing::new(true);
+        let mut l = Listing::new(true, Sort::default());
         l.push(vec![
             dir("v10"),
             dir("v2"),
@@ -707,7 +1166,7 @@ mod tests {
         let by_key: Vec<String> = idx.iter().map(|&i| names[i as usize].clone()).collect();
         assert_eq!(by_key, expected);
 
-        let mut listing = Listing::new(true);
+        let mut listing = Listing::new(true, Sort::default());
         listing.push(entries);
         let listed: Vec<&str> = visible(&listing);
         let expected_refs: Vec<&str> = expected.iter().map(|s| s.as_str()).collect();
@@ -726,9 +1185,9 @@ mod tests {
             file("Beta"),
             entry("link", Kind::Symlink),
         ];
-        let mut one = Listing::new(false);
+        let mut one = Listing::new(false, Sort::default());
         one.push(data.clone());
-        let mut three = Listing::new(false);
+        let mut three = Listing::new(false, Sort::default());
         three.push(data[..2].to_vec());
         three.push(data[2..5].to_vec());
         three.push(data[5..].to_vec());
@@ -739,8 +1198,31 @@ mod tests {
     }
 
     #[test]
+    fn streaming_three_batches_equals_one_shot_for_every_sort() {
+        let mut data = sample_entries();
+        data.push(entry(".hidden-big", Kind::File));
+        data.push(Entry {
+            hidden: true,
+            ..file("flagged.txt")
+        });
+        for sort in all_sorts() {
+            let mut one = Listing::new(false, sort);
+            one.push(data.clone());
+            let mut three = Listing::new(false, sort);
+            three.push(data[..4].to_vec());
+            three.push(data[4..8].to_vec());
+            three.push(data[8..].to_vec());
+            assert_eq!(visible(&one), visible(&three), "{sort:?}");
+            assert_eq!(visible(&three), expected_for(sort), "{sort:?}");
+            assert_eq!(one.len(), three.len());
+            assert_eq!(one.total(), three.total());
+            assert_eq!(three.total(), data.len());
+        }
+    }
+
+    #[test]
     fn hidden_toggle_and_version() {
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         assert_eq!(l.version(), 0);
         assert!(matches!(l.load_state(), LoadState::Loading));
         l.push(vec![file("a"), file(".h"), dir(".hd"), file("b")]);
@@ -775,7 +1257,7 @@ mod tests {
 
     #[test]
     fn selection_survives_later_pushes() {
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         l.push(vec![file("a"), file("b"), file("d")]);
         l.select_name(Some("d".into()));
         assert_eq!(l.selected(), Some("d"));
@@ -803,7 +1285,7 @@ mod tests {
 
     #[test]
     fn move_selection_clamps() {
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         l.push(vec![file("a"), file("b"), file("c")]);
 
         l.move_selection(1);
@@ -823,7 +1305,7 @@ mod tests {
         assert_eq!(l.selected(), Some("a"));
 
         // Empty listing: no panic, selection unchanged.
-        let mut empty = Listing::new(false);
+        let mut empty = Listing::new(false, Sort::default());
         empty.move_selection(1);
         assert_eq!(empty.selected(), None);
         empty.select_row(3);
@@ -835,7 +1317,7 @@ mod tests {
 
     #[test]
     fn find_prefix() {
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         l.push(vec![
             file("beta"),
             dir("Banner"),
@@ -860,7 +1342,7 @@ mod tests {
     #[test]
     fn push_100k_doubling_batches() {
         let start = std::time::Instant::now();
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, Sort::default());
         let total = 100_000usize;
         let mut pushed = 0usize;
         let mut batch = 256usize;
@@ -935,9 +1417,9 @@ mod tests {
         batches
     }
 
-    fn time_pushes(label: &str, batches: Vec<Vec<Entry>>) -> Listing {
+    fn time_pushes(label: &str, sort: Sort, batches: Vec<Vec<Entry>>) -> Listing {
         use std::time::{Duration, Instant};
-        let mut l = Listing::new(false);
+        let mut l = Listing::new(false, sort);
         let mut total = Duration::ZERO;
         let mut worst = Duration::ZERO;
         let mut worst_batch = 0usize;
@@ -969,6 +1451,27 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_push_101k() {
-        time_pushes("bench_push_101k", bench_batches(bench_entries()));
+        time_pushes(
+            "bench_push_101k",
+            Sort::default(),
+            bench_batches(bench_entries()),
+        );
+    }
+
+    /// Sibling benchmark with varying file sizes, sorted by Size descending.
+    #[test]
+    #[ignore]
+    fn bench_push_101k_size_desc() {
+        let mut entries = bench_entries();
+        for (i, e) in entries.iter_mut().enumerate() {
+            if !is_dir(e) {
+                e.size = (i as u64 % 1000) * 10;
+            }
+        }
+        let sort = Sort {
+            column: Column::Size,
+            descending: true,
+        };
+        time_pushes("bench_push_101k_size_desc", sort, bench_batches(entries));
     }
 }
