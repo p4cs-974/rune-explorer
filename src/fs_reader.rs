@@ -3,6 +3,7 @@
 
 use std::ffi::{CString, OsStr};
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::macos::fs::MetadataExt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -110,8 +111,6 @@ impl Reader {
     }
 }
 
-const UF_HIDDEN: u32 = 0x8000;
-
 struct Batches<'a> {
     batch: Vec<Entry>,
     limit: usize,
@@ -154,17 +153,6 @@ impl<'a> Batches<'a> {
     }
 }
 
-struct OwnedFd(libc::c_int);
-
-impl Drop for OwnedFd {
-    fn drop(&mut self) {
-        // SAFETY: the descriptor was returned by `open` and is owned only by this guard.
-        unsafe {
-            libc::close(self.0);
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BulkOutcome {
     Done,
@@ -193,7 +181,8 @@ fn read_bulk(
     if fd < 0 {
         return BulkOutcome::Fallback;
     }
-    let fd = OwnedFd(fd);
+    // SAFETY: `open` just returned this descriptor and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let mut attrs = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -218,7 +207,7 @@ fn read_bulk(
         // writes at most `buf.len()` bytes into `buf`, returning the record count.
         let count = unsafe {
             libc::getattrlistbulk(
-                fd.0,
+                fd.as_raw_fd(),
                 &mut attrs as *mut libc::attrlist as *mut libc::c_void,
                 buf.as_mut_ptr() as *mut libc::c_void,
                 buf.len(),
@@ -328,20 +317,11 @@ fn parse_bulk_entry(
     } else {
         // A file system that can't answer in bulk: one lstat for this entry, as read_dir does.
         let md = fs::symlink_metadata(raw_path()).map_err(|_| ())?;
-        let ft = md.file_type();
-        let kind = if ft.is_dir() {
-            Kind::Dir
-        } else if ft.is_file() {
-            Kind::File
-        } else if ft.is_symlink() {
-            link_kind(&raw_path())
-        } else {
-            Kind::Other
-        };
+        let kind = kind_of(md.file_type(), raw_path);
         let size = if kind == Kind::Dir { 0 } else { md.len() };
-        (kind, size, mtime(&md), md.st_flags())
+        (kind, size, md.st_mtime(), md.st_flags())
     };
-    let hidden = name.starts_with('.') || flags & UF_HIDDEN != 0;
+    let hidden = name.starts_with('.') || flags & libc::UF_HIDDEN != 0;
 
     let entry = Entry {
         ty: file_types::classify(&name, kind),
@@ -352,6 +332,19 @@ fn parse_bulk_entry(
         hidden,
     };
     Ok((Some(entry), end))
+}
+
+/// An entry's kind from its own (lstat) type; `path` is built only for a symlink.
+fn kind_of(ft: fs::FileType, path: impl FnOnce() -> PathBuf) -> Kind {
+    if ft.is_dir() {
+        Kind::Dir
+    } else if ft.is_file() {
+        Kind::File
+    } else if ft.is_symlink() {
+        link_kind(&path())
+    } else {
+        Kind::Other
+    }
 }
 
 /// A symlink lists with the folders when it points at one.
@@ -404,23 +397,18 @@ fn read_with_read_dir(dir_path: &Path, cancelled: &dyn Fn() -> bool, send: &mut 
         }
         let name: Box<str> = raw_name.to_string_lossy().into_owned().into_boxed_str();
         let kind = match item.file_type() {
-            Ok(ft) if ft.is_dir() => Kind::Dir,
-            Ok(ft) if ft.is_file() => Kind::File,
-            Ok(ft) if ft.is_symlink() => match fs::metadata(item.path()) {
-                Ok(target) if target.is_dir() => Kind::SymlinkDir,
-                _ => Kind::Symlink,
-            },
-            _ => Kind::Other,
+            Ok(ft) => kind_of(ft, || item.path()),
+            Err(_) => Kind::Other,
         };
         let mut size = 0;
         let mut modified = 0;
         let mut hidden = name.starts_with('.');
         if let Ok(md) = item.metadata() {
-            modified = mtime(&md);
+            modified = md.st_mtime();
             if kind != Kind::Dir {
                 size = md.len();
             }
-            if has_hidden_flag(&md) {
+            if md.st_flags() & libc::UF_HIDDEN != 0 {
                 hidden = true;
             }
         }
@@ -437,15 +425,6 @@ fn read_with_read_dir(dir_path: &Path, cancelled: &dyn Fn() -> bool, send: &mut 
         return;
     }
     batches.finish();
-}
-
-fn mtime(md: &fs::Metadata) -> i64 {
-    md.st_mtime()
-}
-
-/// Finder hides entries with the UF_HIDDEN flag as well as dotfiles.
-fn has_hidden_flag(md: &fs::Metadata) -> bool {
-    md.st_flags() & UF_HIDDEN != 0
 }
 
 #[cfg(test)]

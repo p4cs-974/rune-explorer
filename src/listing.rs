@@ -698,13 +698,10 @@ impl Listing {
         if prefix.is_empty() {
             return None;
         }
+        let wanted: Vec<char> = prefix.chars().flat_map(char::to_lowercase).collect();
         self.order.iter().position(|&i| {
-            let name = &self.entries[i as usize].name;
-            let mut it = name.chars().flat_map(char::to_lowercase);
-            prefix
-                .chars()
-                .flat_map(char::to_lowercase)
-                .all(|pc| it.next() == Some(pc))
+            let mut it = self.entries[i as usize].name.chars().flat_map(char::to_lowercase);
+            wanted.iter().all(|&pc| it.next() == Some(pc))
         })
     }
 }
