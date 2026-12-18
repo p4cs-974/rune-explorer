@@ -123,6 +123,12 @@ impl Preview {
         self.target = target.map(Path::to_path_buf);
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.meta = None;
+        // Drop the native QuickLook view at once: QLPreviewView renders asynchronously and keeps
+        // drawing its last item until cleared, so leaving it up would show the old preview under
+        // the new item's metadata. No-op (no framework load) until QuickLook has been used.
+        if let Some(quicklook) = self.quicklook.as_mut() {
+            quicklook.clear();
+        }
         self.body = if self.target.is_some() {
             Body::Loading
         } else {
@@ -491,6 +497,58 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn fixture_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(format!("/tmp/rex-v03-preview-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn selection_change_clears_quicklook_until_next_item_lands() {
+        let dir = fixture_dir("quicklook-transition");
+        let heic = dir.join("photo.heic");
+        let docx = dir.join("report.docx");
+        fs::write(&heic, b"heic").unwrap();
+        fs::write(&docx, b"docx").unwrap();
+
+        let mut preview = Preview::default();
+        preview.show_quicklook(&heic);
+        assert!(matches!(preview.body, Body::QuickLook));
+        assert_eq!(
+            preview.quicklook.as_ref().unwrap().shown_path(),
+            Some(heic.as_path())
+        );
+
+        // Changing selection drops the QuickLook target before the debounced load lands, so
+        // the old preview cannot sit under the new item's metadata.
+        preview.follow(Some(&docx));
+        assert!(matches!(preview.body, Body::Loading));
+        assert_eq!(preview.quicklook.as_ref().unwrap().shown_path(), None);
+
+        // The new item reaches QuickLook only when its load is applied.
+        preview.apply(Loaded {
+            meta: Meta {
+                kind_text: "Word Document",
+                size: 4,
+                created: 0,
+                modified: 0,
+                dimensions: None,
+            },
+            body: LoadedBody::Native,
+        });
+        assert!(matches!(preview.body, Body::QuickLook));
+        assert_eq!(
+            preview.quicklook.as_ref().unwrap().shown_path(),
+            Some(docx.as_path())
+        );
+
+        preview.follow(None);
+        assert!(matches!(preview.body, Body::NoTarget));
+        assert_eq!(preview.quicklook.as_ref().unwrap().shown_path(), None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

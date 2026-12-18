@@ -2,6 +2,11 @@
 //!
 //! QuickLookUI is loaded with `dlopen` only when the first preview attaches, so launch never
 //! loads or links that framework and `QuickLook::new` allocates nothing.
+//!
+//! `QLPreviewView` has no "ready" signal and loads `previewItem` asynchronously
+//! (`QuickLookUI/QLPreviewView.h:87-90`), keeping its last rendered item on screen until the
+//! new one draws. `clear` therefore drops the current `QLPreviewView` as soon as the selection
+//! changes, and the next `show` builds a fresh, blank view until QuickLook renders the new item.
 
 use std::cell::RefCell;
 use std::ffi::CStr;
@@ -19,8 +24,9 @@ const QUICKLOOK_UI: &CStr =
 #[derive(Default)]
 struct Inner {
     slot: Option<NativeView>,
-    /// The attached `QLPreviewView` (type-erased: QuickLookUI is not a compile-time link).
-    view: Option<Retained<AnyObject>>,
+    /// The attached `QLPreviewView` (constructed from the dynamically loaded class as an `NSView`;
+    /// QuickLookUI is not a compile-time link).
+    view: Option<Retained<NSView>>,
     /// `QLPreviewView` class resolved from the dynamically loaded framework.
     class: Option<&'static Class>,
     /// QuickLookUI or its class could not be loaded; `el()` says so instead.
@@ -46,10 +52,14 @@ impl QuickLook {
 
     /// Points the view at `path` (UI thread only). The first call creates the NativeView slot;
     /// the QLPreviewView is attached once the slot is backed (retry on later calls / in `el`).
-    /// Calling it again with the same path does nothing.
+    /// Calling it again with the same path does nothing; a different path first drops the old
+    /// view so its last rendered item cannot appear under the new one.
     pub fn show(&mut self, path: &Path) {
         if self.shown.as_deref() == Some(path) {
             return;
+        }
+        if self.shown.is_some() {
+            self.clear();
         }
         self.shown = Some(path.to_path_buf());
         let mut inner = self.inner.borrow_mut();
@@ -57,6 +67,22 @@ impl QuickLook {
             inner.slot = Some(NativeView::new());
         }
         sync(&mut inner, path);
+    }
+
+    /// Drops the current preview item and its view at once (UI thread only), so the native
+    /// `QLPreviewView` cannot keep drawing the previous file while the next item loads. The slot
+    /// stays allocated for the next `show`; nothing is created or loaded if `show` never ran.
+    pub fn clear(&mut self) {
+        self.shown = None;
+        let mut inner = self.inner.borrow_mut();
+        inner.applied = None;
+        if let Some(view) = inner.view.take() {
+            // SAFETY: main-thread QLPreviewView -close on a live view, which releases its item.
+            // Without it every view dropped here would leak (QLPreviewView.h, `close`); once the
+            // view has left its window it is already deactivated, and closing it then aborts.
+            let _: () = unsafe { rune_objc::msg_send![&*view, close] };
+            view.remove_from_superview();
+        }
     }
 
     /// The element hosting the view (fills its parent). Empty `el()` if `show` never ran.
@@ -89,6 +115,12 @@ impl QuickLook {
     pub(crate) fn is_started(&self) -> bool {
         let inner = self.inner.borrow();
         inner.slot.is_some() || inner.class.is_some() || inner.view.is_some()
+    }
+
+    /// The path currently handed to QuickLook, if any (test-only).
+    #[cfg(test)]
+    pub(crate) fn shown_path(&self) -> Option<&Path> {
+        self.shown.as_deref()
     }
 }
 
@@ -159,17 +191,21 @@ fn sync(inner: &mut Inner, path: &Path) {
         }
         let raw_view: *mut AnyObject =
             unsafe { rune_objc::msg_send![alloc, initWithFrame: frame, style: 0isize] };
-        let Some(view) = (unsafe { Retained::from_retained(raw_view) }) else {
+        // QLPreviewView is a subclass of NSView, so the NSView wrappers can manage its frame,
+        // visibility and removal from the container (crates/rune-objc/src/app_kit/view.rs:126,:209).
+        let Some(view) = (unsafe { Retained::<NSView>::from_retained(raw_view.cast::<NSView>()) })
+        else {
             inner.unavailable = true;
             return;
         };
-        let mask = (NSAutoresizingMaskOptions::ViewWidthSizable
-            | NSAutoresizingMaskOptions::ViewHeightSizable)
-            .bits();
-        // SAFETY: main-thread NSView/QLPreviewView messages; `view` is retained above and is a
-        // QLPreviewView (a subclass of NSView); `container` is the slot's live container.
-        let _: () = unsafe { rune_objc::msg_send![&view, setAutoresizingMask: mask] };
-        let _: () = unsafe { rune_objc::msg_send![&container, addSubview: view.as_ptr()] };
+        // NSView wrappers: set_autoresizing_mask (crates/rune-objc/src/app_kit/view.rs:218) and
+        // add_subview (crates/rune-objc/src/app_kit/view.rs:200); `view` is a QLPreviewView
+        // subclass and `container` is the slot's live container.
+        view.set_autoresizing_mask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        container.add_subview(&view);
         inner.view = Some(view);
     }
 
@@ -181,7 +217,7 @@ fn sync(inner: &mut Inner, path: &Path) {
         // (crates/rune-objc/src/foundation/url.rs:34).
         let url = NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy()));
         // SAFETY: main-thread QLPreviewView -setPreviewItem:; NSURL conforms to QLPreviewItem.
-        let _: () = unsafe { rune_objc::msg_send![view, setPreviewItem: url.as_objc_ptr()] };
+        let _: () = unsafe { rune_objc::msg_send![&*view, setPreviewItem: url.as_objc_ptr()] };
         inner.applied = Some(path.to_path_buf());
     }
 }
@@ -189,11 +225,50 @@ fn sync(inner: &mut Inner, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn fixture_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(format!(
+            "/tmp/rex-v03-preview-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn new_and_el_before_show_create_no_view_or_framework_load() {
         let quicklook = QuickLook::new();
         let _ = quicklook.el();
         assert!(!quicklook.is_started());
+    }
+
+    #[test]
+    fn clear_before_show_is_noop_and_does_not_load() {
+        let mut quicklook = QuickLook::new();
+        quicklook.clear();
+        assert!(!quicklook.is_started());
+        assert_eq!(quicklook.shown_path(), None);
+        let _ = quicklook.el();
+        assert!(!quicklook.is_started());
+    }
+
+    #[test]
+    fn clear_drops_shown_item_and_allows_showing_same_path_again() {
+        let dir = fixture_dir("quicklook-state");
+        let path = dir.join("photo.heic");
+        fs::write(&path, b"heic").unwrap();
+        let mut quicklook = QuickLook::new();
+        quicklook.show(&path);
+        assert_eq!(quicklook.shown_path(), Some(path.as_path()));
+        quicklook.clear();
+        assert_eq!(quicklook.shown_path(), None);
+        // Showing the same path again is not skipped after a clear.
+        quicklook.show(&path);
+        assert_eq!(quicklook.shown_path(), Some(path.as_path()));
+        quicklook.clear();
+        assert_eq!(quicklook.shown_path(), None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
