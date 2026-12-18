@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rune Explorer — Coming soon</title>
+  <meta name="description" content="A file manager for macOS. Built with Rune.">
+  <meta name="theme-color" content="#000000">
+  <link rel="canonical" href="https://p4cs.com.br/explorer">
+  <link rel="icon" href="/explorer/favicon.ico" sizes="48x48">
+  <link rel="icon" href="/explorer/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="/explorer/apple-touch-icon.png">
+  <meta property="og:title" content="Rune Explorer — Coming soon">
+  <meta property="og:description" content="A file manager for macOS. Built with Rune.">
+  <meta property="og:image" content="https://p4cs.com.br/explorer/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="preload" href="/explorer/OpenMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
+  <style>
+    @font-face {
+      font-family: OpenMono;
+      src: url(/explorer/OpenMono-Regular.woff2) format("woff2");
+      font-display: swap;
+    }
+    body {
+      margin: 0;
+      background: #000;
+      color: #fff;
+      font: clamp(12px, 1vw, 16px)/1.5 OpenMono, monospace;
+    }
+    main {
+      margin: 0 clamp(20px, 3vw, 72px);
+      min-height: 100svh;
+      display: grid;
+      grid-template-rows: 1fr auto auto;
+    }
+    img {
+      place-self: center;
+      width: clamp(150px, min(58vw, 43svh), 512px);
+      height: auto;
+      margin: 48px 0;
+    }
+    header, footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      border-top: 1px solid #333;
+      padding-block: clamp(20px, 2.4vw, 56px);
+    }
+    h1 {
+      margin: 0;
+      font: 500 9.5vw/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
+      letter-spacing: -.075em;
+      margin-left: -.055em;
+    }
+    p { margin: 0; color: #aaa; }
+    header p { font-size: clamp(15px, 1.4vw, 24px); }
+    footer {
+      text-transform: uppercase;
+      letter-spacing: .13em;
+    }
+    span::before {
+      content: "";
+      display: inline-block;
+      width: .6em;
+      height: .6em;
+      margin-right: .8em;
+      background: currentColor;
+      border-radius: 50%;
+      vertical-align: .08em;
+    }
+    @media (max-width: 760px) {
+      header { flex-direction: column; gap: 14px; }
+      h1 { font-size: 13.8vw; }
+      footer { font-size: 11px; letter-spacing: .08em; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <img src="/explorer/icon-512.png" srcset="/explorer/icon-192.png 192w, /explorer/icon-512.png 512w"
+         sizes="clamp(150px, min(58vw, 43svh), 512px)" alt="" width="512" height="512">
+    <header>
+      <h1>Rune Explorer</h1>
+      <p>A file manager for macOS.</p>
+    </header>
+    <footer>
+      <span>Coming soon</span>
+      <p>Built with Rune</p>
+    </footer>
+  </main>
+</body>
+</html>
