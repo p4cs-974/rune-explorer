@@ -42,8 +42,9 @@
     header, footer {
       display: flex;
       justify-content: space-between;
+    }
+    header {
       align-items: baseline;
-      border-top: 1px solid #333;
       padding-block: clamp(20px, 2.4vw, 56px);
     }
     h1 {
@@ -55,9 +56,24 @@
     p { margin: 0; color: #aaa; }
     header p { font-size: clamp(15px, 1.4vw, 24px); }
     footer {
+      align-items: center;
+      padding-block: max(20px, 1.6vw);
+      padding-bottom: max(20px, 1.6vw, env(safe-area-inset-bottom));
       text-transform: uppercase;
       letter-spacing: .13em;
     }
+    a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      color: inherit;
+      text-underline-offset: .3em;
+      text-decoration-color: #777;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      a:hover { text-decoration-color: currentColor; }
+    }
+    a:active { opacity: .65; }
     span::before {
       content: "";
       display: inline-block;
@@ -69,9 +85,25 @@
       vertical-align: .08em;
     }
     @media (max-width: 760px) {
-      header { flex-direction: column; gap: 14px; }
-      h1 { font-size: 13.8vw; }
-      footer { font-size: 11px; letter-spacing: .08em; }
+      main { grid-template-rows: 1fr auto auto 1fr auto; }
+      img { grid-row: 2; margin: 32px 0; }
+      header {
+        grid-row: 3;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+        padding: 0;
+      }
+      h1 { font-size: 14.5vw; letter-spacing: -.065em; }
+      footer {
+        grid-row: 5;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 4px 12px;
+        padding-top: 32px;
+        letter-spacing: .08em;
+      }
+      footer a { grid-area: 1 / 2 / 3; }
     }
   </style>
 </head>
@@ -86,6 +118,7 @@
     <footer>
       <span>Coming soon</span>
       <p>Built with Rune</p>
+      <a href="https://github.com/p4cs-974/rune-explorer">Private GitHub ↗</a>
     </footer>
   </main>
 </body>
