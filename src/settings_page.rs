@@ -98,6 +98,28 @@ pub fn view(s: &State, t: Theme, dark: bool) -> El {
         search.push(blood_tools(s, t, &kit));
     }
 
+    let steer = s.shortcuts.keys(Action::SteerDialog)[0].label();
+    let dialog_help =
+        format!("{steer} takes the one another app has up to this folder. It never opens or saves.");
+    let mut dialog = vec![setting(
+        "setting-dialog",
+        "Send folders to Open and Save windows",
+        &dialog_help,
+        s.prefs.dialog,
+        |s, _| {
+            s.prefs.dialog = !s.prefs.dialog;
+            s.save_settings();
+        },
+    )];
+    if s.prefs.dialog && !crate::dialog::allowed() {
+        let open = Button::new("System Settings…")
+            .on_press(|_: &mut State, _: &mut Tx| crate::dialog::show_permission())
+            .build(&kit)
+            .key("setting-dialog-permission");
+        let help = "macOS asks you to allow Rune Explorer under Privacy & Security → Accessibility.";
+        dialog.push(line("Permission needed", help, Some(open), t));
+    }
+
     let page = col()
         .w_full()
         .max_w(WIDTH)
@@ -144,11 +166,8 @@ pub fn view(s: &State, t: Theme, dark: bool) -> El {
                 s.save_settings();
                 if !s.prefs.restore { s.save_session(); }
             }),
-            setting("setting-dialog", "Dialog Helper", "Send the current folder to an Open or Save panel. Requires Accessibility.", s.prefs.dialog, |s, _| {
-                s.prefs.dialog = !s.prefs.dialog;
-                s.save_settings();
-            }),
         ], t))
+        .child(group("Dialog Helper", dialog, t))
         .child(group("Keyboard shortcuts", crate::shortcuts::rows(s, t, &kit), t));
 
     col()

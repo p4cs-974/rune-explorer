@@ -4,6 +4,7 @@ mod batch;
 mod bench;
 mod blood_switch;
 mod blood_tools;
+mod dialog;
 mod file_ops;
 mod file_types;
 mod file_viewer;

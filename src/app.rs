@@ -42,6 +42,7 @@ pub struct State {
     pub ops: FileOps,
     pub blood: Blood,
     pub viewer: Viewer,
+    pub dialog: crate::dialog::Helper,
     pub wakers: Wakers,
     pub(crate) settings: Settings,
     /// Windows of the last session still to open.
@@ -82,6 +83,7 @@ fn state_at(path: PathBuf, settings: Settings) -> State {
         ops: FileOps::new(wake),
         blood: Blood::default(),
         viewer: Viewer::default(),
+        dialog: Default::default(),
         wakers,
         settings,
         restoring: Vec::new(),
@@ -434,6 +436,7 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         more |= polled.more;
     }
     shared |= s.poll_viewer();
+    shared |= s.poll_dialog();
     shared |= s.poll_blood(tx);
     shared |= s.poll_ops(tx);
     changed |= s.poll_names(tx);
