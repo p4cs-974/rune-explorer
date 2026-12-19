@@ -102,24 +102,8 @@
       font: 600 19px/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
       letter-spacing: -.035em;
     }
-    .release summary {
-      cursor: pointer;
-      padding-block: 13px;
-      text-wrap: balance;
-    }
-    .release summary:focus-visible { outline-offset: 0; }
-    .release ol {
-      max-width: 50ch;
-      margin: 0 auto;
-      padding-left: 2em;
-      text-align: left;
-      font-size: 14px;
-      color: white;
-    }
-    .release li + li { margin-top: 8px; }
     @media (hover: hover) and (pointer: fine) {
       .download:hover { text-decoration: none; }
-      .release summary:hover { color: white; }
     }
     @media (prefers-reduced-motion: no-preference) {
       .download { transition: transform 150ms ease-out; }
@@ -282,14 +266,6 @@
     <div class="release">
       <a class="download" href="/explorer/download/Rune-Explorer-0.3.0.dmg" download>Download for Mac</a>
       v0.3.0 · 12.6 MB · Apple silicon
-      <details>
-        <summary>macOS blocks the first launch because the app isn’t notarized.</summary>
-        <ol>
-          <li>Open the disk image and drag Rune Explorer to Applications.</li>
-          <li>Open Rune Explorer and close the message saying macOS can’t verify it.</li>
-          <li>Go to System Settings → Privacy &amp; Security, scroll down and click Open Anyway.</li>
-        </ol>
-      </details>
     </div>
     <section class="highlights" aria-labelledby="highlights-title">
       <h2 id="highlights-title">Speedup over Finder when entering a 101,000-item folder</h2>
