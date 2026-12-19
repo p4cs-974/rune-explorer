@@ -18,6 +18,7 @@ mod preview;
 mod search;
 mod search_bar;
 mod settings;
+mod settings_page;
 mod tabs;
 mod view;
 mod windows;

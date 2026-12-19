@@ -71,6 +71,17 @@ pub fn installed(folder: &Path) -> Option<(Tools, Builds)> {
     Some((tools, builds))
 }
 
+/// What the tools in `folder` call themselves: "bfd 0.1.5, bgrep 0.1.9". It runs them, so call it
+/// off the UI thread.
+pub fn version(folder: &Path) -> Option<String> {
+    let (tools, _) = installed(folder)?;
+    let of = |tool: &Path| {
+        let output = Command::new(tool).arg("--version").env_clear().stdin(Stdio::null()).output().ok()?;
+        Some(String::from_utf8_lossy(&output.stdout).lines().next()?.trim().to_string())
+    };
+    Some(format!("{}, {}", of(&tools.bfd)?, of(&tools.bgrep)?))
+}
+
 /// What the tap offers now. Makes network requests; call it off the UI thread.
 pub fn latest() -> Result<Builds, String> {
     latest_with(&curl)
@@ -486,7 +497,7 @@ end
     /// A tool that finds the sample file and refuses a flag it doesn't have.
     fn tool_script(tool: &str, extra: &str) -> String {
         format!(
-            "#!/bin/sh\n# {tool}\n{extra}\nfor arg; do\n  [ \"$arg\" = \"$MISSING\" ] && echo \"unknown option $arg\" >&2 && exit 2\ndone\nls"
+            "#!/bin/sh\n# {tool}\n{extra}\nfor arg; do\n  [ \"$arg\" = \"$MISSING\" ] && echo \"unknown option $arg\" >&2 && exit 2\n  [ \"$arg\" = --version ] && echo \"{tool} 1.0\" && exit 0\ndone\nls"
         )
     }
 
@@ -680,6 +691,7 @@ end
             assert_eq!(meta.permissions().mode() & 0o777, 0o755);
         }
         assert!(staging_entries(&bin).is_empty());
+        assert_eq!(version(&bin).as_deref(), Some("bfd 1.0, bgrep 1.0"));
         drop(dir);
     }
 

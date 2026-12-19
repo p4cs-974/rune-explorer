@@ -105,7 +105,7 @@ fn confirm_delete(confirm: &ConfirmDelete, t: Theme, dark: bool) -> El {
     };
     let body = "This skips the Trash and can’t be undone.";
     let check = Checkbox::new(confirm.dont_ask_again)
-        .label("Don’t ask again")
+        .label("Don’t ask again (Settings can change this)")
         .on_toggle(|s: &mut State| {
             if let Some(confirm) = &mut s.win.confirm {
                 confirm.dont_ask_again = !confirm.dont_ask_again;

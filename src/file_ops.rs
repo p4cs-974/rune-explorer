@@ -384,14 +384,6 @@ impl State {
     pub fn toggle_confirm_delete(&mut self) {
         self.prefs.confirm_delete = !self.prefs.confirm_delete;
         self.save_settings();
-        self.win.notice = Some(
-            if self.prefs.confirm_delete {
-                "Deleting outright asks first."
-            } else {
-                "Deleting outright no longer asks."
-            }
-            .to_string(),
-        );
     }
 
     /// ⌘Z and ⇧⌘Z. Presses queue up, so a burst undoes step by step in order.

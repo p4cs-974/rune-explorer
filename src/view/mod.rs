@@ -12,7 +12,7 @@ use crate::app::State;
 use crate::windows::Overlay;
 use crate::pane::Pane;
 use crate::listing::LoadState;
-use crate::{palette, path_bar, search_bar};
+use crate::{palette, path_bar, search_bar, settings_page};
 
 /// Height of the titlebar band the app draws; `app::spec` reserves it and centres the window
 /// buttons in it.
@@ -52,7 +52,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let focused = split && pane.id == s.pane().id;
         body = body.child(pane_panel(s, pane, focused, t, accent, dark));
     }
-    if s.win.preview_shown {
+    if s.win.preview_drawn() {
         body = body.child(
             col()
                 .key("preview")
@@ -76,6 +76,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     root = root.child(body).children(ops::strip(s, t, dark));
     match &s.win.overlay {
         Overlay::Palette(p) => root.child(palette::view(p, s, t, accent)),
+        Overlay::Settings { .. } => {
+            cx.web_focus();
+            root.child(settings_page::view(s, t, dark))
+        }
         _ => root.children(ops::prompt(s, t, dark)),
     }
 }

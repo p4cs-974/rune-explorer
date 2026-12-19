@@ -16,6 +16,7 @@ use crate::tabs::Side;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Settings,
     CommandPalette,
     Open,
     NewWindow,
@@ -36,9 +37,6 @@ pub enum Action {
     SelectAll,
     CopyPath,
     StopOperations,
-    ToggleConfirmDelete,
-    ToggleBlood,
-    UpdateBlood,
     ToggleHidden,
     SortByName,
     SortByKind,
@@ -65,8 +63,6 @@ pub enum Action {
     FocusLeftPane,
     FocusRightPane,
     TogglePreview,
-    MakeDefaultViewer,
-    RestoreFinderViewer,
 }
 
 const fn key(key: ChordKey) -> Chord {
@@ -120,6 +116,7 @@ const fn ctrl_alt_cmd(c: char) -> Chord {
 impl Action {
     /// Every action in menu and palette order.
     pub const ALL: &'static [Action] = &[
+        Action::Settings,
         Action::CommandPalette,
         Action::Open,
         Action::NewWindow,
@@ -173,11 +170,6 @@ impl Action {
         Action::FocusLeftPane,
         Action::FocusRightPane,
         Action::TogglePreview,
-        Action::ToggleConfirmDelete,
-        Action::ToggleBlood,
-        Action::UpdateBlood,
-        Action::MakeDefaultViewer,
-        Action::RestoreFinderViewer,
     ];
 
     /// The table: title, menu-bar menu ("" is the app menu) and shortcuts, the first of which
@@ -185,6 +177,7 @@ impl Action {
     fn row(self) -> (&'static str, &'static str, &'static [Chord]) {
         use Action::*;
         match self {
+            Settings => ("Settings…", "", const { &[cmd(',')] }),
             CommandPalette => (
                 "Command Palette…",
                 "View",
@@ -292,11 +285,6 @@ impl Action {
                 "View",
                 const { &[shift_cmd('p')] },
             ),
-            ToggleConfirmDelete => ("Toggle Confirmation Before Deleting Immediately", "", &[]),
-            ToggleBlood => ("Search with the Blood Tools or Built In", "", &[]),
-            UpdateBlood => ("Update Blood Tools", "", &[]),
-            MakeDefaultViewer => ("Make Rune Explorer the Default File Viewer", "", &[]),
-            RestoreFinderViewer => ("Make Finder the Default File Viewer", "", &[]),
         }
     }
 
@@ -317,6 +305,9 @@ impl Action {
 
     /// Whether it can run now (Back with no history can't).
     pub fn enabled(self, s: &State) -> bool {
+        if s.win.in_settings() && !self.in_settings() {
+            return false;
+        }
         match self {
             Action::Back => s.pane().history.can_back(),
             Action::Forward => s.pane().history.can_forward(),
@@ -330,7 +321,6 @@ impl Action {
             | Action::DeleteOutright
             | Action::Cut
             | Action::Copy => s.pane().listing.selection_len() > 0,
-            Action::UpdateBlood => s.prefs.blood,
             Action::StopOperations => s.ops.is_running(),
             Action::Undo => s.ops.can_undo(),
             Action::Redo => s.ops.can_redo(),
@@ -347,10 +337,15 @@ impl Action {
     /// Runs it, unless a dialog is waiting for an answer. A held key runs the file operations
     /// and New Window once: a repeating ⌫ must not empty a folder.
     pub fn run(self, s: &mut State, tx: &mut Tx) {
-        if s.prompting() || (tx.key_repeat() && (self.changes_files() || self == Action::NewWindow)) {
+        if (s.win.in_settings() && !self.in_settings())
+            || s.prompting()
+            || (tx.key_repeat() && (self.changes_files() || self == Action::NewWindow)) {
             return;
         }
         match self {
+            Action::Settings | Action::CloseTab if s.win.in_settings() => s.close_overlay(tx),
+            Action::Settings => s.open_settings(tx),
+            Action::TogglePreview if s.win.in_settings() => s.toggle_previews(tx),
             Action::CommandPalette => {
                 if matches!(s.win.overlay, Overlay::Palette(_)) {
                     s.close_overlay(tx);
@@ -377,9 +372,6 @@ impl Action {
             Action::MoveHere => s.paste(true, tx),
             Action::SelectAll => s.pane_mut().listing.select_all(),
             Action::CopyPath => s.copy_path(tx),
-            Action::ToggleConfirmDelete => s.toggle_confirm_delete(),
-            Action::ToggleBlood => s.toggle_blood(tx),
-            Action::UpdateBlood => s.update_blood(),
             Action::ToggleHidden => s.toggle_hidden(tx),
             Action::SortByName => s.sort_by(Column::Name, tx),
             Action::SortByKind => s.sort_by(Column::Kind, tx),
@@ -410,9 +402,20 @@ impl Action {
             Action::FocusLeftPane => s.focus_side(Side::Left, tx),
             Action::FocusRightPane => s.focus_side(Side::Right, tx),
             Action::TogglePreview => s.toggle_preview(tx),
-            Action::MakeDefaultViewer => s.set_default_viewer(true),
-            Action::RestoreFinderViewer => s.set_default_viewer(false),
         }
+    }
+
+    /// Whether it works on the Settings page, which hides what the others act on.
+    fn in_settings(self) -> bool {
+        matches!(
+            self,
+            Action::Settings
+                | Action::CommandPalette
+                | Action::NewWindow
+                | Action::CloseTab
+                | Action::ToggleHidden
+                | Action::TogglePreview
+        )
     }
 
     /// Whether it starts an operation on files.

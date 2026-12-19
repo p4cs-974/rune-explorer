@@ -3,7 +3,6 @@
 //! Navigation commands act on the Focused Pane.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use rune::{AppSpec, Key, KeyEvent, QuitResponse, TextEdit, Tx, Waker};
@@ -11,12 +10,12 @@ use rune::{AppSpec, Key, KeyEvent, QuitResponse, TextEdit, Tx, Waker};
 use crate::actions::Action;
 use crate::blood_switch::{Blood, Check};
 use crate::file_ops::FileOps;
-use crate::file_viewer::{self, Request};
+use crate::file_viewer::{self, Request, Viewer};
 use crate::listing::{Column, Sort};
 use crate::palette::Palette;
 use crate::pane::{Pane, PaneId};
 use crate::path_bar::{self, Target};
-use crate::search_bar;
+use crate::{search_bar, settings_page};
 use crate::settings::{Saved, Settings, Widths};
 use crate::tabs::{Side, Tab};
 use crate::windows::{self, Errand, MAIN, Overlay, Wakers, Window};
@@ -39,9 +38,9 @@ pub struct State {
     /// The Operation Queue and the Undo History.
     pub ops: FileOps,
     pub blood: Blood,
+    pub viewer: Viewer,
     pub wakers: Wakers,
     settings: Settings,
-    notices: (Sender<String>, Receiver<String>),
 }
 
 /// `rune-explorer [PATH]`: PATH if given, else $HOME.
@@ -74,9 +73,9 @@ fn state_at(path: PathBuf, settings: Settings) -> State {
         prefs,
         ops: FileOps::new(wake),
         blood: Blood::default(),
+        viewer: Viewer::default(),
         wakers,
         settings,
-        notices: mpsc::channel(),
     }
 }
 
@@ -166,6 +165,15 @@ impl State {
     pub fn toggle_preview(&mut self, tx: &mut Tx) {
         self.win.preview_shown = !self.win.preview_shown;
         self.prefs.preview = self.win.preview_shown;
+        self.save_settings();
+        tx.instant();
+    }
+
+    /// The Settings page's switch, which changes every window.
+    pub fn toggle_previews(&mut self, tx: &mut Tx) {
+        self.prefs.preview = !self.prefs.preview;
+        let on = self.prefs.preview;
+        self.windows_mut().for_each(|w| w.preview_shown = on);
         self.save_settings();
         tx.instant();
     }
@@ -322,9 +330,11 @@ impl State {
     }
 
     pub fn close_overlay(&mut self, tx: &mut Tx) {
-        if !matches!(self.win.overlay, Overlay::None) {
-            self.win.overlay = Overlay::None;
-            tx.blur();
+        match std::mem::replace(&mut self.win.overlay, Overlay::None) {
+            Overlay::None => {}
+            // Back to the search field that had the keyboard.
+            Overlay::Settings { back_to: Some(field) } => tx.focus(field, false),
+            _ => tx.blur(),
         }
     }
 
@@ -371,27 +381,6 @@ impl State {
         }
     }
 
-    /// Takes the Default File Viewer role from Finder (`on`) or gives it back.
-    pub fn set_default_viewer(&mut self, on: bool) {
-        let notices = self.notices.0.clone();
-        let wake = self.wakers.all();
-        file_viewer::set_default(on, move |result| {
-            let text = match (result, on) {
-                (Ok(()), true) => {
-                    "Rune Explorer is the default file viewer. Apps pick it up when they restart."
-                        .to_string()
-                }
-                (Ok(()), false) => {
-                    "Finder is the default file viewer again. Apps pick it up when they restart."
-                        .to_string()
-                }
-                (Err(err), _) => format!("Could not change the default file viewer: {err}"),
-            };
-            let _ = notices.send(text);
-            wake();
-        });
-    }
-
     #[cfg(test)]
     fn load(&mut self, tx: &mut Tx) {
         self.pane_mut().load(tx);
@@ -424,14 +413,11 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         changed |= polled.changed;
         more |= polled.more;
     }
-    while let Ok(notice) = s.notices.1.try_recv() {
-        s.home_of_mut(None).notice = Some(notice);
-        shared = true;
-    }
+    shared |= s.poll_viewer();
     shared |= s.poll_blood(tx);
     shared |= s.poll_ops(tx);
     changed |= s.poll_names(tx);
-    let target = s.win.preview_shown.then(|| s.pane().selected_item()).flatten();
+    let target = s.win.preview_drawn().then(|| s.pane().selected_item()).flatten();
     s.win.preview.follow(target.as_deref());
     changed |= s.win.preview.poll();
     if s.win.preview.is_playing() {
@@ -461,6 +447,9 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
     if s.prompting() {
         // A dialog takes its own keys; nothing behind it hears the rest (⌘Q still quits).
         return Action::for_key(k).is_some() || !k.mods.cmd;
+    }
+    if s.win.in_settings() {
+        return settings_page::on_key(s, k, tx);
     }
     // With an overlay open, plain keys are its own, even once its field has lost focus: ⌫ and
     // Return must not reach the files behind it.

@@ -1,7 +1,6 @@
-//! The Blood Tools setting: turning them on installs them, "Update Blood Tools" updates them, and
-//! at most once a day opening a search asks the tap whether there are newer builds, which the
-//! search bar then offers. All of it happens on a background thread, and none of it while the
-//! setting is off (ADR 0001).
+//! The Blood Tools setting: turning it on installs them, the Settings page updates them, and at
+//! most once a day opening a search or that page asks the tap whether there are newer builds. All
+//! of it happens on a background thread, and none of it while the setting is off (ADR 0001).
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rune::Tx;
 
 use crate::app::State;
-use crate::blood_tools::{self, Builds};
+use crate::blood_tools::Builds;
 
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -21,20 +20,54 @@ pub struct Check {
     pub offered: Builds,
 }
 
+/// The tools in the app's folder and the tap they come from; tests put their own here.
+#[derive(Clone, Copy)]
+pub struct Source {
+    pub installed: fn() -> Option<Builds>,
+    pub version: fn() -> Option<String>,
+    pub update: fn() -> Result<Builds, String>,
+    pub latest: fn() -> Result<Builds, String>,
+}
+
+#[cfg(not(test))]
+const SOURCE: Source = Source {
+    installed: || crate::blood_tools::installed(&crate::blood_tools::folder()).map(|(_, builds)| builds),
+    version: || crate::blood_tools::version(&crate::blood_tools::folder()),
+    update: || crate::blood_tools::update(&crate::blood_tools::folder()),
+    latest: crate::blood_tools::latest,
+};
+
+/// No test downloads anything by accident.
+#[cfg(test)]
+const SOURCE: Source = Source {
+    installed: || None,
+    version: || None,
+    update: || Err("No network.".to_string()),
+    latest: || Err("No network.".to_string()),
+};
+
 enum News {
-    /// The tools are installed now, or why they aren't.
-    Installed(Result<(), String>),
-    /// An update ended: whether it changed anything.
-    Updated(Result<bool, String>),
+    /// The version installed, read when the Settings page opened.
+    Version(Option<String>),
+    /// An install or update ended. `check`: the tap was asked, and this is what it has.
+    Done {
+        result: Result<Option<Check>, String>,
+        version: Option<String>,
+    },
     /// `asked`: the tap was asked just now. `newer`: it offers builds that aren't installed.
     Checked { asked: Option<Check>, newer: bool },
 }
 
 pub struct Blood {
     /// An install or update is running.
-    busy: bool,
-    /// The tap offers newer builds than those installed.
-    pub newer: bool,
+    pub busy: bool,
+    /// Whether the tap offers newer builds than those installed, once that is known.
+    pub newer: Option<bool>,
+    /// What is installed, as the Settings page shows it, once that is known.
+    pub version: Option<String>,
+    /// Why the last install or update failed.
+    pub problem: Option<String>,
+    pub source: Source,
     news: (Sender<News>, Receiver<News>),
 }
 
@@ -42,7 +75,10 @@ impl Default for Blood {
     fn default() -> Blood {
         Blood {
             busy: false,
-            newer: false,
+            newer: None,
+            version: None,
+            problem: None,
+            source: SOURCE,
             news: mpsc::channel(),
         }
     }
@@ -53,15 +89,12 @@ fn now() -> u64 {
     since.unwrap_or_default().as_secs()
 }
 
-fn installed() -> Option<Builds> {
-    blood_tools::installed(&blood_tools::folder()).map(|(_, builds)| builds)
-}
-
 impl State {
-    fn in_background(&self, work: impl FnOnce() -> Option<News> + Send + 'static) {
+    fn in_background(&self, work: impl FnOnce(Source) -> Option<News> + Send + 'static) {
         let (news, wake) = (self.blood.news.0.clone(), self.wakers.all());
+        let source = self.blood.source;
         std::thread::spawn(move || {
-            if let Some(found) = work() {
+            if let Some(found) = work(source) {
                 let _ = news.send(found);
                 wake();
             }
@@ -72,18 +105,34 @@ impl State {
     pub fn toggle_blood(&mut self, tx: &mut Tx) {
         self.prefs.blood = !self.prefs.blood;
         self.save_settings();
-        self.blood.newer = false;
-        if !self.prefs.blood {
-            self.win.notice = Some("Search no longer uses the Blood Tools.".to_string());
-            return self.search_again(tx);
+        self.blood.newer = None;
+        self.blood.problem = None;
+        if self.prefs.blood {
+            self.get_blood(false);
+        } else {
+            self.search_again(tx);
         }
-        self.win.notice = Some("Getting the Blood Tools ready…".to_string());
-        self.in_background(|| {
-            let ready = match installed() {
-                Some(_) => Ok(()),
-                None => blood_tools::update(&blood_tools::folder()).map(|_| ()),
+    }
+
+    pub fn update_blood(&mut self) {
+        self.get_blood(true);
+    }
+
+    /// Installs the tools, or with `update` also replaces them by what the tap has now.
+    fn get_blood(&mut self, update: bool) {
+        if !self.prefs.blood || self.blood.busy {
+            return;
+        }
+        self.blood.busy = true;
+        self.blood.problem = None;
+        self.in_background(move |source| {
+            let there = !update && (source.installed)().is_some();
+            let result = if there {
+                Ok(None)
+            } else {
+                (source.update)().map(|offered| Some(Check { at: now(), offered }))
             };
-            Some(News::Installed(ready))
+            Some(News::Done { result, version: (source.version)() })
         });
     }
 
@@ -95,17 +144,12 @@ impl State {
         }
     }
 
-    pub fn update_blood(&mut self) {
-        if !self.prefs.blood || self.blood.busy {
-            return;
+    /// Finds out what the Settings page shows about the tools.
+    pub fn look_at_blood(&mut self) {
+        if self.prefs.blood && !self.blood.busy {
+            self.in_background(|source| Some(News::Version((source.version)())));
+            self.check_blood();
         }
-        self.blood.busy = true;
-        self.win.notice = Some("Updating the Blood Tools…".to_string());
-        self.in_background(|| {
-            let before = installed();
-            let after = blood_tools::update(&blood_tools::folder());
-            Some(News::Updated(after.map(|after| before != Some(after))))
-        });
     }
 
     /// Finds out whether the tap offers newer builds, asking it at most once a day.
@@ -114,14 +158,14 @@ impl State {
             return;
         }
         let last = self.blood_check();
-        self.in_background(move || {
-            let have = installed()?;
+        self.in_background(move |source| {
+            let have = (source.installed)()?;
             let fresh = last.filter(|c| now().abs_diff(c.at) < CHECK_EVERY.as_secs());
             let (offered, asked) = match fresh {
                 Some(check) => (check.offered, None),
                 None => {
                     // No network is no news: the next search asks again.
-                    let offered = blood_tools::latest().ok()?;
+                    let offered = (source.latest)().ok()?;
                     let check = Check { at: now(), offered: offered.clone() };
                     (offered, Some(check))
                 }
@@ -135,34 +179,30 @@ impl State {
         let mut changed = false;
         while let Ok(news) = self.blood.news.1.try_recv() {
             changed = true;
-            let notice = match news {
-                News::Checked { asked, newer } => {
-                    self.blood.newer = newer && self.prefs.blood;
+            match news {
+                News::Version(version) if !self.blood.busy => self.blood.version = version,
+                News::Checked { asked, newer } if !self.blood.busy => {
+                    self.blood.newer = self.prefs.blood.then_some(newer);
                     if let Some(check) = asked {
                         self.save_blood_check(&check);
                     }
-                    continue;
                 }
-                News::Installed(_) if !self.prefs.blood => continue,
-                News::Installed(Ok(())) => {
-                    self.search_again(tx);
-                    "Search uses the Blood Tools.".to_string()
-                }
-                News::Installed(Err(why)) => {
-                    self.search_again(tx);
-                    format!("Couldn’t install the Blood Tools, so search stays built in. {why}")
-                }
-                News::Updated(result) => {
+                // What an install or update that began since comes to is newer.
+                News::Version(_) | News::Checked { .. } => {}
+                News::Done { result, version } => {
                     self.blood.busy = false;
-                    self.blood.newer &= result.is_err();
+                    self.blood.version = version;
                     match result {
-                        Ok(true) => "Updated the Blood Tools.".to_string(),
-                        Ok(false) => "The Blood Tools are up to date.".to_string(),
-                        Err(why) => format!("Couldn’t update the Blood Tools. {why}"),
+                        Ok(Some(check)) => self.save_blood_check(&check),
+                        Ok(None) => {}
+                        Err(why) => self.blood.problem = self.prefs.blood.then_some(why),
+                    }
+                    if self.prefs.blood {
+                        self.search_again(tx);
+                        self.check_blood();
                     }
                 }
-            };
-            self.home_of_mut(None).notice = Some(notice);
+            }
         }
         changed
     }

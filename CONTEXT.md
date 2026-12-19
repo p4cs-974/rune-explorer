@@ -18,6 +18,10 @@ _Avoid_: real path, canonical path, cwd
 Its own Tabs, Focused Pane and Preview Panel. Settings, the Operation Queue and the Undo History are the app's, the same in every Window.
 _Avoid_: workspace, instance
 
+**Settings Page**:
+The page that takes the place of a Window's Tabs and Panes to show and change the app's settings. Closing it brings them back as they were.
+_Avoid_: preferences, settings window, options
+
 **Tab**:
 A unit of the Window that holds one Pane, or two side by side when Split is on.
 _Avoid_: window, workspace

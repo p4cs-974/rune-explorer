@@ -31,6 +31,9 @@ pub enum Overlay {
     Palette(Palette),
     /// The path bar is a text field (Go to Folder).
     GoTo(TextEdit),
+    /// The Settings page, which covers the whole window. `back_to`: the search field that had
+    /// the keyboard.
+    Settings { back_to: Option<String> },
 }
 
 pub struct Window {
@@ -80,6 +83,15 @@ impl Window {
             name_next: None,
             drop_over: None,
         }
+    }
+
+    pub fn in_settings(&self) -> bool {
+        matches!(self.overlay, Overlay::Settings { .. })
+    }
+
+    /// The Settings page covers the Preview Panel, whose QuickLook view would draw over it.
+    pub fn preview_drawn(&self) -> bool {
+        self.preview_shown && !self.in_settings()
     }
 }
 

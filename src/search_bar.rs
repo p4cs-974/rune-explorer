@@ -165,11 +165,13 @@ pub fn view(s: &State, pane: &Pane, search: &Search, t: Theme, dark: bool) -> El
             .build(&kit)
             .key("search-hidden")
     });
-    let newer = s.blood.newer.then(|| {
-        Button::new("Update Blood Tools")
-            .on_press(|s: &mut State, _: &mut Tx| s.update_blood())
+    let failed = search.summary.as_ref().is_some_and(|found| found.blood_failed.is_some());
+    let newer = s.blood.newer == Some(true);
+    let settings = (failed || newer).then(|| {
+        Button::new(if failed { "Settings…" } else { "Update Blood Tools…" })
+            .on_press(|s: &mut State, tx: &mut Tx| s.open_settings(tx))
             .build(&kit)
-            .key("search-update")
+            .key("search-settings")
     });
     col()
         .key("search")
@@ -188,7 +190,7 @@ pub fn view(s: &State, pane: &Pane, search: &Search, t: Theme, dark: bool) -> El
                 .gap(8.0)
                 .center_y()
                 .child(status)
-                .children(newer)
+                .children(settings)
                 .children(hidden),
         )
 }
