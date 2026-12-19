@@ -159,6 +159,15 @@ fn follow_in_results(pane: &mut Pane, location: &Path, outcome: &Outcome) {
         if let Step::Moved { from, to, .. } = step
             && let Some(old) = below(from)
         {
+            // An item a batch moved aside for a moment: where it ended up is what counts.
+            let was_aside = old
+                .rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.starts_with(".rename-"));
+            let first = now
+                .iter()
+                .find(|(_, to)| was_aside && to.as_ref() == Some(&old));
+            let old = first.map(|(name, _)| name.clone()).unwrap_or(old);
             now.insert(old, below(to));
         }
     }
@@ -338,15 +347,6 @@ impl State {
         }
     }
 
-    pub fn new_folder(&mut self, tx: &mut Tx) {
-        self.close_search(tx);
-        let into = self.location().to_path_buf();
-        self.ask(Request::NewFolder { into });
-    }
-
-    /// ⌫
-    pub fn move_to_trash(&mut self) {
-        let items = self.pane().selected_items();
     pub fn compress(&mut self) {
         let items = self.pane().selected_items();
         if let Some(into) = items
@@ -367,6 +367,15 @@ impl State {
         }
     }
 
+    pub fn new_folder(&mut self, tx: &mut Tx) {
+        self.close_search(tx);
+        let into = self.location().to_path_buf();
+        self.ask(Request::NewFolder { into });
+    }
+
+    /// ⌫
+    pub fn move_to_trash(&mut self) {
+        let items = self.pane().selected_items();
         if !items.is_empty() {
             self.ask(Request::Trash { items });
         }
@@ -495,8 +504,9 @@ impl State {
     /// Opens the name field on the selected item, its name selected up to the extension.
     pub fn start_rename(&mut self, tx: &mut Tx) {
         if self.pane().listing.selection_len() > 1 {
-            self.win.overlay = Overlay::Batch(crate::batch::Batch::new(self.pane().selected_items()));
-            tx.focus("batch-pattern", false);
+            self.win.overlay =
+                Overlay::Batch(crate::batch::Batch::new(self.pane().selected_items()));
+            tx.focus(crate::batch::FIRST, false);
             return;
         }
         let pane = self.pane();

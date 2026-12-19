@@ -440,6 +440,9 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     shared |= s.poll_blood(tx);
     shared |= s.poll_ops(tx);
     changed |= s.poll_names(tx);
+    if let Overlay::Batch(batch) = &mut s.win.overlay {
+        changed |= batch.plan();
+    }
     if matches!(s.win.overlay, Overlay::QuickLook(_)) {
         if s.prompting() {
             s.close_overlay(tx);

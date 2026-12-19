@@ -17,10 +17,12 @@
 //!   sets `Outcome::refused` and changes nothing. Else `fs::rename_new` (a case-only rename
 //!   on a case-insensitive volume goes through a temporary name in the same folder). Records
 //!   `Moved`.
+//! - BatchRename: all of the names are checked before the first rename (`names::batch_problems`).
+//!   Records `Moved` for each.
 //! - NewFolder: `first_free(into, 1, untitled_folder)`, `fs::create_dir`. Records `Created`.
+//! - Compress, Extract: see `archive`. Record `Copied` for the archive or each extracted item.
 //! - Trash: `fs::trash` each. Records `Trashed`.
 //! - Delete: `fs::remove_all` each. Records nothing.
-//! - Compress, Extract: see `archive`. Record `Copied` for the archive or each extracted item.
 //! - Revert(record): runs the inverse of each step, last first. For each, the item must exist with
 //!   the expected `FileId` (else skipped: "changed since" / "no longer there") and the target
 //!   must be free (else skipped: "something else is there now"); a non-empty folder for
@@ -56,9 +58,9 @@ use std::time::{Duration, Instant};
 
 use rune::Waker;
 
+use super::archive;
 use super::fs::{self, CopyProgress, FileId};
 use super::names;
-use super::archive;
 use super::queue::{JobId, Message};
 use super::undo::{Record, Step};
 use super::{Answer, Choice, Clash, Outcome, Progress, Request};
@@ -100,10 +102,10 @@ pub(super) fn title(request: &Request) -> String {
         Request::Rename { item, to } => format!("Renaming “{}” to “{to}”", leaf(item)),
         Request::BatchRename(items) => format!("Renaming {} items", items.len()),
         Request::NewFolder { into } => format!("Creating a folder in “{}”", leaf(into)),
-        Request::Trash { items } => format!("Moving {} to the Trash", what(items)),
-        Request::Delete { items } => format!("Deleting {}", what(items)),
         Request::Compress { items, .. } => format!("Compressing {}", what(items)),
         Request::Extract { items } => format!("Extracting {}", what(items)),
+        Request::Trash { items } => format!("Moving {} to the Trash", what(items)),
+        Request::Delete { items } => format!("Deleting {}", what(items)),
         Request::Revert(record) => format!("Reversing {}", record.label),
     }
 }
@@ -116,10 +118,10 @@ fn label(request: &Request) -> String {
         Request::Rename { .. } => "Rename",
         Request::BatchRename(_) => "Batch Rename",
         Request::NewFolder { .. } => "New Folder",
-        Request::Trash { .. } => "Move to Trash",
-        Request::Delete { .. } => "Delete",
         Request::Compress { .. } => "Compress",
         Request::Extract { .. } => "Extract",
+        Request::Trash { .. } => "Move to Trash",
+        Request::Delete { .. } => "Delete",
         Request::Revert(record) => return record.label.clone(),
     }
     .to_string()
@@ -160,8 +162,6 @@ pub(super) fn run(request: Request, ctx: &Ctx) -> Outcome {
             }
         }
         Request::NewFolder { into } => job.new_folder(&into),
-        Request::Trash { items } => job.each(&items, |job, item| {
-            if let Err(err) = job.trash(item) {
         Request::Compress { items, into } => job.compress(&items, &into),
         Request::Extract { items } => {
             for item in &items {
@@ -175,6 +175,8 @@ pub(super) fn run(request: Request, ctx: &Ctx) -> Outcome {
                 }
             }
         }
+        Request::Trash { items } => job.each(&items, |job, item| {
+            if let Err(err) = job.trash(item) {
                 job.fail("move", item, " to the Trash", &err);
             }
         }),
@@ -549,32 +551,109 @@ impl Job<'_> {
         Ok(in_trash)
     }
 
+    /// Renames each item to its new leaf name, or none of them if any name can't be used. A name
+    /// one item gives up can go to another: whoever waits for it goes later, and a ring of them
+    /// (`a` ↔ `b`) opens by moving one aside.
     fn batch_rename(&mut self, items: Vec<(PathBuf, String)>) -> Result<(), String> {
-        use unicode_normalization::UnicodeNormalization;
-        let mut targets = std::collections::HashSet::new();
-        let mut plan = Vec::new();
-        for (from, name) in items {
-            if self.stopped() { return Ok(()); }
-            names::check_leaf(&name)?;
-            let to = from.with_file_name(&name);
-            if from == to { continue; }
-            let folded = name.nfc().collect::<String>().to_lowercase();
-            if !targets.insert(from.with_file_name(folded)) || fs::exists(&to) {
-                return Err(format!("“{name}” is taken or repeated. Nothing renamed."));
-            }
-            let id = fs::identity(&from).map_err(|e| reason(&e))?;
-            plan.push((from, to, id));
+        let problems = names::batch_problems(&items, fs::exists);
+        if let Some(at) = problems.iter().position(Option::is_some) {
+            let why = problems[at].as_deref().unwrap_or_default();
+            return Err(format!("“{}”: {why} Nothing was renamed.", items[at].1));
         }
-        for (from, to, id) in plan {
-            if self.stopped() { break; }
-            if fs::identity(&from).ok() != Some(id) {
-                return Err(format!("“{}” changed. Batch stopped.", leaf(&from)));
+        let mut pending = Vec::new();
+        for (from, name) in items {
+            let to = from.with_file_name(name);
+            if from != to {
+                let id = fs::identity(&from).map_err(|e| {
+                    format!("“{}”: {}. Nothing was renamed.", leaf(&from), reason(&e))
+                })?;
+                pending.push((from, to, id));
             }
-            fs::rename_new(&from, &to).map_err(|e| format!("Stopped at “{}”: {}", leaf(&from), reason(&e)))?;
-            self.out.placed.push(to.clone());
-            self.out.steps.push(Step::Moved { from, to, id });
+        }
+        // What is inside a folder goes before the folder.
+        pending.sort_by_key(|(from, ..)| std::cmp::Reverse(from.components().count()));
+        self.progress.items_total = pending.len() as u64;
+        // The item moved aside: it never stays there.
+        let mut aside: Option<(PathBuf, PathBuf)> = None;
+        while !pending.is_empty() {
+            let before = pending.len();
+            let mut waiting = Vec::new();
+            for (from, to, id) in pending {
+                if aside.is_none() && self.stopped() {
+                    return Ok(());
+                }
+                if fs::identity(&from).ok() != Some(id) {
+                    self.put_back(aside);
+                    return Err(format!(
+                        "“{}” changed, so the rest keep their names.",
+                        leaf(&from)
+                    ));
+                }
+                match rename_item(&from, &to) {
+                    Ok(()) => {
+                        if aside.as_ref().is_some_and(|(at, _)| *at == from) {
+                            aside = None;
+                        }
+                        self.out.placed.push(to.clone());
+                        self.out.steps.push(Step::Moved { from, to, id });
+                        self.progress.items_done += 1;
+                        self.report();
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        waiting.push((from, to, id));
+                    }
+                    Err(err) => {
+                        self.put_back(aside);
+                        return Err(format!(
+                            "“{}”: {}. The rest keep their names.",
+                            leaf(&from),
+                            reason(&err)
+                        ));
+                    }
+                }
+            }
+            // The other way round next: a run of numbers moves up or down in one pass.
+            waiting.reverse();
+            if waiting.len() == before {
+                let (from, to, id) = waiting.remove(0);
+                if aside.is_some() {
+                    self.put_back(aside);
+                    return Err(format!(
+                        "“{}” was taken meanwhile. The rest keep their names.",
+                        leaf(&to)
+                    ));
+                }
+                let folder = from.parent().unwrap_or(Path::new("/"));
+                let at = names::first_free(folder, 1, |n| format!(".rename-{n}"), fs::exists);
+                fs::rename_new(&from, &at)
+                    .map_err(|e| format!("“{}”: {}", leaf(&from), reason(&e)))?;
+                self.out.steps.push(Step::Moved {
+                    from: from.clone(),
+                    to: at.clone(),
+                    id,
+                });
+                aside = Some((at.clone(), from));
+                waiting.push((at, to, id));
+            }
+            pending = waiting;
         }
         Ok(())
+    }
+
+    /// Gives an item a batch had moved aside its old name again, or says where it is.
+    fn put_back(&mut self, aside: Option<(PathBuf, PathBuf)>) {
+        let Some((at, home)) = aside else { return };
+        match fs::rename_new(&at, &home).and_then(|()| fs::identity(&home)) {
+            Ok(id) => self.out.steps.push(Step::Moved {
+                from: at,
+                to: home,
+                id,
+            }),
+            Err(_) => self
+                .out
+                .errors
+                .push(format!("“{}” is now “{}”.", leaf(&home), leaf(&at))),
+        }
     }
 
     fn rename(&mut self, item: &Path, to: &str) {
@@ -604,6 +683,31 @@ impl Job<'_> {
             }
             Err(err) => self.out.refused = Some(format!("Couldn’t rename it: {}", reason(&err))),
         }
+    }
+
+    fn compress(&mut self, items: &[PathBuf], into: &Path) {
+        self.count(items);
+        match archive::compress(items, into, self) {
+            Ok((path, left_out)) => {
+                let why = |path| (path, "a ZIP can’t hold it".to_string());
+                self.out.skipped = left_out.into_iter().map(why).collect();
+                if let Err(err) = self.made(path) {
+                    self.fail("compress", &items[0], "", &err);
+                }
+            }
+            Err(err) => self.fail("compress", &items[0], "", &err),
+        }
+    }
+
+    /// Records a new item that nothing was there before; undo moves it to the Trash.
+    fn made(&mut self, path: PathBuf) -> io::Result<()> {
+        let id = fs::identity(&path)?;
+        self.out.steps.push(Step::Copied {
+            to: path.clone(),
+            id,
+        });
+        self.out.placed.push(path);
+        Ok(())
     }
 
     fn new_folder(&mut self, into: &Path) {
@@ -682,31 +786,6 @@ impl Job<'_> {
             }
         };
         self.out.steps.push(reversed);
-        Ok(())
-    }
-
-    fn compress(&mut self, items: &[PathBuf], into: &Path) {
-        self.count(items);
-        match archive::compress(items, into, self) {
-            Ok((path, left_out)) => {
-                let why = |path| (path, "a ZIP can’t hold it".to_string());
-                self.out.skipped = left_out.into_iter().map(why).collect();
-                if let Err(err) = self.made(path) {
-                    self.fail("compress", &items[0], "", &err);
-                }
-            }
-            Err(err) => self.fail("compress", &items[0], "", &err),
-        }
-    }
-
-    /// Records a new item that nothing was there before; undo moves it to the Trash.
-    fn made(&mut self, path: PathBuf) -> io::Result<()> {
-        let id = fs::identity(&path)?;
-        self.out.steps.push(Step::Copied {
-            to: path.clone(),
-            id,
-        });
-        self.out.placed.push(path);
         Ok(())
     }
 

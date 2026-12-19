@@ -2,7 +2,10 @@
 //! name a rename selects, and which leaf names are valid. No I/O; `first_free` takes the
 //! existence check as an argument.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+use unicode_normalization::UnicodeNormalization;
 
 const PACKAGE_EXTS: &[&str] = &[
     "app",
@@ -166,6 +169,42 @@ pub fn check_leaf(name: &str) -> Result<(), &'static str> {
         return Err("That name is too long.");
     }
     Ok(())
+}
+
+/// What keeps each `(item, new leaf name)` of a batch from its new name: a name that can't be
+/// one, that two items would share, or that something outside the batch has (`exists`). Names are
+/// compared as a Mac volume does, without letter case or how accents are spelled.
+pub fn batch_problems(
+    changes: &[(PathBuf, String)],
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<Option<String>> {
+    let folded = |path: &Path| {
+        path.to_string_lossy()
+            .nfc()
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let mut wanted: HashMap<String, u32> = HashMap::new();
+    let targets: Vec<PathBuf> = changes
+        .iter()
+        .map(|(from, to)| from.with_file_name(to))
+        .collect();
+    for target in &targets {
+        *wanted.entry(folded(target)).or_default() += 1;
+    }
+    let ours: HashSet<String> = changes.iter().map(|(from, _)| folded(from)).collect();
+    let problem = |((from, name), to): (&(PathBuf, String), &PathBuf)| {
+        if let Err(why) = check_leaf(name) {
+            return Some(why.to_string());
+        }
+        let key = folded(to);
+        if wanted[&key] > 1 {
+            return Some("Two items would share this name.".to_string());
+        }
+        (from != to && !ours.contains(&key) && exists(to))
+            .then(|| "This name is taken.".to_string())
+    };
+    changes.iter().zip(&targets).map(problem).collect()
 }
 
 /// Byte range of `name` that a rename selects at first: the stem (`split_ext`), the whole name
