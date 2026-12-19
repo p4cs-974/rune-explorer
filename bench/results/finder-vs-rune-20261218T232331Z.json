@@ -1,0 +1,888 @@
+{
+  "schema_version": 1,
+  "benchmark": "finder-vs-rune",
+  "timestamp": "2026-12-18T23:23:31Z",
+  "command": [
+    "scripts/bench-finder.sh",
+    "--copy-runs",
+    "3",
+    "--rune-app",
+    "target/Rune Explorer.app",
+    "--rune-repo",
+    ".",
+    "--cases",
+    "copy-files-10k-same,copy-files-10k-volume"
+  ],
+  "git": {
+    "head": "ac824e68e8b4aa94a67f9006d8fb92d3ed1fee4b",
+    "branch": "feat/v0.3",
+    "dirty": true,
+    "porcelain_count": 46
+  },
+  "build": {
+    "cargo_profile": "release",
+    "cargo_features": null,
+    "cargo_features_inferred_from_path": false,
+    "cargo_toml_profile_release": {
+      "opt-level": 3,
+      "lto": "thin",
+      "codegen-units": 1,
+      "panic": "abort",
+      "build-override": {
+        "opt-level": 0
+      }
+    },
+    "cargo_toml_crate_features": {
+      "bench": [
+        "rune/frame-profile"
+      ]
+    },
+    "rune_dependency": {
+      "git": "https://github.com/anomalyco/rune",
+      "rev": "97bf84654829ef1f25c41700daa033b90bfc7c77",
+      "default_features": false,
+      "features": [
+        "full-runtime",
+        "metal-backend",
+        "virtual-list",
+        "desktop-shell",
+        "text-full",
+        "embedded-fonts",
+        "icons",
+        "uber-shaders",
+        "a11y-tree",
+        "accessibility",
+        "macos-standard-menus",
+        "retained-paint",
+        "partial-damage",
+        "cpu-boot",
+        "text-edit",
+        "json",
+        "png",
+        "jpeg",
+        "gif",
+        "webp",
+        "bmp",
+        "ico",
+        "pdf-preview",
+        "media",
+        "macos-media"
+      ]
+    },
+    "binary": "target/Rune Explorer.app/Contents/MacOS/rune-explorer",
+    "binary_bytes": 31860848,
+    "binary_sha256": "68504292f22db3932b9dad0a1e0c36b95a904c11ed70e66accd5df251e27727d",
+    "binary_mtime": "2026-12-18T22:32:36Z"
+  },
+  "machine": {
+    "model": "Mac16,8",
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 25769803776,
+    "memory_gib": 24.0,
+    "macos": {
+      "product_name": "macOS",
+      "version": "27.2.1",
+      "build": "26B131"
+    },
+    "displays": [
+      {
+        "name": "Color LCD",
+        "connection": "spdisplays_internal",
+        "resolution": "1800 x 1169",
+        "refresh_hz": 120.0,
+        "pixels": "3600 x 2338",
+        "main": true,
+        "online": true
+      },
+      {
+        "name": "LU28R55",
+        "connection": null,
+        "resolution": "2560 x 1440",
+        "refresh_hz": 60.0,
+        "pixels": "5120 x 2880",
+        "main": false,
+        "online": true
+      }
+    ]
+  },
+  "rune_explorer": {
+    "app": "target/Rune Explorer.app",
+    "bundle_id": "br.com.p4cs.RuneExplorer",
+    "source_git": {
+      "head": "ac824e68e8b4aa94a67f9006d8fb92d3ed1fee4b",
+      "branch": "feat/v0.3",
+      "dirty": true,
+      "porcelain_count": 46
+    },
+    "binary_sha256": "68504292f22db3932b9dad0a1e0c36b95a904c11ed70e66accd5df251e27727d",
+    "launched_with": {
+      "RUNE_EXPLORER_BENCH": "1",
+      "RUNE_EXPLORER_WINDOW_AT": "100,100"
+    }
+  },
+  "settings": {
+    "window": {
+      "x": 100,
+      "y": 100,
+      "w": 960,
+      "h": 620
+    },
+    "finder_open_fresh_window": "440,200,920,492",
+    "apps": [
+      "finder",
+      "rune"
+    ],
+    "fixture_root": "/private/tmp/rvf-bench",
+    "fixtures": {
+      "100k": {
+        "expected_count": 101000
+      },
+      "typical": {
+        "expected_count": 134
+      }
+    },
+    "copy_sources": {
+      "folder-10k": "a folder of 10,000 files of 4 KB",
+      "files-10k": "10,000 selected files of 4 KB",
+      "large": "two files of 1 GB"
+    },
+    "cases": [
+      {
+        "case": "copy-files-10k-same",
+        "how": "copy",
+        "what": "files-10k",
+        "where": "same",
+        "fixture": "copy",
+        "cache": "warm",
+        "runs": 3
+      },
+      {
+        "case": "copy-files-10k-volume",
+        "how": "copy",
+        "what": "files-10k",
+        "where": "volume",
+        "fixture": "copy",
+        "cache": "warm",
+        "runs": 3
+      }
+    ],
+    "smoke": false,
+    "duration_s": 722.2
+  },
+  "summary": {
+    "copy-files-10k-same": {
+      "finder": {
+        "valid_runs": 3,
+        "invalid_runs": 0,
+        "first_run": {
+          "done_ms": 67821.09475
+        },
+        "first_item_ms": {
+          "n": 3,
+          "min": 17381.477,
+          "p50": 17381.677,
+          "p95": 42442.884,
+          "max": 42442.884
+        },
+        "done_ms": {
+          "n": 3,
+          "min": 43677.959,
+          "p50": 43796.867,
+          "p95": 68445.012,
+          "max": 68445.012
+        }
+      },
+      "rune": {
+        "valid_runs": 3,
+        "invalid_runs": 0,
+        "first_run": {
+          "done_ms": 9955.969333333334
+        },
+        "first_item_ms": {
+          "n": 3,
+          "min": 8089.359,
+          "p50": 8179.483,
+          "p95": 8679.693,
+          "max": 8679.693
+        },
+        "done_ms": {
+          "n": 3,
+          "min": 9036.521,
+          "p50": 9117.218,
+          "p95": 9654.303,
+          "max": 9654.303
+        }
+      }
+    },
+    "copy-files-10k-volume": {
+      "finder": {
+        "valid_runs": 3,
+        "invalid_runs": 0,
+        "first_run": {
+          "done_ms": 98584.06829166667
+        },
+        "first_item_ms": {
+          "n": 3,
+          "min": 42892.46,
+          "p50": 42922.303,
+          "p95": 42923.796,
+          "max": 42923.796
+        },
+        "done_ms": {
+          "n": 3,
+          "min": 76885.667,
+          "p50": 76929.141,
+          "p95": 77008.203,
+          "max": 77008.203
+        }
+      },
+      "rune": {
+        "valid_runs": 3,
+        "invalid_runs": 0,
+        "first_run": {
+          "done_ms": 10022.977
+        },
+        "first_item_ms": {
+          "n": 3,
+          "min": 8188.31,
+          "p50": 8220.326,
+          "p95": 8354.45,
+          "max": 8354.45
+        },
+        "done_ms": {
+          "n": 3,
+          "min": 10083.182,
+          "p50": 10192.568,
+          "p95": 10312.61,
+          "max": 10312.61
+        }
+      }
+    }
+  },
+  "runs": [
+    {
+      "case": "copy-files-10k-same",
+      "app": "finder",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 0,
+      "first": true,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 19.573,
+      "rc": 0,
+      "done_ms": 67821.09475,
+      "first_item_ms": 41815.91370833333,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 4692,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 67821.09475,
+          "first_item_ms": 41815.91370833333,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 4692
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "rune",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 0,
+      "first": true,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 91.708,
+      "rc": 0,
+      "done_ms": 9955.969333333334,
+      "first_item_ms": 8963.16575,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 31185,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 9955.969333333334,
+          "first_item_ms": 8963.16575,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 31185
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "rune",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 1,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 106.026,
+      "rc": 0,
+      "done_ms": 9117.217875,
+      "first_item_ms": 8179.483291666667,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 31587,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 9117.217875,
+          "first_item_ms": 8179.483291666667,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 31587
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "finder",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 1,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 119.405,
+      "rc": 0,
+      "done_ms": 43677.959416666665,
+      "first_item_ms": 17381.677375,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 4692,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 43677.959416666665,
+          "first_item_ms": 17381.677375,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 4692
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "finder",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 2,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 167.483,
+      "rc": 0,
+      "done_ms": 68445.011875,
+      "first_item_ms": 42442.88420833334,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 4692,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 68445.011875,
+          "first_item_ms": 42442.88420833334,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 4692
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "rune",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 2,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 240.461,
+      "rc": 0,
+      "done_ms": 9654.303041666666,
+      "first_item_ms": 8679.693083333334,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 33600,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 9654.303041666666,
+          "first_item_ms": 8679.693083333334,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 33600
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "rune",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 3,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 254.472,
+      "rc": 0,
+      "done_ms": 9036.520791666666,
+      "first_item_ms": 8089.3595,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 33667,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 9036.520791666666,
+          "first_item_ms": 8089.3595,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 33667
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "finder",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 3,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 267.856,
+      "rc": 0,
+      "done_ms": 43796.866875,
+      "first_item_ms": 17381.476916666667,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 4692,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 43796.866875,
+          "first_item_ms": 17381.476916666667,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 4692
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-volume",
+      "app": "finder",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 0,
+      "first": true,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 316.054,
+      "rc": 0,
+      "done_ms": 98584.06829166667,
+      "first_item_ms": 64530.733583333335,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 4692,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 98584.06829166667,
+          "first_item_ms": 64530.733583333335,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 4692
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-volume",
+      "app": "rune",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 0,
+      "first": true,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 419.16,
+      "rc": 0,
+      "done_ms": 10022.977,
+      "first_item_ms": 8210.630208333332,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 36068,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 10022.977,
+          "first_item_ms": 8210.630208333332,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 36068
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-volume",
+      "app": "rune",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 1,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 433.56,
+      "rc": 0,
+      "done_ms": 10192.567666666666,
+      "first_item_ms": 8354.450291666666,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 36141,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 10192.567666666666,
+          "first_item_ms": 8354.450291666666,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 36141
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-volume",
+      "app": "finder",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 1,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 448.175,
+      "rc": 0,
+      "done_ms": 77008.20291666668,
+      "first_item_ms": 42923.79558333333,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 4692,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 77008.20291666668,
+          "first_item_ms": 42923.79558333333,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 4692
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-volume",
+      "app": "finder",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 2,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 529.816,
+      "rc": 0,
+      "done_ms": 76885.66670833333,
+      "first_item_ms": 42892.460375,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 4692,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 76885.66670833333,
+          "first_item_ms": 42892.460375,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 4692
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-volume",
+      "app": "rune",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 2,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 611.232,
+      "rc": 0,
+      "done_ms": 10312.610333333334,
+      "first_item_ms": 8188.30975,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 39073,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 10312.610333333334,
+          "first_item_ms": 8188.30975,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 39073
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-volume",
+      "app": "rune",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 3,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 626.0,
+      "rc": 0,
+      "done_ms": 10083.181625,
+      "first_item_ms": 8220.326083333333,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 39134,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 10083.181625,
+          "first_item_ms": 8220.326083333333,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 39134
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-volume",
+      "app": "finder",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 3,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 640.463,
+      "rc": 0,
+      "done_ms": 76929.14054166667,
+      "first_item_ms": 42922.303166666665,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 4692,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 76929.14054166667,
+          "first_item_ms": 42922.303166666665,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 4692
+        }
+      ],
+      "valid": true
+    }
+  ]
+}

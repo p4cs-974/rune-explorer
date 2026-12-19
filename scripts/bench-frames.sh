@@ -28,7 +28,7 @@ BENCH_START_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 BIN="${RUNE_EXPLORER_BIN:-target/release/rune-explorer}"
 FIXTURE="${1:-/tmp/rune-explorer-fixture-100k}"
-SCRIPT="$ROOT/scripts/arrow-scroll.json"
+SCRIPT="${RUNE_EXPLORER_SCRIPT:-$ROOT/scripts/arrow-scroll.json}"
 SUMMARY="$ROOT/scripts/frames-summary.py"
 
 if [ ! -x "$BIN" ]; then

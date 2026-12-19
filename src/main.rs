@@ -1,12 +1,14 @@
 mod actions;
 mod app;
 mod bench;
+mod file_ops;
 mod file_types;
 mod file_viewer;
 mod format;
 mod fs_reader;
 mod history;
 mod listing;
+mod ops;
 mod palette;
 mod pane;
 mod path_bar;

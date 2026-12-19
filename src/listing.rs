@@ -6,6 +6,7 @@
 use crate::fs_reader::{Entry, Kind};
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadState {
@@ -40,6 +41,8 @@ impl Default for Sort {
     }
 }
 
+type NameSet = HashSet<Box<str>>;
+
 pub struct Listing {
     entries: Vec<Entry>,
     /// Sort key per entry, parallel to `entries`: file flag, then up to 16 7-bit
@@ -51,8 +54,12 @@ pub struct Listing {
     order: Vec<u32>,
     show_hidden: bool,
     sort: Sort,
-    selected: Option<Box<str>>,
-    /// Last known row of `selected`, revalidated by name before use.
+    selected: NameSet,
+    /// The item keys move from and the Preview Panel follows.
+    cursor: Option<Box<str>>,
+    /// Where a shift-range starts (a name, so it survives sorts and re-reads).
+    anchor: Option<Box<str>>,
+    /// Last known row of `cursor`, revalidated by name before use.
     selected_hint: Cell<Option<usize>>,
     state: LoadState,
     version: u64,
@@ -517,7 +524,9 @@ impl Listing {
             order: Vec::new(),
             show_hidden,
             sort,
-            selected: None,
+            selected: NameSet::default(),
+            cursor: None,
+            anchor: None,
             selected_hint: Cell::new(None),
             state: LoadState::Loading,
             version: 0,
@@ -617,11 +626,12 @@ impl Listing {
     }
 
     pub fn selected(&self) -> Option<&str> {
-        self.selected.as_deref()
+        let cursor = self.cursor.as_deref()?;
+        self.selected.contains(cursor).then_some(cursor)
     }
 
     pub fn selected_row(&self) -> Option<usize> {
-        let name = self.selected.as_deref()?;
+        let name = self.cursor.as_deref()?;
         if let Some(row) = self.selected_hint.get() {
             if self
                 .order
@@ -634,6 +644,41 @@ impl Listing {
         let row = self.row_of(name);
         self.selected_hint.set(row);
         row
+    }
+
+    #[inline]
+    pub fn is_selected(&self, name: &str) -> bool {
+        self.selected.contains(name)
+    }
+
+    /// Every selected name that is visible now, in display order. Hidden or
+    /// vanished names are left out.
+    pub fn selected_names(&self) -> Vec<Box<str>> {
+        match self.selected.len() {
+            0 => Vec::new(),
+            1 => {
+                let name = self.selected.iter().next().expect("selection len is 1");
+                if self.row_of(name).is_some() {
+                    vec![name.clone()]
+                } else {
+                    Vec::new()
+                }
+            }
+            len => {
+                let mut names = Vec::with_capacity(len.min(self.order.len()));
+                for &i in &self.order {
+                    let entry = &self.entries[i as usize];
+                    if self.selected.contains(&*entry.name) {
+                        names.push(entry.name.clone());
+                    }
+                }
+                names
+            }
+        }
+    }
+
+    pub fn selection_len(&self) -> usize {
+        self.selected.len()
     }
 
     /// Visible row of the entry named `name`: binary search for Name, scan otherwise.
@@ -668,8 +713,26 @@ impl Listing {
             .map(|row| dirs + row)
     }
 
+    fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.cursor = None;
+        self.anchor = None;
+        self.selected_hint.set(None);
+    }
+
     pub fn select_name(&mut self, name: Option<Box<str>>) {
-        self.selected = name;
+        self.selected.clear();
+        match name {
+            Some(name) => {
+                self.selected.insert(name.clone());
+                self.cursor = Some(name.clone());
+                self.anchor = Some(name);
+            }
+            None => {
+                self.cursor = None;
+                self.anchor = None;
+            }
+        }
         self.selected_hint.set(None);
     }
 
@@ -678,7 +741,11 @@ impl Listing {
             return;
         }
         let row = row.min(self.order.len() - 1);
-        self.selected = Some(self.get(row).name.clone());
+        let name = self.entries[self.order[row] as usize].name.clone();
+        self.selected.clear();
+        self.selected.insert(name.clone());
+        self.cursor = Some(name.clone());
+        self.anchor = Some(name);
         self.selected_hint.set(Some(row));
     }
 
@@ -692,6 +759,198 @@ impl Listing {
             Some(row) => (row as isize + delta).clamp(0, len as isize - 1) as usize,
         };
         self.select_row(row);
+    }
+
+    /// Command-click: add `name` to the selection or take it out; cursor and
+    /// anchor move to it either way.
+    pub fn toggle_name(&mut self, name: &str) {
+        if let Some(removed) = self.selected.take(name) {
+            self.cursor = Some(removed);
+            self.anchor = Some(name.into());
+        } else {
+            let boxed: Box<str> = name.into();
+            self.anchor = Some(boxed.clone());
+            self.cursor = Some(boxed.clone());
+            self.selected.insert(boxed);
+        }
+        self.selected_hint.set(None);
+    }
+
+    /// Shift-click: select every visible row from the anchor's row to `row`,
+    /// inclusive. Without a visible anchor this behaves like `select_row`.
+    pub fn extend_to_row(&mut self, row: usize) {
+        if self.order.is_empty() {
+            return;
+        }
+        let row = row.min(self.order.len() - 1);
+        let Some(anchor_row) = self.anchor.as_deref().and_then(|name| self.row_of(name)) else {
+            self.select_row(row);
+            return;
+        };
+        let (lo, hi) = if anchor_row <= row {
+            (anchor_row, row)
+        } else {
+            (row, anchor_row)
+        };
+        self.selected.clear();
+        self.selected.reserve(hi - lo + 1);
+        for r in lo..=hi {
+            let name = &self.entries[self.order[r] as usize].name;
+            self.selected.insert(name.clone());
+        }
+        let cursor = self.entries[self.order[row] as usize].name.clone();
+        self.cursor = Some(cursor);
+        self.selected_hint.set(Some(row));
+    }
+
+    /// Shift-arrow: extend the range to the cursor's row plus `delta`, clamped.
+    pub fn extend_selection(&mut self, delta: isize) {
+        let len = self.order.len();
+        if len == 0 {
+            return;
+        }
+        let row = match self.selected_row() {
+            None => 0,
+            Some(row) => {
+                if delta >= 0 {
+                    row.saturating_add(delta as usize).min(len - 1)
+                } else {
+                    row.saturating_sub(delta.unsigned_abs())
+                }
+            }
+        };
+        self.extend_to_row(row);
+    }
+
+    /// Selects every visible row; the cursor stays if it is visible, else the
+    /// first row.
+    pub fn select_all(&mut self) {
+        let len = self.order.len();
+        if len == 0 {
+            self.clear_selection();
+            return;
+        }
+        self.selected.clear();
+        self.selected.reserve(len);
+        for &i in &self.order {
+            let name = &self.entries[i as usize].name;
+            self.selected.insert(name.clone());
+        }
+        match self.selected_row() {
+            Some(row) => self.selected_hint.set(Some(row)),
+            None => {
+                let name = self.entries[self.order[0] as usize].name.clone();
+                self.cursor = Some(name.clone());
+                self.anchor = Some(name);
+                self.selected_hint.set(Some(0));
+            }
+        }
+    }
+
+    /// Replaces the selection; cursor and anchor become the first name given.
+    pub fn select_names(&mut self, names: Vec<Box<str>>) {
+        let first = names.first().cloned();
+        self.selected.clear();
+        self.selected.reserve(names.len());
+        for name in names {
+            self.selected.insert(name);
+        }
+        self.cursor = first.clone();
+        self.anchor = first;
+        self.selected_hint.set(None);
+    }
+
+    /// Rebuilds/sorts the visible order for the current entries and settings.
+    fn sort_order(&mut self) {
+        let entries = &self.entries;
+        let keys = &self.keys;
+        with_sort!(self.sort, entries, keys, |cmp| {
+            self.order.sort_unstable_by(|&a, &b| cmp(a, b));
+        });
+    }
+
+    /// Applies current settings in one pass: rebuilding the filtered order if
+    /// show_hidden changed, then sorting once for the current sort.
+    fn apply_settings(&mut self, show_hidden: bool, sort: Sort) {
+        let hidden_changed = self.show_hidden != show_hidden;
+        let sort_changed = self.sort != sort;
+        if !hidden_changed && !sort_changed {
+            return;
+        }
+        self.show_hidden = show_hidden;
+        self.sort = sort;
+        if hidden_changed {
+            self.order.clear();
+            self.order.reserve(self.entries.len());
+            for (i, e) in self.entries.iter().enumerate() {
+                if show_hidden || !e.hidden {
+                    self.order.push(i as u32);
+                }
+            }
+        }
+        self.sort_order();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Moves selection, cursor and anchor into `dest` (used when restarting a
+    /// streaming first load during a refresh request).
+    pub(crate) fn transfer_selection(&mut self, dest: &mut Listing) {
+        dest.selected = std::mem::take(&mut self.selected);
+        dest.cursor = self.cursor.take();
+        dest.anchor = self.anchor.take();
+        dest.selected_hint.set(None);
+    }
+
+    /// Swaps a finished refresh listing in, applying the settings currently on
+    /// `self`, carrying selection/cursor/anchor over by name, and applying
+    /// `select_names` (the names that exist) when given. The caller reveals the
+    /// cursor after a selection replacement.
+    pub(crate) fn swap_in(&mut self, mut fresh: Listing, select_names: Option<Vec<Box<str>>>) {
+        let old_version = self.version;
+        let old_cursor_row = self.selected_row();
+        let old_hint = self.selected_hint.get();
+        let cursor = self.cursor.take();
+        let anchor = self.anchor.take();
+        let old_selected = std::mem::take(&mut self.selected);
+
+        fresh.apply_settings(self.show_hidden, self.sort);
+
+        if let Some(names) = select_names {
+            let existing: Vec<Box<str>> = names
+                .into_iter()
+                .filter(|name| fresh.row_of(name).is_some())
+                .collect();
+            fresh.select_names(existing);
+            fresh.version = old_version.wrapping_add(1);
+            *self = fresh;
+            return;
+        }
+
+        // Only names still in the folder stay selected: one that came back later must not be
+        // selected already, unseen, when the next ⌫ arrives.
+        if !old_selected.is_empty() {
+            let kept = fresh.entries.iter().filter(|e| old_selected.contains(&*e.name));
+            fresh.selected = kept.map(|e| e.name.clone()).collect();
+        }
+        let exists = |name: &str| fresh.entries.iter().any(|e| &*e.name == name);
+        let cursor_gone = cursor.as_deref().is_some_and(|name| !exists(name));
+        fresh.anchor = anchor.filter(|name| exists(name));
+        if !cursor_gone {
+            fresh.cursor = cursor;
+            fresh.selected_hint.set(old_hint);
+        } else if !fresh.order.is_empty() {
+            // The cursor takes the row the vanished item had, as Finder's does after a delete.
+            let row = old_cursor_row.unwrap_or(0).min(fresh.order.len() - 1);
+            let name = fresh.get(row).name.clone();
+            if fresh.selected.is_empty() {
+                fresh.selected.insert(name.clone());
+                fresh.anchor = Some(name.clone());
+            }
+            fresh.cursor = Some(name);
+            fresh.selected_hint.set(Some(row));
+        }
+        fresh.version = old_version.wrapping_add(1);
+        *self = fresh;
     }
 
     pub fn find_prefix(&self, prefix: &str) -> Option<usize> {
@@ -1473,5 +1732,372 @@ mod tests {
             descending: true,
         };
         time_pushes("bench_push_101k_size_desc", sort, bench_batches(entries));
+    }
+
+    #[test]
+    fn selection_methods_keep_cursor_anchor_and_single_selection() {
+        let mut l = Listing::new(false, Sort::default());
+        l.push(vec![file("a"), file("b"), file("c"), file("d")]);
+        assert_eq!(l.selected(), None);
+        assert_eq!(l.selected_row(), None);
+        assert_eq!(l.selection_len(), 0);
+        assert!(l.selected_names().is_empty());
+
+        l.select_name(Some("b".into()));
+        assert_eq!(l.selected(), Some("b"));
+        assert_eq!(l.selected_row(), Some(1));
+        assert_eq!(l.selection_len(), 1);
+        assert_eq!(l.selected_names(), vec![Box::<str>::from("b")]);
+        assert!(l.is_selected("b"));
+        assert!(!l.is_selected("a"));
+
+        l.select_row(2);
+        assert_eq!(l.selected(), Some("c"));
+        assert_eq!(l.selected_row(), Some(2));
+        assert_eq!(l.selection_len(), 1);
+        assert_eq!(l.selected_names(), vec![Box::<str>::from("c")]);
+
+        l.move_selection(1);
+        assert_eq!(l.selected(), Some("d"));
+        assert_eq!(l.selected_row(), Some(3));
+        l.move_selection(10);
+        assert_eq!(l.selected(), Some("d"));
+        l.move_selection(-10);
+        assert_eq!(l.selected(), Some("a"));
+        assert_eq!(l.selected_row(), Some(0));
+
+        l.select_name(None);
+        assert_eq!(l.selected(), None);
+        assert_eq!(l.selected_row(), None);
+        assert_eq!(l.selection_len(), 0);
+        assert!(l.selected_names().is_empty());
+        assert!(!l.is_selected("a"));
+
+        l.select_names(vec!["c".into(), "a".into()]);
+        assert_eq!(l.selected(), Some("c"));
+        assert_eq!(l.selected_row(), Some(2));
+        assert_eq!(l.selection_len(), 2);
+        assert_eq!(
+            l.selected_names(),
+            vec![Box::<str>::from("a"), Box::<str>::from("c")]
+        );
+        // Cursor/anchor is the first name given: extending from "c" reaches row 4.
+        l.extend_to_row(3);
+        assert_eq!(l.selected(), Some("d"));
+        assert_eq!(
+            l.selected_names(),
+            vec![
+                Box::<str>::from("c"),
+                Box::<str>::from("d"),
+            ]
+        );
+        assert_eq!(l.selection_len(), 2);
+
+        let mut empty = Listing::new(false, Sort::default());
+        empty.select_row(3);
+        empty.move_selection(1);
+        empty.extend_selection(1);
+        empty.extend_to_row(2);
+        empty.select_all();
+        assert_eq!(empty.selected(), None);
+        assert_eq!(empty.selected_row(), None);
+        assert_eq!(empty.selection_len(), 0);
+        assert!(empty.selected_names().is_empty());
+    }
+
+    #[test]
+    fn toggle_name_adds_removes_and_moves_cursor_and_anchor() {
+        let mut l = Listing::new(false, Sort::default());
+        l.push(vec![file("a"), file("b"), file("c"), file("d"), file(".h")]);
+
+        l.select_row(1); // b
+        l.toggle_name("d");
+        assert_eq!(l.selected(), Some("d"));
+        assert_eq!(l.selected_row(), Some(3));
+        assert_eq!(l.selection_len(), 2);
+        assert!(l.is_selected("b"));
+        assert!(l.is_selected("d"));
+        assert_eq!(
+            l.selected_names(),
+            vec![Box::<str>::from("b"), Box::<str>::from("d")]
+        );
+
+        // Toggling off moves cursor and anchor to the removed name; it is no
+        // longer in the selected set, so selected() is None and it isn't listed.
+        l.toggle_name("b");
+        assert_eq!(l.selected(), None);
+        assert_eq!(l.selected_row(), Some(1));
+        assert!(!l.is_selected("b"));
+        assert_eq!(l.selection_len(), 1);
+        assert_eq!(l.selected_names(), vec![Box::<str>::from("d")]);
+        // Anchor is b, so extending to d selects b..=d again.
+        l.extend_to_row(3);
+        assert_eq!(
+            l.selected_names(),
+            vec![
+                Box::<str>::from("b"),
+                Box::<str>::from("c"),
+                Box::<str>::from("d"),
+            ]
+        );
+
+        l.select_name(None);
+        l.toggle_name("b");
+        assert!(l.is_selected("b"));
+        assert_eq!(l.selected(), Some("b"));
+        l.toggle_name("b");
+        assert!(!l.is_selected("b"));
+        assert_eq!(l.selected(), None);
+
+        // Hidden and vanished names can be selected in the set, but
+        // selected_names only lists names visible now.
+        l.select_name(None);
+        l.toggle_name(".h");
+        assert_eq!(l.selection_len(), 1);
+        assert!(l.selected_names().is_empty());
+        l.toggle_name("zz");
+        assert_eq!(l.selection_len(), 2);
+        assert!(l.selected_names().is_empty());
+        assert_eq!(l.selected(), Some("zz"));
+        l.set_show_hidden(true);
+        assert_eq!(l.selected_names(), vec![Box::<str>::from(".h")]);
+    }
+
+    #[test]
+    fn extend_to_row_and_extend_selection_cover_both_range_directions() {
+        let mut l = Listing::new(false, Sort::default());
+        l.push(vec![
+            file("a"),
+            file("b"),
+            file("c"),
+            file("d"),
+            file("e"),
+        ]);
+
+        // No anchor yet: acts as select_row.
+        l.extend_to_row(2);
+        assert_eq!(l.selected(), Some("c"));
+        assert_eq!(l.selection_len(), 1);
+        assert_eq!(l.selected_names(), vec![Box::<str>::from("c")]);
+
+        // Anchor c, extend forward.
+        l.extend_to_row(4);
+        assert_eq!(l.selected(), Some("e"));
+        assert_eq!(l.selected_row(), Some(4));
+        assert_eq!(
+            l.selected_names(),
+            vec![
+                Box::<str>::from("c"),
+                Box::<str>::from("d"),
+                Box::<str>::from("e"),
+            ]
+        );
+        // Anchor is still c, so extending to row 1 selects b..=c.
+        l.extend_to_row(1);
+        assert_eq!(l.selected(), Some("b"));
+        assert_eq!(l.selected_row(), Some(1));
+        assert_eq!(
+            l.selected_names(),
+            vec![Box::<str>::from("b"), Box::<str>::from("c")]
+        );
+        // Anchor c still: extending past the end clamps to row 4.
+        l.extend_to_row(99);
+        assert_eq!(l.selected(), Some("e"));
+        assert_eq!(l.selection_len(), 3);
+
+        // Shift-arrows extend from the anchor to cursor + delta, clamped.
+        l.select_row(1); // anchor b
+        l.extend_selection(2);
+        assert_eq!(l.selected(), Some("d"));
+        assert_eq!(
+            l.selected_names(),
+            vec![
+                Box::<str>::from("b"),
+                Box::<str>::from("c"),
+                Box::<str>::from("d"),
+            ]
+        );
+        l.extend_selection(-1);
+        assert_eq!(l.selected(), Some("c"));
+        assert_eq!(
+            l.selected_names(),
+            vec![Box::<str>::from("b"), Box::<str>::from("c")]
+        );
+        l.extend_selection(-99);
+        assert_eq!(l.selected(), Some("a"));
+        assert_eq!(
+            l.selected_names(),
+            vec![Box::<str>::from("a"), Box::<str>::from("b")]
+        );
+        l.extend_selection(99);
+        assert_eq!(l.selected(), Some("e"));
+        assert_eq!(
+            l.selected_names(),
+            vec![
+                Box::<str>::from("b"),
+                Box::<str>::from("c"),
+                Box::<str>::from("d"),
+                Box::<str>::from("e"),
+            ]
+        );
+
+        // An invisible anchor falls back to select_row.
+        l.select_name(Some("missing".into()));
+        l.extend_to_row(2);
+        assert_eq!(l.selected(), Some("c"));
+        assert_eq!(l.selected_names(), vec![Box::<str>::from("c")]);
+    }
+
+    #[test]
+    fn select_all_selects_visible_rows_and_keeps_a_visible_cursor() {
+        let mut l = Listing::new(false, Sort::default());
+        l.push(vec![file("a"), file("b"), file(".h"), file("c")]);
+        l.select_all();
+        assert_eq!(l.selection_len(), 3);
+        assert_eq!(l.selected(), Some("a"));
+        assert_eq!(l.selected_row(), Some(0));
+        assert_eq!(
+            l.selected_names(),
+            vec![
+                Box::<str>::from("a"),
+                Box::<str>::from("b"),
+                Box::<str>::from("c"),
+            ]
+        );
+        assert!(!l.is_selected(".h"));
+
+        l.select_row(1); // b
+        l.select_all();
+        assert_eq!(l.selected(), Some("b"));
+        assert_eq!(l.selected_row(), Some(1));
+        assert_eq!(l.selection_len(), 3);
+
+        // A cursor that isn't visible falls back to the first row.
+        l.select_name(Some(".h".into()));
+        l.select_all();
+        assert_eq!(l.selected(), Some("a"));
+        assert_eq!(l.selected_row(), Some(0));
+        assert_eq!(l.selection_len(), 3);
+        assert_eq!(
+            l.selected_names(),
+            vec![
+                Box::<str>::from("a"),
+                Box::<str>::from("b"),
+                Box::<str>::from("c"),
+            ]
+        );
+
+        l.set_show_hidden(true);
+        l.select_all();
+        assert_eq!(l.selection_len(), 4);
+        assert!(l.is_selected(".h"));
+        assert_eq!(
+            l.selected_names(),
+            vec![
+                Box::<str>::from(".h"),
+                Box::<str>::from("a"),
+                Box::<str>::from("b"),
+                Box::<str>::from("c"),
+            ]
+        );
+    }
+
+    #[test]
+    fn selection_survives_sort_change_and_skips_hidden_or_vanished_names() {
+        let mut l = Listing::new(false, Sort::default());
+        l.push(sample_entries());
+        l.push(vec![file(".hidden")]);
+        l.select_names(vec![
+            "report.pdf".into(),
+            ".hidden".into(),
+            "a.txt".into(),
+        ]);
+        assert_eq!(l.selected(), Some("report.pdf"));
+        assert_eq!(l.selection_len(), 3);
+        assert_eq!(
+            l.selected_names(),
+            vec![
+                Box::<str>::from("a.txt"),
+                Box::<str>::from("report.pdf"),
+            ]
+        );
+        assert!(l.is_selected(".hidden"));
+        assert!(!l.is_selected("missing"));
+
+        for sort in all_sorts() {
+            l.set_sort(sort);
+            assert_eq!(l.selected(), Some("report.pdf"), "{sort:?}");
+            assert_eq!(l.selection_len(), 3, "{sort:?}");
+            assert!(l.is_selected("a.txt"), "{sort:?}");
+            assert!(l.is_selected("report.pdf"), "{sort:?}");
+            let expected: Vec<Box<str>> = visible(&l)
+                .into_iter()
+                .filter(|name| matches!(*name, "a.txt" | "report.pdf"))
+                .map(Into::into)
+                .collect();
+            assert_eq!(l.selected_names(), expected, "{sort:?}");
+            assert_eq!(
+                l.selected_row(),
+                l.row_of("report.pdf"),
+                "cursor row follows the sort: {sort:?}"
+            );
+        }
+
+        l.set_show_hidden(true);
+        let names = l.selected_names();
+        assert!(names.iter().any(|n| &**n == ".hidden"));
+        assert_eq!(names.len(), 3);
+    }
+
+    /// Release-mode micro-benchmark for a 100k-row `select_all` and refresh swap.
+    /// Run with: cargo test --release bench_select_all_and_swap_100k -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_select_all_and_swap_100k() {
+        use std::time::Instant;
+
+        let entries = bench_entries();
+        let count = entries.len();
+
+        let mut l = Listing::new(false, Sort::default());
+        l.push(entries.clone());
+        let mut select_times = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            l.select_all();
+            select_times.push(start.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(l.selection_len(), count);
+        }
+        let median = |mut times: Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            times[times.len() / 2]
+        };
+        eprintln!(
+            "bench_select_all_100k: median={:.2}ms min={:.2}ms max={:.2}ms",
+            median(select_times.clone()),
+            select_times.iter().copied().fold(f64::INFINITY, f64::min),
+            select_times.iter().copied().fold(0.0, f64::max),
+        );
+
+        let mut swap_times = Vec::new();
+        for _ in 0..5 {
+            let mut old = Listing::new(false, Sort::default());
+            old.push(entries.clone());
+            old.select_all();
+            let mut fresh = Listing::new(false, Sort::default());
+            fresh.push(entries.clone());
+            fresh.finish();
+            let start = Instant::now();
+            old.swap_in(fresh, None);
+            swap_times.push(start.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(old.selection_len(), count);
+            assert_eq!(old.selected(), Some("dir-00001"));
+        }
+        eprintln!(
+            "bench_swap_100k: median={:.2}ms min={:.2}ms max={:.2}ms",
+            median(swap_times.clone()),
+            swap_times.iter().copied().fold(f64::INFINITY, f64::min),
+            swap_times.iter().copied().fold(0.0, f64::max),
+        );
     }
 }

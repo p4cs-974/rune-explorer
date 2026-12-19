@@ -1,6 +1,6 @@
 //! Every command the app has, in one table: its title, menu, shortcuts and what it does. The
 //! menu bar, the command palette and key handling all read this table, so a shortcut is
-//! defined once. Plain list keys (arrows, Home/End, Return, type-to-select) are not actions.
+//! defined once. Plain list keys (arrows, Home/End, type-to-select) are not actions.
 
 use std::path::PathBuf;
 
@@ -8,6 +8,7 @@ use rune::{Chord, ChordKey, ChordMod, KeyEvent, MenuItem, Tx};
 
 use crate::app::{Overlay, State};
 use crate::listing::Column;
+use crate::ops::Direction;
 use crate::path_bar::home;
 use crate::tabs::Side;
 
@@ -15,7 +16,21 @@ use crate::tabs::Side;
 pub enum Action {
     CommandPalette,
     Open,
+    NewFolder,
+    Rename,
+    Duplicate,
+    MoveToTrash,
+    DeleteOutright,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    MoveHere,
+    SelectAll,
     CopyPath,
+    StopOperations,
+    ToggleConfirmDelete,
     ToggleHidden,
     SortByName,
     SortByKind,
@@ -99,6 +114,19 @@ impl Action {
     pub const ALL: &'static [Action] = &[
         Action::CommandPalette,
         Action::Open,
+        Action::NewFolder,
+        Action::Rename,
+        Action::Duplicate,
+        Action::MoveToTrash,
+        Action::DeleteOutright,
+        Action::StopOperations,
+        Action::Undo,
+        Action::Redo,
+        Action::Cut,
+        Action::Copy,
+        Action::Paste,
+        Action::MoveHere,
+        Action::SelectAll,
         Action::CopyPath,
         Action::ToggleHidden,
         Action::SortByName,
@@ -133,6 +161,7 @@ impl Action {
         Action::FocusLeftPane,
         Action::FocusRightPane,
         Action::TogglePreview,
+        Action::ToggleConfirmDelete,
         Action::MakeDefaultViewer,
         Action::RestoreFinderViewer,
     ];
@@ -150,8 +179,39 @@ impl Action {
             Open => (
                 "Open",
                 "File",
-                const { &[key(ChordKey::Down), cmd('o')] },
+                const {
+                    &[
+                        Chord::new(ChordKey::Enter).with(ChordMod::Shift),
+                        key(ChordKey::Down),
+                        cmd('o'),
+                    ]
+                },
             ),
+            NewFolder => ("New Folder", "File", const { &[shift_cmd('n')] }),
+            Rename => (
+                "Rename",
+                "File",
+                const { &[Chord::new(ChordKey::Enter)] },
+            ),
+            Duplicate => ("Duplicate", "File", const { &[cmd('d')] }),
+            MoveToTrash => (
+                "Move to Trash",
+                "File",
+                const { &[Chord::new(ChordKey::Backspace)] },
+            ),
+            DeleteOutright => (
+                "Delete Immediately…",
+                "File",
+                const { &[key(ChordKey::Backspace)] },
+            ),
+            StopOperations => ("Stop All Operations", "File", const { &[cmd('.')] }),
+            Undo => ("Undo", "Edit", const { &[cmd('z')] }),
+            Redo => ("Redo", "Edit", const { &[shift_cmd('z')] }),
+            Cut => ("Cut", "Edit", const { &[cmd('x')] }),
+            Copy => ("Copy", "Edit", const { &[cmd('c')] }),
+            Paste => ("Paste", "Edit", const { &[cmd('v')] }),
+            MoveHere => ("Move Items Here", "Edit", const { &[alt_cmd('v')] }),
+            SelectAll => ("Select All", "Edit", const { &[cmd('a')] }),
             CopyPath => ("Copy Path", "Edit", const { &[alt_cmd('c')] }),
             ToggleHidden => (
                 "Show or Hide Hidden Files",
@@ -214,6 +274,7 @@ impl Action {
                 "View",
                 const { &[shift_cmd('p')] },
             ),
+            ToggleConfirmDelete => ("Toggle Confirmation Before Deleting Immediately", "", &[]),
             MakeDefaultViewer => ("Make Rune Explorer the Default File Viewer", "", &[]),
             RestoreFinderViewer => ("Make Finder the Default File Viewer", "", &[]),
         }
@@ -240,7 +301,15 @@ impl Action {
             Action::Back => s.pane().history.can_back(),
             Action::Forward => s.pane().history.can_forward(),
             Action::EnclosingFolder => s.location().parent().is_some(),
-            Action::Open => s.pane().listing.selected().is_some(),
+            Action::Open | Action::Rename => s.pane().listing.selected().is_some(),
+            Action::Duplicate
+            | Action::MoveToTrash
+            | Action::DeleteOutright
+            | Action::Cut
+            | Action::Copy => s.pane().listing.selection_len() > 0,
+            Action::StopOperations => s.ops.is_running(),
+            Action::Undo => s.ops.can_undo(),
+            Action::Redo => s.ops.can_redo(),
             Action::NextTab | Action::PreviousTab => s.tabs.len() > 1,
             Action::Tab(n) => (n as usize) <= s.tabs.len() || n == 9,
             Action::FocusLeftPane => s.tabs.active().focus() == Side::Right,
@@ -251,7 +320,12 @@ impl Action {
         }
     }
 
+    /// Runs it, unless a dialog is waiting for an answer. A held key runs the file operations
+    /// once: a repeating ⌫ must not empty a folder.
     pub fn run(self, s: &mut State, tx: &mut Tx) {
+        if s.prompting() || (self.changes_files() && tx.key_repeat()) {
+            return;
+        }
         match self {
             Action::CommandPalette => {
                 if matches!(s.overlay, Overlay::Palette(_)) {
@@ -261,7 +335,21 @@ impl Action {
                 }
             }
             Action::Open => s.open_selected(tx),
+            Action::NewFolder => s.new_folder(),
+            Action::Rename => s.start_rename(tx),
+            Action::Duplicate => s.duplicate(),
+            Action::MoveToTrash => s.move_to_trash(),
+            Action::DeleteOutright => s.delete(),
+            Action::StopOperations => s.cancel_jobs(),
+            Action::Undo => s.revert(Direction::Undo, tx),
+            Action::Redo => s.revert(Direction::Redo, tx),
+            Action::Cut => s.copy_items(true, tx),
+            Action::Copy => s.copy_items(false, tx),
+            Action::Paste => s.paste(false, tx),
+            Action::MoveHere => s.paste(true, tx),
+            Action::SelectAll => s.pane_mut().listing.select_all(),
             Action::CopyPath => s.copy_path(tx),
+            Action::ToggleConfirmDelete => s.toggle_confirm_delete(),
             Action::ToggleHidden => s.toggle_hidden(tx),
             Action::SortByName => s.sort_by(Column::Name, tx),
             Action::SortByKind => s.sort_by(Column::Kind, tx),
@@ -297,20 +385,58 @@ impl Action {
         }
     }
 
+    /// Whether it starts an operation on files.
+    pub fn changes_files(self) -> bool {
+        matches!(
+            self,
+            Action::NewFolder
+                | Action::Rename
+                | Action::Duplicate
+                | Action::MoveToTrash
+                | Action::DeleteOutright
+                | Action::Undo
+                | Action::Redo
+                | Action::Cut
+                | Action::Paste
+                | Action::MoveHere
+        )
+    }
+
+    /// macOS puts these in the Edit menu itself; picking one sends its shortcut to the window,
+    /// which runs the action here (or the text field's own, when one is focused).
+    fn in_standard_menu(self) -> bool {
+        matches!(
+            self,
+            Action::Undo
+                | Action::Redo
+                | Action::Cut
+                | Action::Copy
+                | Action::Paste
+                | Action::SelectAll
+        )
+    }
+
     /// The action whose shortcut `k` is.
     pub fn for_key(k: &KeyEvent) -> Option<Action> {
-        Action::ALL
-            .iter()
-            .copied()
-            .find(|a| a.keys().iter().any(|keys| keys.matches(k)))
+        // Rune also matches a punctuation chord with Shift held, so ⇧⌘. is both its own chord and
+        // ⌘.: the chord that names Shift wins.
+        let pressed = |shifted: bool| {
+            Action::ALL.iter().copied().find(|a| {
+                a.keys()
+                    .iter()
+                    .any(|keys| keys.has(ChordMod::Shift) == shifted && keys.matches(k))
+            })
+        };
+        pressed(k.mods.shift).or_else(|| pressed(!k.mods.shift))
     }
 }
 
-/// The menu bar: one item per action, in its menu. Items are `keys_first`, so a focused text
+/// The menu bar: one item per action, in its menu, besides those macOS already has. Items are `keys_first`, so a focused text
 /// field and `on_key` see a shortcut before the menu does; picking an item runs the action.
 pub fn menu_items() -> Vec<MenuItem<State>> {
     Action::ALL
         .iter()
+        .filter(|action| !action.in_standard_menu())
         .map(|&action| {
             let mut item =
                 MenuItem::with_action(action.title(), move |s: &mut State, tx: &mut Tx| {

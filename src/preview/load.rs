@@ -1,7 +1,8 @@
 //! The background job behind one Preview Panel target. It runs off the UI thread (via
 //! `rune::Latest`) and touches the disk at most once per step: one `stat`, then at most one
-//! bounded read (text, image header, or PDF bytes). It checks the generation counter between
-//! steps and returns `None` as soon as a newer target has superseded it.
+//! bounded read (text or PDF bytes) or one header probe for image pixel dimensions. It checks
+//! the generation counter between steps and returns `None` as soon as a newer target has
+//! superseded it.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -11,14 +12,13 @@ use std::time::UNIX_EPOCH;
 
 use rune::{PageImage, PdfPreview};
 
+use super::dimensions;
 use super::kind::{self, Kind};
 
 /// Most bytes read for a text or Markdown preview.
 pub const MAX_TEXT_BYTES: usize = 128 * 1024;
 /// A NUL byte in this many leading bytes marks the file as binary (handled by QuickLook).
 pub const NUL_SCAN_BYTES: usize = 8 * 1024;
-/// Bytes read from an image's head for the dimension probe.
-pub const IMAGE_HEADER_BYTES: usize = 64 * 1024;
 /// Longer edge in pixels of a rasterized PDF page: ~300x400 pt at 2x.
 pub const PDF_PAGE_EDGE_PX: u32 = 800;
 
@@ -32,7 +32,7 @@ pub struct Meta {
     pub created: i64,
     /// Unix seconds; 0 when unknown.
     pub modified: i64,
-    /// Image pixel dimensions read from the header, when known.
+    /// Displayed pixel dimensions read from the header, when known.
     pub dimensions: Option<[u32; 2]>,
 }
 
@@ -121,19 +121,16 @@ pub fn load(path: &Path, generation: u64, counter: &AtomicU64) -> Option<Loaded>
         modified: unix_secs(md.modified()),
         dimensions: None,
     };
+    if kind == Kind::Image || (kind == Kind::Other && super::kind::is_image(path)) {
+        meta.dimensions = dimensions::probe(path);
+        if stale(generation, counter) {
+            return None;
+        }
+    }
 
     let body = match kind {
         Kind::Folder => LoadedBody::Empty,
-        Kind::Image => {
-            meta.dimensions = read_head(path, IMAGE_HEADER_BYTES)
-                .ok()
-                .and_then(|head| rune::probe_raster(&head, rune::ImageLimits::new()).ok())
-                .map(|info| info.upright_size.unwrap_or(info.encoded_size));
-            if stale(generation, counter) {
-                return None;
-            }
-            LoadedBody::Image
-        }
+        Kind::Image => LoadedBody::Image,
         Kind::Text | Kind::Markdown => {
             if stale(generation, counter) {
                 return None;
@@ -228,6 +225,56 @@ mod tests {
         dir
     }
 
+    fn fixture_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(format!("/tmp/rex-v03-preview-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A 4x3 RGB PNG.
+    const TINY_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 3,
+        8, 2, 0, 0, 0, 59, 150, 57, 145, 0, 0, 0, 16, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+        192, 0, 71, 12, 56, 57, 0, 245, 49, 11, 245, 53, 123, 251, 130, 0, 0, 0, 0, 73, 69, 78,
+        68, 174, 66, 96, 130,
+    ];
+
+    fn convert(png: &Path, dir: &Path, format: &str, ext: &str) -> PathBuf {
+        let out = dir.join(format!("tiny.{ext}"));
+        let status = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", format])
+            .arg(png)
+            .arg("--out")
+            .arg(&out)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run sips");
+        assert!(status.success(), "sips could not convert to {format}");
+        out
+    }
+
+    /// Inserts an EXIF APP1 segment with the given Orientation tag after JPEG SOI.
+    fn with_exif_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(jpeg.len() + 34);
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(&[0xff, 0xe1]);
+        out.extend_from_slice(&34u16.to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0");
+        out.extend_from_slice(b"II*\0");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x0112u16.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&orientation.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
     fn load_at(path: &Path) -> Loaded {
         let counter = Arc::new(AtomicU64::new(0));
         load(path, 0, &counter).expect("not stale")
@@ -282,6 +329,40 @@ mod tests {
         let counter = AtomicU64::new(2);
         assert!(load(&path, 1, &counter).is_none());
         assert!(load(&path, 2, &counter).is_some());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn image_dimensions_cover_png_jpeg_oriented_and_quicklook_formats() {
+        let dir = fixture_dir("dimensions");
+        let png = dir.join("tiny.png");
+        fs::write(&png, TINY_PNG).unwrap();
+        let loaded = load_at(&png);
+        assert_eq!(loaded.meta.dimensions, Some([4, 3]));
+        assert!(matches!(loaded.body, LoadedBody::Image));
+
+        let jpeg = convert(&png, &dir, "jpeg", "jpg");
+        let loaded = load_at(&jpeg);
+        assert_eq!(loaded.meta.dimensions, Some([4, 3]));
+        assert!(matches!(loaded.body, LoadedBody::Image));
+
+        // Rotated phone photo: EXIF orientation 6 reports displayed width x height.
+        let rotated = dir.join("rotated.jpg");
+        let bytes = with_exif_orientation(&fs::read(&jpeg).unwrap(), 6);
+        fs::write(&rotated, bytes).unwrap();
+        assert_eq!(load_at(&rotated).meta.dimensions, Some([3, 4]));
+
+        // HEIC, TIFF and AVIF go to QuickLook (`Other`) but still report dimensions.
+        for (format, ext) in [("heic", "heic"), ("tiff", "tiff"), ("avif", "avif")] {
+            let path = convert(&png, &dir, format, ext);
+            let loaded = load_at(&path);
+            assert_eq!(loaded.meta.dimensions, Some([4, 3]), "{format}");
+            assert!(matches!(loaded.body, LoadedBody::Native), "{format}");
+        }
+
+        let text = dir.join("notes.txt");
+        fs::write(&text, b"hello").unwrap();
+        assert_eq!(load_at(&text).meta.dimensions, None);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

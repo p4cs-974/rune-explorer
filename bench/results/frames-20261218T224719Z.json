@@ -1,0 +1,167 @@
+{
+  "schema_version": 1,
+  "benchmark": "frames",
+  "timestamp": "2026-12-18T22:47:19Z",
+  "command": [
+    "scripts/bench-frames.sh",
+    "/private/tmp/rex-frames-copy.VO59Ru/100k"
+  ],
+  "git": {
+    "head": "ac824e68e8b4aa94a67f9006d8fb92d3ed1fee4b",
+    "branch": "feat/v0.3",
+    "dirty": true,
+    "porcelain_count": 29
+  },
+  "build": {
+    "cargo_profile": "release",
+    "cargo_features": [
+      "bench"
+    ],
+    "cargo_features_inferred_from_path": true,
+    "cargo_toml_profile_release": {
+      "opt-level": 3,
+      "lto": "thin",
+      "codegen-units": 1,
+      "panic": "abort",
+      "build-override": {
+        "opt-level": 0
+      }
+    },
+    "cargo_toml_crate_features": {
+      "bench": [
+        "rune/frame-profile"
+      ]
+    },
+    "rune_dependency": {
+      "git": "https://github.com/anomalyco/rune",
+      "rev": "97bf84654829ef1f25c41700daa033b90bfc7c77",
+      "default_features": false,
+      "features": [
+        "full-runtime",
+        "metal-backend",
+        "virtual-list",
+        "desktop-shell",
+        "text-full",
+        "embedded-fonts",
+        "icons",
+        "uber-shaders",
+        "a11y-tree",
+        "accessibility",
+        "macos-standard-menus",
+        "retained-paint",
+        "partial-damage",
+        "cpu-boot",
+        "text-edit",
+        "json",
+        "png",
+        "jpeg",
+        "gif",
+        "webp",
+        "bmp",
+        "ico",
+        "pdf-preview",
+        "media",
+        "macos-media"
+      ]
+    },
+    "binary": "target/bench/release/rune-explorer",
+    "binary_bytes": 35382720,
+    "binary_sha256": "c1f9372be86d65b416f772282ff3a58e3fbea85ff6493c0fe92b9a0adabcfdd4",
+    "binary_mtime": "2026-12-18T22:33:39Z"
+  },
+  "machine": {
+    "model": "Mac16,8",
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 25769803776,
+    "memory_gib": 24.0,
+    "macos": {
+      "product_name": "macOS",
+      "version": "27.2.1",
+      "build": "26B131"
+    },
+    "displays": [
+      {
+        "name": "Color LCD",
+        "connection": "spdisplays_internal",
+        "resolution": "1800 x 1169",
+        "refresh_hz": 120.0,
+        "pixels": "3600 x 2338",
+        "main": true,
+        "online": true
+      },
+      {
+        "name": "LU28R55",
+        "connection": null,
+        "resolution": "2560 x 1440",
+        "refresh_hz": 60.0,
+        "pixels": "5120 x 2880",
+        "main": false,
+        "online": true
+      }
+    ]
+  },
+  "binary_command": [
+    "target/bench/release/rune-explorer",
+    "/private/tmp/rex-frames-copy.VO59Ru/100k",
+    "--window-script",
+    "/private/tmp/rex-frames-copy.VO59Ru/script.json"
+  ],
+  "settings": {
+    "fixture": "/private/tmp/rex-frames-copy.VO59Ru/100k",
+    "script": "/private/tmp/rex-frames-copy.VO59Ru/script.json",
+    "window_at": "100,100",
+    "launch": "normal (activating)",
+    "env": {
+      "RUNE_EXPLORER_BENCH": "1",
+      "RUNE_EXPLORER_WINDOW_AT": "100,100",
+      "RUNE_EXPLORER_WINDOW_SIZE": "960,620",
+      "RUNE_EXPLORER_BENCH_INACTIVE": null,
+      "RUNE_FRAME_LOG_PATH": null
+    }
+  },
+  "run": {
+    "app_exit_status": 143,
+    "rune_script_lines": [
+      "rune-script-window main",
+      "rune-script-done 12 12.001"
+    ]
+  },
+  "log": {
+    "file": "frames-20261218T224719Z.jsonl",
+    "bytes": 483954,
+    "sha256": "b5184c553804f12e6e01aa49b80c9cd72196eb33d70b2a7eeafac62772045a47",
+    "format": "JSON Lines, one live-window RUNE_FRAME_LOG frame object per line"
+  },
+  "summary": {
+    "format": "live-window",
+    "format_description": "live-window RUNE_FRAME_LOG (ns; live_log.rs)",
+    "frames": 642,
+    "interval_ms": {
+      "n": 641,
+      "p50": 8.334709,
+      "p95": 33.971084,
+      "p99": 100.078708,
+      "max": 2327.636375,
+      "over_120": 373,
+      "over_60": 124
+    },
+    "cpu_ms": {
+      "n": 642,
+      "p50": 0.277916,
+      "p95": 0.86275,
+      "p99": 5.521458,
+      "max": 15.505125,
+      "over_120": 1,
+      "over_60": 0
+    },
+    "total_ms": {
+      "n": 642,
+      "p50": 0.277959,
+      "p95": 0.866792,
+      "p99": 5.749375,
+      "max": 31.71575,
+      "over_120": 2,
+      "over_60": 1
+    }
+  }
+}

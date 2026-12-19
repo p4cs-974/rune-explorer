@@ -3,6 +3,7 @@
 //! the command palette on top while it is open.
 
 mod list;
+mod ops;
 
 use rune::tok::{self, Theme, radius, type_};
 use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, text};
@@ -71,10 +72,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.tabs.len() > 1 {
         root = root.child(tab_bar(s, t));
     }
-    root = root.child(body);
+    root = root.child(body).children(ops::strip(s, t, dark));
     match &s.overlay {
         Overlay::Palette(p) => root.child(palette::view(p, s, t, accent)),
-        _ => root,
+        _ => root.children(ops::prompt(s, t, dark)),
     }
 }
 
@@ -85,6 +86,8 @@ const PREVIEW_W: f32 = 320.0;
 /// press in a Pane focuses it.
 fn pane_panel(s: &State, pane: &Pane, focused: bool, t: Theme, accent: Color, dark: bool) -> El {
     let id = pane.id;
+    let dropping = s.ops.drop_over == Some((id, None));
+    let lit = focused || dropping;
     col()
         .key(pane.panel_key())
         .grow(1.0)
@@ -93,11 +96,13 @@ fn pane_panel(s: &State, pane: &Pane, focused: bool, t: Theme, accent: Color, da
         .h_full()
         .radius(radius::LG)
         .fill(t.card)
-        .border(if focused { 2.0 } else { 1.0 }, if focused { accent } else { t.card_border })
+        .border(if lit { 2.0 } else { 1.0 }, if lit { accent } else { t.card_border })
         .clip_rounded(radius::LG)
         // Rows and headers have their own presses (a row press focuses through `select_in`);
         // this one catches the rest of the panel.
         .on_press(move |s: &mut State, tx: &mut Tx| s.focus_pane(id, tx))
+        .on_drop_files(move |s: &mut State, files, _| s.drop_files(id, None, files))
+        .on_drop_hover(move |s: &mut State, over, _| s.hover_drop(id, None, over))
         .child(match pane.listing.load_state() {
             LoadState::Failed(err) => message(err, t),
             _ => list::view(s, pane, t, accent, dark),
@@ -149,13 +154,19 @@ fn titlebar(s: &State, t: Theme, inset: f32) -> El {
     let pane = s.pane();
     let count = match pane.listing.load_state() {
         LoadState::Loading => "Loading…".to_string(),
-        _ => pane.listing.len().to_string(),
+        _ => match pane.listing.selection_len() {
+            0 | 1 => pane.listing.len().to_string(),
+            some => format!("{some} of {}", pane.listing.len()),
+        },
     };
     let notice = s.notice.as_deref().map(|n| {
         text(n)
             .key("notice")
             .font(type_::BODY)
             .color(t.text_secondary)
+            .ml(8.0)
+            .shrink()
+            .help(n)
             .truncate()
     });
 

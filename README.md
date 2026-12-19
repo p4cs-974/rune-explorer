@@ -16,9 +16,9 @@ scripts/bundle.sh [--install]           # target/Rune Explorer.app, signed; --in
 
 **Keys** follow Finder. ⌘K opens the command palette: every command with its shortcut, fuzzy
 matched as you type, ↑/↓ and Return to run, Escape to close. In the list: ↑/↓, Home/End select;
-type a name's first letters to jump to it; Return, ⌘↓ or ⌘O opens; ⌘↑ goes to the enclosing
+type a name's first letters to jump to it; ⇧Return, ⌘↓ or ⌘O opens; ⌘↑ goes to the enclosing
 folder; ⌘[ / ⌘] (or ⌘← / ⌘→) go back and forward; ⇧⌘. shows hidden files; ⌥⌘C copies the
-selected item's path. ⇧⌘C/H/D/O/A/U and ⌥⌘L go to Computer, Home, Desktop, Documents,
+selected items' paths. ⇧⌘C/H/D/O/A/U and ⌥⌘L go to Computer, Home, Desktop, Documents,
 Applications, Utilities and Downloads. Double-click opens; files open in their default app, folders
 and symlinks to folders open in place.
 
@@ -31,6 +31,21 @@ lights up). Unsplitting keeps that Pane.
 **Preview Panel.** ⇧⌘P shows or hides a panel on the right with the focused Pane's selected item:
 images, PDF pages, text and code with highlighting, Markdown, audio and video are drawn by Rune;
 everything else goes through an embedded QuickLook view. Size, dates and kind show for all.
+
+**File operations.** ⌘C, ⌘X and ⌘V copy, cut and paste files, to and from Finder too; ⌥⌘V moves
+what ⌘C copied. ⌘D duplicates, ⇧⌘N makes a folder and opens its name, Return renames. ⌫ moves the
+selection to the Trash. **⌘⌫ deletes outright**, unlike in Finder, after a confirmation; its
+*Don't ask again* is undone by *Toggle Confirmation Before Deleting Immediately* in the palette.
+⌘Z and ⇧⌘Z undo and redo every operation since the app opened, except outright deletes; an item something
+else has changed since is left alone, and the title bar says so.
+
+Copies and moves run in the background, with a line each at the bottom of the window once they
+take more than a moment; ⌘. stops them all. When a name is already taken, only that operation
+waits: Return keeps both, R replaces (the old item goes to the Trash), S skips, M merges two
+folders, A applies the answer to the rest.
+
+⇧↑/⇧↓, ⇧-click, ⌘-click and ⌘A select several items. Drag them out to other apps, including
+their Open and Save windows; files dropped on a Pane, or on a folder in it, are copied there.
 
 **Path bar.** Click the path at the top (or press ⇧⌘G) to type a location: `~` and `..` work,
 Tab completes a folder name, Return goes there, Escape cancels. Clicking a folder in the path goes
@@ -50,9 +65,9 @@ over (see `docs/adr/0002-*`).
 
 **Finder Extension.** The bundled app embeds a Finder Sync extension (built and signed by
 `scripts/bundle.sh`) that adds *Open in Rune Explorer* for a single folder and *Reveal in Rune
-Explorer* for a file to Finder's right-click menu. It must be enabled once by hand: System
-Settings → General → Login Items & Extensions → Extensions → By App → Rune Explorer (its
-category reads File Providers), then turn on its Finder extension. Check it with
+Explorer* for a file to Finder's right-click menu. `--install` turns it on; System Settings →
+General → Login Items & Extensions → Extensions → By App → Rune Explorer (its category reads File
+Providers) turns it off and on again. Check it with
 `pluginkit -m -v -i br.com.p4cs.RuneExplorer.FinderExtension` (a leading `+` means enabled). It
 covers only the startup volume (`/`); external volumes under `/Volumes` are not covered.
 

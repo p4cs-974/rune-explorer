@@ -9,6 +9,7 @@
 //! after that debounced job lands in `poll`, and image/PDF pixels decode off-thread through a
 //! lazily created `ImageCache`.
 
+mod dimensions;
 mod kind;
 mod load;
 mod media;
@@ -123,6 +124,12 @@ impl Preview {
         self.target = target.map(Path::to_path_buf);
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.meta = None;
+        // Drop the native QuickLook view at once: QLPreviewView renders asynchronously and keeps
+        // drawing its last item until cleared, so leaving it up would show the old preview under
+        // the new item's metadata. No-op (no framework load) until QuickLook has been used.
+        if let Some(quicklook) = self.quicklook.as_mut() {
+            quicklook.clear();
+        }
         self.body = if self.target.is_some() {
             Body::Loading
         } else {
@@ -145,11 +152,22 @@ impl Preview {
             self.apply(loaded);
             changed = true;
         }
-        if let Body::Media(media) = &self.body
-            && media.failed()
-            && let Some(path) = self.target.clone()
+        let mut media_dimensions = None;
+        if let Body::Media(media) = &self.body {
+            if media.failed() {
+                if let Some(path) = self.target.clone() {
+                    self.show_quicklook(&path);
+                    changed = true;
+                }
+            } else if self.meta.as_ref().is_some_and(|m| m.dimensions.is_none()) {
+                media_dimensions = media.dimensions();
+            }
+        }
+        if let Some(dimensions) = media_dimensions
+            && let Some(meta) = &mut self.meta
+            && meta.dimensions.is_none()
         {
-            self.show_quicklook(&path);
+            meta.dimensions = Some(dimensions);
             changed = true;
         }
         // A pending image/PDF decode finishes off-thread and wakes us through the ImageCache
@@ -491,6 +509,93 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn fixture_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(format!("/tmp/rex-v03-preview-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn selection_change_clears_quicklook_until_next_item_lands() {
+        let dir = fixture_dir("quicklook-transition");
+        let heic = dir.join("photo.heic");
+        let docx = dir.join("report.docx");
+        fs::write(&heic, b"heic").unwrap();
+        fs::write(&docx, b"docx").unwrap();
+
+        let mut preview = Preview::default();
+        preview.show_quicklook(&heic);
+        assert!(matches!(preview.body, Body::QuickLook));
+        assert_eq!(
+            preview.quicklook.as_ref().unwrap().shown_path(),
+            Some(heic.as_path())
+        );
+
+        // Changing selection drops the QuickLook target before the debounced load lands, so
+        // the old preview cannot sit under the new item's metadata.
+        preview.follow(Some(&docx));
+        assert!(matches!(preview.body, Body::Loading));
+        assert_eq!(preview.quicklook.as_ref().unwrap().shown_path(), None);
+
+        // The new item reaches QuickLook only when its load is applied.
+        preview.apply(Loaded {
+            meta: Meta {
+                kind_text: "Word Document",
+                size: 4,
+                created: 0,
+                modified: 0,
+                dimensions: None,
+            },
+            body: LoadedBody::Native,
+        });
+        assert!(matches!(preview.body, Body::QuickLook));
+        assert_eq!(
+            preview.quicklook.as_ref().unwrap().shown_path(),
+            Some(docx.as_path())
+        );
+
+        preview.follow(None);
+        assert!(matches!(preview.body, Body::NoTarget));
+        assert_eq!(preview.quicklook.as_ref().unwrap().shown_path(), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A 4x3 RGB PNG.
+    const TINY_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 3,
+        8, 2, 0, 0, 0, 59, 150, 57, 145, 0, 0, 0, 16, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+        192, 0, 71, 12, 56, 57, 0, 245, 49, 11, 245, 53, 123, 251, 130, 0, 0, 0, 0, 73, 69, 78,
+        68, 174, 66, 96, 130,
+    ];
+
+    #[test]
+    fn dimensions_row_shows_only_when_dimensions_are_known() {
+        let dir = fixture_dir("dimensions-row");
+        fs::write(dir.join("notes.txt"), b"plain text body\n").unwrap();
+        fs::write(dir.join("tiny.png"), TINY_PNG).unwrap();
+        let mut rt = crate::app::test_runtime(dir.clone());
+        rt.update(|s: &mut State, _: &mut Tx| {
+            s.prefs.preview = true;
+            s.select("notes.txt");
+        });
+        rt.frame(1.0 / 60.0);
+        wait_for(&mut rt, "txt body", |rt| {
+            elements_contain(rt, "plain text body")
+        });
+        assert!(!elements_contain(&rt, "Dimensions"));
+
+        rt.update(|s: &mut State, _: &mut Tx| {
+            s.select("tiny.png");
+        });
+        rt.frame(1.0 / 60.0);
+        wait_for(&mut rt, "image dimensions row", |rt| {
+            elements_contain(rt, "4 × 3")
+        });
+        assert!(elements_contain(&rt, "Dimensions"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

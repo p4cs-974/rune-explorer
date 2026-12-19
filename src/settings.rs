@@ -1,5 +1,5 @@
-//! Global settings that outlive a launch: hidden files, sort, column widths and whether the
-//! Preview Panel shows. They apply to
+//! Global settings that outlive a launch: hidden files, sort, column widths, whether the
+//! Preview Panel shows and whether deleting outright asks first. They apply to
 //! every folder, never per folder. Stored with Rune's prefs (`prefs.json` under
 //! `~/Library/Application Support/<bundle id>/`; `RUNE_PREFS_DIR` moves it for tests).
 
@@ -60,6 +60,8 @@ pub struct Saved {
     pub sort: Sort,
     pub widths: Widths,
     pub preview: bool,
+    /// Deleting outright (⌘⌫) asks first.
+    pub confirm_delete: bool,
 }
 
 impl Default for Saved {
@@ -69,6 +71,7 @@ impl Default for Saved {
             sort: Sort::default(),
             widths: Widths::default(),
             preview: false,
+            confirm_delete: true,
         }
     }
 }
@@ -81,6 +84,7 @@ const HIDDEN: &str = "show_hidden";
 const SORT: &str = "sort";
 const WIDTHS: &str = "column_widths";
 const PREVIEW: &str = "preview_panel";
+const CONFIRM_DELETE: &str = "confirm_delete";
 
 impl Settings {
     pub fn open() -> Settings {
@@ -125,6 +129,7 @@ impl Settings {
             sort,
             widths,
             preview: self.prefs.get(PREVIEW).unwrap_or(d.preview),
+            confirm_delete: self.prefs.get(CONFIRM_DELETE).unwrap_or(d.confirm_delete),
         }
     }
 
@@ -148,6 +153,9 @@ impl Settings {
             }
             if before.preview != now.preview {
                 self.prefs.set(PREVIEW, &now.preview)?;
+            }
+            if before.confirm_delete != now.confirm_delete {
+                self.prefs.set(CONFIRM_DELETE, &now.confirm_delete)?;
             }
             Ok::<(), rune::prefs::PrefsError>(())
         })();
@@ -197,6 +205,7 @@ mod tests {
             },
             widths: Widths::default().with(Column::Kind, 5000.0),
             preview: true,
+            confirm_delete: false,
         };
         s.save(&now);
         let reopened = Settings {

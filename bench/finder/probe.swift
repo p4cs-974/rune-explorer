@@ -13,6 +13,7 @@
 //   probe open     <finder|rune> <dir> <expected-count> <names-file>
 //   probe relaunch-finder <dir> <expected-count> <names-file>
 //   probe input    <finder|rune> <dir> <expected-count> <arrows|scroll-phased|scroll-phaseless|scroll-phaseless-continuous>
+//   probe copy     <finder|rune> <dir> <expected-count> <sources-file>
 //   probe prepare-finder <dir> <expected-count>
 // Every measured run checks the window is 960x620 at (100,100); otherwise it prints the run with
 // "aborted" set and exits 3.
@@ -535,6 +536,58 @@ case "open":
     out.merge(log.visible(after: t0)) { a, _ in a }
     out["finder_pid"] = finderPid().map(Int.init) ?? -1
     finish(app, out, frame: pid().flatMap { window(of: $0, titled: title) }.map(frame))
+
+case "copy":
+    // The window shows <dir>. The sources (one path per line) go on the clipboard as file URLs, as
+    // a Copy in either app leaves them, then Cmd+V pastes; timed from posting it until every item
+    // is on disk with its source's size and modification time (which both apps set last). The
+    // user's clipboard is put back afterwards.
+    let app = App(rawValue: args[2])!, dir = args[3], expected = Int(args[4])!
+    let sources = try! String(contentsOfFile: args[5], encoding: .utf8).split(separator: "\n").map { URL(fileURLWithPath: String($0)) }
+    var items: [(String, stat)] = []
+    for source in sources {
+        let base = source.deletingLastPathComponent().path + "/"
+        var s = stat()
+        guard lstat(source.path, &s) == 0 else { fail("no source \(source.path)") }
+        items.append((source.lastPathComponent, s))
+        for case let inside as String in FileManager.default.enumerator(atPath: source.path) ?? .init() {
+            let path = source.path + "/" + inside
+            lstat(path, &s)
+            items.append((String(path.dropFirst(base.count)), s))
+        }
+    }
+    let (pid, w) = show(app, dir, names: [], expected: expected)
+    activate(pid, w)
+    let board = NSPasteboard.general
+    let saved = (board.pasteboardItems ?? []).map { item in
+        let copy = NSPasteboardItem()
+        for type in item.types { if let data = item.data(forType: type) { copy.setData(data, forType: type) } }
+        return copy
+    }
+    board.clearContents()
+    board.writeObjects(sources as [NSURL])
+    spin(300)
+    let t0 = now()
+    key(9, cmd: true) // V
+    var out: [String: Any] = ["items": items.count, "pid": Int(pid)]
+    var placed = 0
+    while placed < items.count, since(t0) < 120_000 {
+        let (name, source) = items[placed]
+        var s = stat()
+        let there = lstat(dir + "/" + name, &s) == 0
+        let whole = s.st_mode & S_IFMT == S_IFDIR || (s.st_size == source.st_size && s.st_mtimespec.tv_sec == source.st_mtimespec.tv_sec)
+        if there && whole {
+            placed += 1
+            if out["first_item_ms"] == nil { out["first_item_ms"] = since(t0) }
+        } else {
+            spin(1)
+        }
+    }
+    if placed == items.count { out["done_ms"] = since(t0) } else { out["timeout"] = true; out["placed"] = placed }
+    board.clearContents()
+    board.writeObjects(saved)
+    spin(1500)
+    finish(app, out, frame: frame(w))
 
 case "prepare-finder":
     // Opens <dir> in Finder, moves the window to the shared frame and closes it, so Finder

@@ -1,0 +1,17 @@
+case,app,fixture,cache,index,first,valid,window_ms,visible_ms,first_ms,loaded_ms,first_item_ms,done_ms,worst_poll_ms,polls,aborted,t_offset_s
+copy-files-10k-same,finder,copy,warm,0,True,True,,,,,41815.91370833333,67821.09475,,,,19.573
+copy-files-10k-same,rune,copy,warm,0,True,True,,,,,8963.16575,9955.969333333334,,,,91.708
+copy-files-10k-same,rune,copy,warm,1,False,True,,,,,8179.483291666667,9117.217875,,,,106.026
+copy-files-10k-same,finder,copy,warm,1,False,True,,,,,17381.677375,43677.959416666665,,,,119.405
+copy-files-10k-same,finder,copy,warm,2,False,True,,,,,42442.88420833334,68445.011875,,,,167.483
+copy-files-10k-same,rune,copy,warm,2,False,True,,,,,8679.693083333334,9654.303041666666,,,,240.461
+copy-files-10k-same,rune,copy,warm,3,False,True,,,,,8089.3595,9036.520791666666,,,,254.472
+copy-files-10k-same,finder,copy,warm,3,False,True,,,,,17381.476916666667,43796.866875,,,,267.856
+copy-files-10k-volume,finder,copy,warm,0,True,True,,,,,64530.733583333335,98584.06829166667,,,,316.054
+copy-files-10k-volume,rune,copy,warm,0,True,True,,,,,8210.630208333332,10022.977,,,,419.16
+copy-files-10k-volume,rune,copy,warm,1,False,True,,,,,8354.450291666666,10192.567666666666,,,,433.56
+copy-files-10k-volume,finder,copy,warm,1,False,True,,,,,42923.79558333333,77008.20291666668,,,,448.175
+copy-files-10k-volume,finder,copy,warm,2,False,True,,,,,42892.460375,76885.66670833333,,,,529.816
+copy-files-10k-volume,rune,copy,warm,2,False,True,,,,,8188.30975,10312.610333333334,,,,611.232
+copy-files-10k-volume,rune,copy,warm,3,False,True,,,,,8220.326083333333,10083.181625,,,,626.0
+copy-files-10k-volume,finder,copy,warm,3,False,True,,,,,42922.303166666665,76929.14054166667,,,,640.463
