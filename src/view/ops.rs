@@ -3,7 +3,7 @@
 
 use rune::tok::{Theme, radius, type_};
 use rune::{Color, El, Key, KeyEvent, Tx, col, el, row, text};
-use rune_kit_core::{Button, ButtonVariant, Checkbox, Kit, Progress};
+use rune_kit_core::{Button, ButtonSkin, ButtonVariant, Checkbox, Kit, Progress};
 
 use crate::app::{State, folder_title};
 use crate::file_ops::ConfirmDelete;
@@ -125,7 +125,12 @@ fn confirm_delete(confirm: &ConfirmDelete, t: Theme, dark: bool) -> El {
         )
         .child(
             Button::new("Delete")
-                .variant(ButtonVariant::Danger)
+                // The kit's danger variant only reddens the label.
+                .skin(
+                    ButtonSkin::for_variant(&kit, ButtonVariant::Neutral)
+                        .fill(Color::srgb(0xd92d20))
+                        .ink(Color::WHITE),
+                )
                 .on_press(|s: &mut State, tx: &mut Tx| s.answer_delete(true, tx))
                 .build(&kit)
                 .key("delete-confirm")
