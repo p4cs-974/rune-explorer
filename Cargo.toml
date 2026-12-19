@@ -56,6 +56,10 @@ grep-searcher = "0.1.18"
 regex = "1"
 # A name typed as "é" must find both spellings a disk can hold (composed and decomposed).
 unicode-normalization = "0.1"
+# Archive operations (v0.5): ZIP read/write with only Stored and DEFLATE, no encryption or other
+# codecs. flate2's pure-Rust miniz_oxide backend supplies the compressor zip calls into.
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 
 [profile.release]
 opt-level = 3
