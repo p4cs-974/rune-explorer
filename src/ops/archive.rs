@@ -1,49 +1,37 @@
-//! Archive operations: make a ZIP from files and folders, and safely expand a ZIP into a fresh
-//! folder.
+//! ZIP archives: making one from files and folders, and extracting one where nothing in it can
+//! reach outside or over anything.
 //!
-//! Both functions work through the same rules:
-//! - Nothing existing is ever overwritten. Work happens in a hidden staging item beside the
-//!   destination (`into`), and only a complete result is moved to a fresh, unique name with
-//!   `rename_new` (retrying the next name if something took it). On error or cancel the staging
-//!   item is removed and `ErrorKind::Interrupted` is returned for a cancel.
+//! Both work in a hidden staging item in `into` and move only a complete result to a free name
+//! (`rename_new`, trying the next name if something took it). An error or a cancel removes the
+//! staging item.
 //!
-//! `compress`:
-//! - Writes `into/<name>.zip` (then `<name> 2.zip`, …); one item gives its stem (`a.txt` →
-//!   `a.zip`, folder `docs` → `docs.zip`), several items give `Archive.zip`.
-//! - Files are DEFLATE-compressed with 0644 mode bits and folders stored with 0755 bits;
-//!   source permissions, owners and timestamps aren’t copied into the archive.
-//! - Folders are walked without following symlinks. Symlinks and special files nested inside a
-//!   folder are skipped; a top-level item that is a symlink or special file is an error, as is
-//!   putting a folder inside itself.
+//! `compress` writes `<name>.zip`, or `Archive.zip` for several items. Names, dates and whether a
+//! file is executable are kept; owners and extended attributes are not. Links and special files
+//! inside a folder are left out, and named in the result.
 //!
-//! `extract`:
-//! - Creates a fresh unique folder named after the archive inside `into` (then `name 2`, …) and
-//!   puts the archive’s entries inside it. Returns that folder.
-//! - Refuses unsafe or ambiguous entries before writing anything: absolute paths, `..` or `.`
-//!   components, empty components, backslashes, NULs, overlong names or deep paths, duplicate
-//!   names (case-insensitively), a file used as a folder, symlinks, special files (FIFO, socket,
-//!   device and any other Unix type), directory entries with data, encrypted entries, and
-//!   compression methods other than Stored and DEFLATE.
-//! - Refuses unreasonable expansion: more than 100,000 entries, an entry over 4 GiB, a total
-//!   over 8 GiB, a single entry over 200× its compressed size once it is over 1 MiB, or a total
-//!   over 200× the archive’s size once it is over 64 MiB. Limits are checked against declared
-//!   sizes first and again against bytes actually written, so a lying header can’t get past them.
-//! - Writes only regular files (with `create_new`, never through an existing path) and folders
-//!   inside the staging folder, never applies archive mode bits, and validates CRCs through the
-//!   ZIP reader as each entry is read.
+//! `extract` puts a lone item in `into` under its own name, and several in a folder named after
+//! the archive. It looks at every entry before writing any and refuses the whole archive for: an
+//! absolute path, `..`, `.`, an empty part, a backslash or NUL; a name there twice (letter case
+//! aside) or a file used as a folder; a link or special file; encryption or a compression method
+//! other than Stored and DEFLATE; or more than `MAX_ENTRIES`, the free space, or 200 times its
+//! own size past the first GiB. What an entry really holds is checked again as it is written.
+//! The archive's quarantine goes to all that came out of it, so Gatekeeper still asks about a
+//! downloaded app.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions, read_dir};
 use std::io::{self, Read, Seek, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
-use super::fs;
+use super::fs::{self, CopyProgress};
 use super::names;
 
 /// Bytes moved at a time while reading or writing entries; cancel is checked between chunks.
@@ -56,16 +44,9 @@ const MAX_DEPTH: usize = 128;
 const MAX_NAME_BYTES: usize = 4096;
 /// Longest single path component, in bytes (the usual filesystem limit).
 const MAX_COMPONENT_BYTES: usize = 255;
-/// Largest single extracted file.
-const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Largest total extracted size.
-const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-/// Files above the floor may not expand more than this many times their compressed size.
-const MAX_EXPANSION_RATIO: u64 = 200;
-/// Small files are exempt from the per-entry ratio so tiny, very compressible files still work.
-const EXPANSION_ENTRY_FLOOR: u64 = 1024 * 1024;
-/// Archives are exempt from the total ratio up to this size for the same reason.
-const EXPANSION_TOTAL_FLOOR: u64 = 64 * 1024 * 1024;
+/// An archive may expand to this, or to `MAX_EXPANSION` times its own size if that is more.
+const FREE_EXPANSION: u64 = 1024 * 1024 * 1024;
+const MAX_EXPANSION: u64 = 200;
 /// How many free names to try before giving up.
 const NAME_TRIES: u32 = 10_000;
 /// How many staging names to try before giving up.
@@ -85,8 +66,8 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
-    if cancel.load(Ordering::Relaxed) {
+fn check_cancel(job: &dyn CopyProgress) -> io::Result<()> {
+    if job.cancelled() {
         Err(cancelled())
     } else {
         Ok(())
@@ -124,14 +105,6 @@ fn zip_candidate(base: &str, n: u32) -> String {
         format!("{base}.zip")
     } else {
         format!("{base} {n}.zip")
-    }
-}
-
-fn folder_candidate(base: &str, n: u32) -> String {
-    if n == 1 {
-        base.to_string()
-    } else {
-        format!("{base} {n}")
     }
 }
 
@@ -182,10 +155,13 @@ struct TopItem {
     is_dir: bool,
 }
 
-/// Adds `items` to a new ZIP in folder `into` and returns its path. See the module docs for
-/// naming, limits and safety rules.
-pub fn compress(items: &[PathBuf], into: &Path, cancel: &AtomicBool) -> io::Result<PathBuf> {
-    check_cancel(cancel)?;
+/// Adds `items` to a new ZIP in folder `into` and returns its path and what was left out.
+pub fn compress(
+    items: &[PathBuf],
+    into: &Path,
+    job: &mut dyn CopyProgress,
+) -> io::Result<(PathBuf, Vec<PathBuf>)> {
+    check_cancel(job)?;
     let plan = plan_items(items)?;
     if !is_folder(into)? {
         return Err(invalid("The place to save the archive isn’t a folder."));
@@ -197,8 +173,10 @@ pub fn compress(items: &[PathBuf], into: &Path, cancel: &AtomicBool) -> io::Resu
     }
     let base = archive_base(&plan);
     let (staged, file) = create_staged_file(into)?;
-    let result = write_archive(file, &plan, cancel)
-        .and_then(|()| rename_fresh(&staged, into, |n| zip_candidate(&base, n)));
+    let result = write_archive(file, &plan, job).and_then(|left_out| {
+        let path = rename_fresh(&staged, into, |n| zip_candidate(&base, n))?;
+        Ok((path, left_out))
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(&staged);
     }
@@ -286,34 +264,73 @@ fn create_staged_file(into: &Path) -> io::Result<(PathBuf, File)> {
     ))
 }
 
-fn file_options(len: u64) -> SimpleFileOptions {
-    SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .unix_permissions(0o644)
-        .large_file(len > u64::from(u32::MAX))
+fn options(meta: &std::fs::Metadata) -> SimpleFileOptions {
+    let (method, mode) = match meta {
+        _ if meta.is_dir() => (CompressionMethod::Stored, 0o755),
+        _ if meta.mode() & 0o100 != 0 => (CompressionMethod::Deflated, 0o755),
+        _ => (CompressionMethod::Deflated, 0o644),
+    };
+    let options = SimpleFileOptions::default()
+        .compression_method(method)
+        .unix_permissions(mode)
+        .large_file(meta.len() > u64::from(u32::MAX));
+    match zip_date(meta.mtime()) {
+        Some(date) => options.last_modified_time(date),
+        None => options,
+    }
 }
 
-fn dir_options() -> SimpleFileOptions {
-    SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(0o755)
+/// A ZIP holds dates as local time, from 1980 on and to two seconds.
+fn zip_date(unix: i64) -> Option<DateTime> {
+    // SAFETY: an all-zero `tm` is valid, and both pointers are live for the call.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&unix, &mut tm);
+        tm
+    };
+    let part = |n: i32| u8::try_from(n).ok();
+    let year = u16::try_from(tm.tm_year + 1900).ok()?;
+    let (month, day) = (part(tm.tm_mon + 1)?, part(tm.tm_mday)?);
+    let (hour, minute, second) = (part(tm.tm_hour)?, part(tm.tm_min)?, part(tm.tm_sec)?);
+    DateTime::from_date_and_time(year, month, day, hour, minute, second).ok()
 }
 
-fn write_archive(file: File, plan: &[TopItem], cancel: &AtomicBool) -> io::Result<()> {
+fn unix_date(date: DateTime) -> Option<SystemTime> {
+    // SAFETY: as in `zip_date`.
+    let unix = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        tm.tm_year = i32::from(date.year()) - 1900;
+        tm.tm_mon = i32::from(date.month()) - 1;
+        tm.tm_mday = date.day().into();
+        tm.tm_hour = date.hour().into();
+        tm.tm_min = date.minute().into();
+        tm.tm_sec = date.second().into();
+        tm.tm_isdst = -1;
+        libc::mktime(&mut tm)
+    };
+    Some(UNIX_EPOCH + Duration::from_secs(u64::try_from(unix).ok()?))
+}
+
+fn write_archive(
+    file: File,
+    plan: &[TopItem],
+    job: &mut dyn CopyProgress,
+) -> io::Result<Vec<PathBuf>> {
+    let mut left_out = Vec::new();
     let mut zip = ZipWriter::new(file);
     let mut buf = [0u8; CHUNK];
     for top in plan {
-        check_cancel(cancel)?;
+        check_cancel(job)?;
         if top.is_dir {
             let mut folders = VecDeque::from([(top.path.clone(), top.name.clone())]);
             while let Some((folder, rel)) = folders.pop_front() {
-                check_cancel(cancel)?;
-                zip.add_directory(rel.clone(), dir_options())
+                check_cancel(job)?;
+                zip.add_directory(rel.clone(), options(&std::fs::metadata(&folder)?))
                     .map_err(zip_io)?;
                 let mut children: Vec<_> = read_dir(&folder)?.collect::<io::Result<_>>()?;
                 children.sort_by_key(|entry| entry.file_name());
                 for child in children {
-                    check_cancel(cancel)?;
+                    check_cancel(job)?;
                     let path = child.path();
                     let name = archive_leaf(&child.file_name())?;
                     let rel_child = format!("{rel}/{name}");
@@ -321,39 +338,41 @@ fn write_archive(file: File, plan: &[TopItem], cancel: &AtomicBool) -> io::Resul
                     if meta.is_dir() {
                         folders.push_back((path, rel_child));
                     } else if meta.is_file() {
-                        add_file(&mut zip, &path, &rel_child, cancel, &mut buf)?;
+                        add_file(&mut zip, &path, &rel_child, job, &mut buf)?;
+                    } else {
+                        left_out.push(path);
                     }
-                    // Symlinks and special files nested in a folder are left out, never followed.
                 }
             }
         } else {
-            add_file(&mut zip, &top.path, &top.name, cancel, &mut buf)?;
+            add_file(&mut zip, &top.path, &top.name, job, &mut buf)?;
         }
     }
-    let file = zip.finish().map_err(zip_io)?;
-    drop(file);
-    Ok(())
+    zip.finish().map_err(zip_io)?;
+    Ok(left_out)
 }
 
 fn add_file(
     zip: &mut ZipWriter<File>,
     path: &Path,
     rel: &str,
-    cancel: &AtomicBool,
+    job: &mut dyn CopyProgress,
     buf: &mut [u8],
 ) -> io::Result<()> {
-    check_cancel(cancel)?;
+    check_cancel(job)?;
     let mut input = open_regular(path)?;
-    let len = input.metadata()?.len();
-    zip.start_file(rel, file_options(len)).map_err(zip_io)?;
+    let options = options(&input.metadata()?);
+    zip.start_file(rel, options).map_err(zip_io)?;
     loop {
-        check_cancel(cancel)?;
+        check_cancel(job)?;
         let n = input.read(buf)?;
         if n == 0 {
             break;
         }
         zip.write_all(&buf[..n])?;
+        job.bytes(n as u64);
     }
+    job.item();
     Ok(())
 }
 
@@ -362,9 +381,12 @@ fn add_file(
 /// One validated archive entry. Everything is checked in a first pass over all entries so a
 /// hostile archive is refused before anything is written, then the second pass extracts it.
 struct Entry {
+    at: usize,
     components: Vec<String>,
     is_dir: bool,
     size: u64,
+    executable: bool,
+    modified: Option<SystemTime>,
 }
 
 struct ParsedName {
@@ -419,10 +441,9 @@ fn rel_path(components: &[String]) -> PathBuf {
     path
 }
 
-/// Expands ZIP file `item` into a new, uniquely named folder inside `into` and returns that
-/// folder. See the module docs for what is refused and how limits and cleanup work.
-pub fn extract(item: &Path, into: &Path, cancel: &AtomicBool) -> io::Result<PathBuf> {
-    check_cancel(cancel)?;
+/// Extracts ZIP file `item` into folder `into` and returns what it put there.
+pub fn extract(item: &Path, into: &Path, job: &mut dyn CopyProgress) -> io::Result<PathBuf> {
+    check_cancel(job)?;
     let meta = std::fs::symlink_metadata(item)?;
     if !meta.file_type().is_file() {
         return Err(invalid("Only a ZIP file can be extracted."));
@@ -430,14 +451,85 @@ pub fn extract(item: &Path, into: &Path, cancel: &AtomicBool) -> io::Result<Path
     if !is_folder(into)? {
         return Err(invalid("The place to extract into isn’t a folder."));
     }
-    let base = archive_folder_name(item);
     let staged = create_staging_dir(into)?;
-    let result = extract_into(&staged, item, cancel)
-        .and_then(|()| rename_fresh(&staged, into, |n| folder_candidate(&base, n)));
-    if result.is_err() {
+    let result = extract_into(&staged, item, into, job).and_then(|()| {
+        if let Some(mark) = quarantine(item)? {
+            set_quarantine(&staged, &mark)?;
+        }
+        let mut made = read_dir(&staged)?.collect::<io::Result<Vec<_>>>()?;
+        let (from, name, is_dir) = match (made.pop(), made.is_empty()) {
+            (Some(one), true) => {
+                let name = one.file_name().to_string_lossy().into_owned();
+                (one.path(), name, one.file_type()?.is_dir())
+            }
+            _ => (staged.clone(), archive_folder_name(item), true),
+        };
+        rename_fresh(&from, into, |n| match n {
+            1 => name.clone(),
+            n => names::keep_both_name(&name, is_dir, n),
+        })
+    });
+    if staged.exists() {
         let _ = fs::remove_all(&staged);
     }
     result
+}
+
+const QUARANTINE: &std::ffi::CStr = c"com.apple.quarantine";
+
+fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
+    Ok(std::ffi::CString::new(path.as_os_str().as_bytes())?)
+}
+
+/// The mark macOS leaves on a downloaded file.
+fn quarantine(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let (path, mut mark) = (c_path(path)?, vec![0u8; 1024]);
+    // SAFETY: both strings are NUL-terminated and the buffer is as long as it says.
+    let len = unsafe {
+        let (name, to) = (QUARANTINE.as_ptr(), mark.as_mut_ptr().cast());
+        libc::getxattr(path.as_ptr(), name, to, mark.len(), 0, 0)
+    };
+    if let Ok(len) = usize::try_from(len) {
+        mark.truncate(len);
+        return Ok(Some(mark));
+    }
+    match io::Error::last_os_error() {
+        err if matches!(err.raw_os_error(), Some(libc::ENOATTR | libc::ENOTSUP)) => Ok(None),
+        err => Err(err),
+    }
+}
+
+/// Marks `path` and everything below it.
+fn set_quarantine(path: &Path, mark: &[u8]) -> io::Result<()> {
+    let raw = c_path(path)?;
+    // SAFETY: both strings are NUL-terminated and `mark` is as long as it says.
+    let failed = unsafe {
+        let name = QUARANTINE.as_ptr();
+        libc::setxattr(raw.as_ptr(), name, mark.as_ptr().cast(), mark.len(), 0, 0) != 0
+    };
+    if failed {
+        return Err(io::Error::last_os_error());
+    }
+    if fs::is_dir(path) {
+        for child in read_dir(path)? {
+            set_quarantine(&child?.path(), mark)?;
+        }
+    }
+    Ok(())
+}
+
+/// Bytes the user can still write on the volume of `folder`.
+fn free_space(folder: &Path) -> io::Result<u64> {
+    let folder = c_path(folder)?;
+    // SAFETY: an all-zero `statfs` is valid, and both pointers are live for the call.
+    let stat = unsafe {
+        let mut stat: libc::statfs = std::mem::zeroed();
+        if libc::statfs(folder.as_ptr(), &mut stat) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        stat
+    };
+    Ok(stat.f_bavail.saturating_mul(u64::from(stat.f_bsize)))
 }
 
 fn archive_folder_name(item: &Path) -> String {
@@ -475,7 +567,12 @@ fn create_staging_dir(into: &Path) -> io::Result<PathBuf> {
     ))
 }
 
-fn extract_into(stage: &Path, item: &Path, cancel: &AtomicBool) -> io::Result<()> {
+fn extract_into(
+    stage: &Path,
+    item: &Path,
+    into: &Path,
+    job: &mut dyn CopyProgress,
+) -> io::Result<()> {
     let file = open_regular(item)?;
     let archive_len = file.metadata()?.len();
     let mut archive = ZipArchive::new(file).map_err(zip_io)?;
@@ -485,22 +582,32 @@ fn extract_into(stage: &Path, item: &Path, cancel: &AtomicBool) -> io::Result<()
             "This archive has more than {MAX_ENTRIES} items, which is too many."
         )));
     }
-    let entries = validate_entries(&mut archive, archive_len, cancel)?;
-    extract_entries(&mut archive, &entries, stage, cancel)
+    let entries = validate_entries(&mut archive, archive_len, job)?;
+    if entries.iter().map(|e| e.size).sum::<u64>() > free_space(into)? {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "There isn’t enough free space for what it holds.",
+        ));
+    }
+    extract_entries(&mut archive, &entries, stage, job)
 }
 
 fn validate_entries<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     archive_len: u64,
-    cancel: &AtomicBool,
+    job: &mut dyn CopyProgress,
 ) -> io::Result<Vec<Entry>> {
     let count = archive.len();
     let mut entries = Vec::with_capacity(count);
     let mut total_declared = 0u64;
     for i in 0..count {
-        check_cancel(cancel)?;
+        check_cancel(job)?;
         let entry = archive.by_index(i).map_err(zip_io)?;
-        let name = entry.name().map_err(zip_io)?.into_owned();
+        // Finder writes UTF-8 without the flag that says so.
+        let name = match std::str::from_utf8(entry.name_raw()) {
+            Ok(name) => name.to_string(),
+            Err(_) => entry.name().map_err(zip_io)?.into_owned(),
+        };
         let parsed = parse_entry_name(&name)?;
         let unix_mode = entry.unix_mode().map(|mode| mode & (libc::S_IFMT as u32));
         if entry.is_symlink() || unix_mode == Some(libc::S_IFLNK as u32) {
@@ -551,33 +658,22 @@ fn validate_entries<R: Read + Seek>(
                 )));
             }
         } else {
-            if size > MAX_ENTRY_BYTES {
-                return Err(bad(format!(
-                    "“{name}” is larger than Rune will extract from an archive."
-                )));
-            }
-            let allowed = EXPANSION_ENTRY_FLOOR
-                .max(entry.compressed_size().saturating_mul(MAX_EXPANSION_RATIO));
-            if size > allowed {
-                return Err(bad(format!(
-                    "“{name}” expands far beyond its compressed size, so Rune won’t extract it."
-                )));
-            }
-            total_declared = total_declared
-                .checked_add(size)
-                .ok_or_else(|| bad("This archive expands to more data than Rune allows."))?;
-            if total_declared > MAX_TOTAL_BYTES {
-                return Err(bad("This archive expands to more data than Rune allows."));
-            }
+            total_declared = total_declared.saturating_add(size);
+        }
+        // Finder keeps what a ZIP has no place for in a second tree, of no use here.
+        if parsed.components[0] == "__MACOSX" {
+            continue;
         }
         entries.push(Entry {
             components: parsed.components,
             is_dir: parsed.is_dir,
             size,
+            at: i,
+            executable: entry.unix_mode().is_some_and(|mode| mode & 0o100 != 0),
+            modified: entry.last_modified().and_then(unix_date),
         });
     }
-    let total_allowed = EXPANSION_TOTAL_FLOOR.max(archive_len.saturating_mul(MAX_EXPANSION_RATIO));
-    if total_declared > total_allowed {
+    if total_declared > FREE_EXPANSION.max(archive_len.saturating_mul(MAX_EXPANSION)) {
         return Err(bad(
             "This archive expands far beyond its compressed size, so Rune won’t extract it.",
         ));
@@ -620,13 +716,12 @@ fn extract_entries<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     entries: &[Entry],
     stage: &Path,
-    cancel: &AtomicBool,
+    job: &mut dyn CopyProgress,
 ) -> io::Result<()> {
-    let mut remaining = MAX_TOTAL_BYTES;
     let mut buf = vec![0u8; CHUNK];
-    for (i, entry) in entries.iter().enumerate() {
-        check_cancel(cancel)?;
-        let mut entry_file = archive.by_index(i).map_err(zip_io)?;
+    for entry in entries {
+        check_cancel(job)?;
+        let mut entry_file = archive.by_index(entry.at).map_err(zip_io)?;
         let relative = rel_path(&entry.components);
         let dest = stage.join(&relative);
         if entry.is_dir {
@@ -648,15 +743,17 @@ fn extract_entries<R: Read + Seek>(
                     err
                 }
             })?;
-        copy_entry(
-            &mut entry_file,
-            &mut output,
-            cancel,
-            entry.size,
-            &mut remaining,
-            &mut buf,
-        )?;
-        output.flush()?;
+        copy_entry(&mut entry_file, &mut output, job, entry.size, &mut buf)?;
+        if entry.executable {
+            // The archive's other mode bits (setuid among them) stay behind.
+            let mode = output.metadata()?.mode();
+            let mode = mode | (mode & 0o444) >> 2;
+            output.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+        }
+        if let Some(modified) = entry.modified {
+            output.set_modified(modified)?;
+        }
+        job.item();
     }
     Ok(())
 }
@@ -690,37 +787,30 @@ fn create_parents(stage: &Path, components: &[String]) -> io::Result<()> {
 }
 
 /// Copies one entry to `writer` in chunks, checking cancel before each chunk, refusing more
-/// bytes than `expected` or more than `remaining` across the archive, and requiring the whole
-/// declared size to arrive. Decrements `remaining` as bytes are written.
+/// bytes than `expected`, and requiring that all of them arrive.
 fn copy_entry<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
-    cancel: &AtomicBool,
+    job: &mut dyn CopyProgress,
     expected: u64,
-    remaining: &mut u64,
     buf: &mut [u8],
 ) -> io::Result<()> {
     let mut written = 0u64;
     loop {
-        check_cancel(cancel)?;
+        check_cancel(job)?;
         let n = reader.read(buf)?;
         if n == 0 {
             break;
         }
         let n = n as u64;
-        written = written
-            .checked_add(n)
-            .ok_or_else(|| bad("This archive expands to more data than it says it holds."))?;
+        written += n;
         if written > expected {
             return Err(bad(
                 "This archive item holds more data than it says it does.",
             ));
         }
-        if n > *remaining {
-            return Err(bad("This archive expands to more data than Rune allows."));
-        }
         writer.write_all(&buf[..n as usize])?;
-        *remaining -= n;
+        job.bytes(n);
     }
     if written != expected {
         return Err(bad("This archive item is shorter than it says it is."));
@@ -733,7 +823,14 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::sync::atomic::AtomicBool;
-    use std::time::{SystemTime, UNIX_EPOCH};
+
+    impl CopyProgress for AtomicBool {
+        fn bytes(&mut self, _: u64) {}
+        fn item(&mut self) {}
+        fn cancelled(&self) -> bool {
+            self.load(Ordering::Relaxed)
+        }
+    }
 
     struct TempDir {
         path: PathBuf,
@@ -853,19 +950,18 @@ mod tests {
         std::fs::create_dir_all(src.join("sub/deep/empty")).unwrap();
         let out = tmp.join("zips");
         std::fs::create_dir(&out).unwrap();
-        let cancel = AtomicBool::new(false);
+        let mut cancel = AtomicBool::new(false);
 
-        let archive = compress(std::slice::from_ref(&src), &out, &cancel).unwrap();
+        let (archive, _) = compress(std::slice::from_ref(&src), &out, &mut cancel).unwrap();
         assert_eq!(archive, out.join("tree.zip"));
         assert!(archive.is_file());
         assert_eq!(leftover_temp(&out), Vec::<String>::new());
 
         let restore = tmp.join("restore");
         std::fs::create_dir(&restore).unwrap();
-        let folder = extract(&archive, &restore, &cancel).unwrap();
+        let folder = extract(&archive, &restore, &mut cancel).unwrap();
         assert_eq!(folder, restore.join("tree"));
-        assert_eq!(snapshot(&folder.join("tree")), snapshot(&src));
-        assert!(folder.join("tree/sub/deep/empty").is_dir());
+        assert_eq!(snapshot(&folder), snapshot(&src));
         assert_eq!(leftover_temp(&restore), Vec::<String>::new());
         assert_eq!(leftover_temp(&out), Vec::<String>::new());
     }
@@ -878,26 +974,31 @@ mod tests {
         write_file(&src.join("other.txt"), b"two");
         let out = tmp.join("out");
         std::fs::create_dir(&out).unwrap();
-        let cancel = AtomicBool::new(false);
+        let mut cancel = AtomicBool::new(false);
 
-        let one = compress(std::slice::from_ref(&src.join("notes.txt")), &out, &cancel).unwrap();
+        let (one, _) = compress(
+            std::slice::from_ref(&src.join("notes.txt")),
+            &out,
+            &mut cancel,
+        )
+        .unwrap();
         assert_eq!(one, out.join("notes.zip"));
         let restore = tmp.join("restore-one");
         std::fs::create_dir(&restore).unwrap();
-        let folder = extract(&one, &restore, &cancel).unwrap();
-        assert_eq!(folder, restore.join("notes"));
-        assert_eq!(std::fs::read(folder.join("notes.txt")).unwrap(), b"one");
+        let folder = extract(&one, &restore, &mut cancel).unwrap();
+        assert_eq!(folder, restore.join("notes.txt"));
+        assert_eq!(std::fs::read(folder).unwrap(), b"one");
 
-        let many = compress(
+        let (many, _) = compress(
             &[src.join("notes.txt"), src.join("other.txt")],
             &out,
-            &cancel,
+            &mut cancel,
         )
         .unwrap();
         assert_eq!(many, out.join("Archive.zip"));
         let restore = tmp.join("restore-many");
         std::fs::create_dir(&restore).unwrap();
-        let folder = extract(&many, &restore, &cancel).unwrap();
+        let folder = extract(&many, &restore, &mut cancel).unwrap();
         assert_eq!(folder, restore.join("Archive"));
         assert_eq!(std::fs::read(folder.join("notes.txt")).unwrap(), b"one");
         assert_eq!(std::fs::read(folder.join("other.txt")).unwrap(), b"two");
@@ -910,21 +1011,21 @@ mod tests {
         write_file(&src.join("a.txt"), b"new");
         let out = tmp.join("out");
         write_file(&out.join("docs.zip"), b"old archive");
-        let cancel = AtomicBool::new(false);
+        let mut cancel = AtomicBool::new(false);
 
-        let archive = compress(std::slice::from_ref(&src), &out, &cancel).unwrap();
+        let (archive, _) = compress(std::slice::from_ref(&src), &out, &mut cancel).unwrap();
         assert_eq!(archive, out.join("docs 2.zip"));
         assert_eq!(std::fs::read(out.join("docs.zip")).unwrap(), b"old archive");
 
         let restore = tmp.join("restore");
-        write_file(&restore.join("docs 2/keep.txt"), b"keep me");
-        let folder = extract(&archive, &restore, &cancel).unwrap();
-        assert_eq!(folder, restore.join("docs 2 2"));
+        write_file(&restore.join("docs/keep.txt"), b"keep me");
+        let folder = extract(&archive, &restore, &mut cancel).unwrap();
+        assert_eq!(folder, restore.join("docs 2"));
         assert_eq!(
-            std::fs::read(restore.join("docs 2/keep.txt")).unwrap(),
+            std::fs::read(restore.join("docs/keep.txt")).unwrap(),
             b"keep me"
         );
-        assert_eq!(std::fs::read(folder.join("docs/a.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(folder.join("a.txt")).unwrap(), b"new");
     }
 
     #[test]
@@ -950,8 +1051,8 @@ mod tests {
         );
         let into = tmp.join("into");
         write_file(&into.join("existing.txt"), b"safe");
-        let cancel = AtomicBool::new(false);
-        let folder = extract(&zip, &into, &cancel).unwrap();
+        let mut cancel = AtomicBool::new(false);
+        let folder = extract(&zip, &into, &mut cancel).unwrap();
         assert_eq!(folder, into.join("pack"));
         assert_eq!(std::fs::read(into.join("existing.txt")).unwrap(), b"safe");
         assert_eq!(std::fs::read(folder.join("one.txt")).unwrap(), b"1");
@@ -984,8 +1085,8 @@ mod tests {
             );
             let into = tmp.join("into");
             std::fs::create_dir(&into).unwrap();
-            let cancel = AtomicBool::new(false);
-            let result = extract(&zip, &into, &cancel);
+            let mut cancel = AtomicBool::new(false);
+            let result = extract(&zip, &into, &mut cancel);
             assert!(result.is_err(), "name {name:?} should be refused");
             assert_eq!(leftover_temp(&into), Vec::<String>::new());
             assert!(!tmp.join("evil.txt").exists());
@@ -1016,8 +1117,8 @@ mod tests {
         );
         let into = tmp.join("into");
         std::fs::create_dir(&into).unwrap();
-        let cancel = AtomicBool::new(false);
-        assert!(extract(&zip, &into, &cancel).is_err());
+        let mut cancel = AtomicBool::new(false);
+        assert!(extract(&zip, &into, &mut cancel).is_err());
         assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
     }
 
@@ -1041,8 +1142,8 @@ mod tests {
             );
             let into = tmp.join("into");
             std::fs::create_dir(&into).unwrap();
-            let cancel = AtomicBool::new(false);
-            assert!(extract(&zip, &into, &cancel).is_err(), "mode {mode:o}");
+            let mut cancel = AtomicBool::new(false);
+            assert!(extract(&zip, &into, &mut cancel).is_err(), "mode {mode:o}");
             assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
         }
     }
@@ -1071,8 +1172,8 @@ mod tests {
         );
         let into = tmp.join("into");
         std::fs::create_dir(&into).unwrap();
-        let cancel = AtomicBool::new(false);
-        assert!(extract(&zip, &into, &cancel).is_err());
+        let mut cancel = AtomicBool::new(false);
+        assert!(extract(&zip, &into, &mut cancel).is_err());
         assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
 
         let zip = tmp.join("conflict.zip");
@@ -1093,7 +1194,7 @@ mod tests {
                 },
             ],
         );
-        assert!(extract(&zip, &into, &cancel).is_err());
+        assert!(extract(&zip, &into, &mut cancel).is_err());
         assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
     }
 
@@ -1101,27 +1202,106 @@ mod tests {
     fn refuses_unreasonable_expansion() {
         let tmp = TempDir::new("bomb");
         let zip = tmp.join("bomb.zip");
-        // 2 MiB of zeros compresses to a tiny DEFLATE stream: more than 200x, over the floor.
         let zeros = vec![0u8; 2 * 1024 * 1024];
-        build_zip(
-            &zip,
-            &[TestEntry {
-                name: "zeros.bin",
-                data: &zeros,
-                mode: None,
-                stored: false,
-            }],
-        );
-        assert!(
-            std::fs::metadata(&zip).unwrap().len() < 64 * 1024,
-            "test archive should be tiny"
-        );
+        let entry = TestEntry {
+            name: "zeros.bin",
+            data: &zeros,
+            mode: None,
+            stored: false,
+        };
+        build_zip(&zip, &[entry]);
         let into = tmp.join("into");
         std::fs::create_dir(&into).unwrap();
-        let cancel = AtomicBool::new(false);
-        let err = extract(&zip, &into, &cancel).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let mut cancel = AtomicBool::new(false);
+        // A small file may be as compressible as it likes.
+        let out = extract(&zip, &into, &mut cancel).unwrap();
+        assert_eq!(std::fs::metadata(&out).unwrap().len(), zeros.len() as u64);
+        std::fs::remove_file(out).unwrap();
+
+        // The same archive saying it holds 2 GiB: past what a file this size may expand to.
+        let mut bytes = std::fs::read(&zip).unwrap();
+        let says = (zeros.len() as u32).to_le_bytes();
+        let places: Vec<_> = (0..bytes.len() - 4)
+            .filter(|&i| bytes[i..i + 4] == says)
+            .collect();
+        assert!(!places.is_empty());
+        for at in places {
+            bytes[at..at + 4].copy_from_slice(&(2u32 << 30).to_le_bytes());
+        }
+        std::fs::write(&zip, &bytes).unwrap();
+        let err = extract(&zip, &into, &mut cancel).unwrap_err();
+        assert!(err.to_string().contains("far beyond"), "{err}");
         assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn keeps_dates_and_what_is_executable_and_nothing_stronger() {
+        let tmp = TempDir::new("meta");
+        let run = tmp.join("src/run.sh");
+        write_file(&run, b"#!/bin/sh");
+        write_file(&tmp.join("src/plain.txt"), b"x");
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        let then = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        File::options()
+            .write(true)
+            .open(&run)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+        let mut cancel = AtomicBool::new(false);
+        let (zip, _) = compress(&[tmp.join("src")], &tmp.path, &mut cancel).unwrap();
+        let out = extract(&zip, &tmp.path, &mut cancel).unwrap();
+        assert_eq!(out, tmp.join("src 2"));
+        let meta = |name: &str| std::fs::metadata(out.join(name)).unwrap();
+        assert_eq!(meta("run.sh").mode() & 0o7100, 0o100);
+        assert_eq!(meta("plain.txt").mode() & 0o7111, 0);
+        assert_eq!(meta("run.sh").modified().unwrap(), then);
+    }
+
+    #[test]
+    fn finders_archives_keep_their_names_and_lose_their_second_tree() {
+        // `ditto` writes what Finder's Compress does.
+        let tmp = TempDir::new("finder");
+        let src = tmp.join("ação");
+        write_file(&src.join("é.txt"), b"x");
+        let zip = tmp.join("made.zip");
+        let mark = c"com.example.mark";
+        let path = c_path(&src.join("é.txt")).unwrap();
+        // SAFETY: NUL-terminated strings and a one-byte value.
+        assert_eq!(0, unsafe {
+            libc::setxattr(path.as_ptr(), mark.as_ptr(), b"1".as_ptr().cast(), 1, 0, 0)
+        });
+        let made = std::process::Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
+            .args([&src, &zip])
+            .status();
+        assert!(made.unwrap().success());
+        let into = tmp.join("into");
+        std::fs::create_dir(&into).unwrap();
+        let out = extract(&zip, &into, &mut AtomicBool::new(false)).unwrap();
+        assert_eq!(std::fs::read_dir(&into).unwrap().count(), 1);
+        assert_eq!(snapshot(&out), snapshot(&src));
+    }
+
+    #[test]
+    fn a_downloaded_archive_passes_its_quarantine_on() {
+        let tmp = TempDir::new("quarantine");
+        write_file(&tmp.join("App.app/Contents/MacOS/app"), b"x");
+        let mut cancel = AtomicBool::new(false);
+        let (zip, _) = compress(&[tmp.join("App.app")], &tmp.path, &mut cancel).unwrap();
+        let mark = b"0081;00000000;Test;";
+        set_quarantine(&zip, mark).unwrap();
+        let into = tmp.join("into");
+        std::fs::create_dir(&into).unwrap();
+        let out = extract(&zip, &into, &mut cancel).unwrap();
+        for path in [out.clone(), out.join("Contents/MacOS/app")] {
+            assert_eq!(
+                quarantine(&path).unwrap().as_deref(),
+                Some(&mark[..]),
+                "{path:?}"
+            );
+        }
+        assert_eq!(quarantine(&into).unwrap(), None);
     }
 
     #[test]
@@ -1131,8 +1311,8 @@ mod tests {
         write_file(&not_zip, b"this is not a zip file");
         let into = tmp.join("into");
         std::fs::create_dir(&into).unwrap();
-        let cancel = AtomicBool::new(false);
-        let err = extract(&not_zip, &into, &cancel).unwrap_err();
+        let mut cancel = AtomicBool::new(false);
+        let err = extract(&not_zip, &into, &mut cancel).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
 
@@ -1149,7 +1329,7 @@ mod tests {
         let bytes = std::fs::read(&good).unwrap();
         let truncated = tmp.join("truncated.zip");
         write_file(&truncated, &bytes[..bytes.len() / 2]);
-        assert!(extract(&truncated, &into, &cancel).is_err());
+        assert!(extract(&truncated, &into, &mut cancel).is_err());
         assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
     }
 
@@ -1175,8 +1355,8 @@ mod tests {
         std::fs::write(&zip, bytes).unwrap();
         let into = tmp.join("into");
         std::fs::create_dir(&into).unwrap();
-        let cancel = AtomicBool::new(false);
-        assert!(extract(&zip, &into, &cancel).is_err());
+        let mut cancel = AtomicBool::new(false);
+        assert!(extract(&zip, &into, &mut cancel).is_err());
         assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
     }
 
@@ -1230,9 +1410,10 @@ mod tests {
         assert_eq!(rc, 0);
         let out = tmp.join("out");
         std::fs::create_dir(&out).unwrap();
-        let cancel = AtomicBool::new(false);
+        let mut cancel = AtomicBool::new(false);
 
-        let archive = compress(std::slice::from_ref(&src), &out, &cancel).unwrap();
+        let (archive, left_out) = compress(std::slice::from_ref(&src), &out, &mut cancel).unwrap();
+        assert_eq!(left_out, [src.join("link"), src.join("pipe")]);
         let file = File::open(&archive).unwrap();
         let mut zip = ZipArchive::new(file).unwrap();
         let mut names: Vec<String> = (0..zip.len())
@@ -1254,26 +1435,26 @@ mod tests {
         let tmp = TempDir::new("compress-errors");
         let out = tmp.join("out");
         std::fs::create_dir(&out).unwrap();
-        let cancel = AtomicBool::new(false);
+        let mut cancel = AtomicBool::new(false);
 
         // Top-level symlink refused before staging.
         let target = tmp.join("target.txt");
         write_file(&target, b"target");
         let link = tmp.join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(compress(std::slice::from_ref(&link), &out, &cancel).is_err());
+        assert!(compress(std::slice::from_ref(&link), &out, &mut cancel).is_err());
         assert_eq!(leftover_temp(&out), Vec::<String>::new());
 
         // Folder cannot go into itself.
         let folder = tmp.join("folder");
         write_file(&folder.join("a.txt"), b"a");
-        assert!(compress(std::slice::from_ref(&folder), &folder, &cancel).is_err());
+        assert!(compress(std::slice::from_ref(&folder), &folder, &mut cancel).is_err());
         assert_eq!(leftover_temp(&folder), Vec::<String>::new());
 
         // A nested backslash name fails while staged, and the staging file is removed.
         let weird = tmp.join("weird");
         write_file(&weird.join("bad\\name.txt"), b"x");
-        assert!(compress(std::slice::from_ref(&weird), &out, &cancel).is_err());
+        assert!(compress(std::slice::from_ref(&weird), &out, &mut cancel).is_err());
         assert_eq!(leftover_temp(&out), Vec::<String>::new());
 
         // Duplicate top-level names refused.
@@ -1283,14 +1464,14 @@ mod tests {
             compress(
                 &[tmp.join("one/name.txt"), tmp.join("two/name.txt")],
                 &out,
-                &cancel
+                &mut cancel
             )
             .is_err()
         );
         assert_eq!(leftover_temp(&out), Vec::<String>::new());
 
         // Empty item list refused.
-        assert!(compress(&[], &out, &cancel).is_err());
+        assert!(compress(&[], &out, &mut cancel).is_err());
         assert_eq!(leftover_temp(&out), Vec::<String>::new());
     }
 
@@ -1301,8 +1482,8 @@ mod tests {
         write_file(&src.join("a.txt"), b"a");
         let out = tmp.join("out");
         std::fs::create_dir(&out).unwrap();
-        let cancel = AtomicBool::new(true);
-        let err = compress(std::slice::from_ref(&src), &out, &cancel).unwrap_err();
+        let mut cancel = AtomicBool::new(true);
+        let err = compress(std::slice::from_ref(&src), &out, &mut cancel).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
 
@@ -1318,82 +1499,64 @@ mod tests {
         );
         let into = tmp.join("into");
         std::fs::create_dir(&into).unwrap();
-        let err = extract(&zip, &into, &cancel).unwrap_err();
+        let err = extract(&zip, &into, &mut cancel).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
     }
 
     #[test]
-    fn cancel_mid_copy_stops_at_next_chunk() {
-        struct CancelAfter<'a> {
-            data: Vec<u8>,
-            pos: usize,
-            cancel: &'a AtomicBool,
-        }
-        impl Read for CancelAfter<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                if self.pos >= self.data.len() {
-                    return Ok(0);
-                }
-                let take = buf.len().min(self.data.len() - self.pos).min(16);
-                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
-                self.pos += take;
-                self.cancel.store(true, Ordering::Relaxed);
-                Ok(take)
+    fn cancel_in_the_middle_removes_what_was_extracted() {
+        /// Stops once some bytes are out.
+        struct Stop(u64);
+        impl CopyProgress for Stop {
+            fn bytes(&mut self, bytes: u64) {
+                self.0 += bytes;
+            }
+            fn item(&mut self) {}
+            fn cancelled(&self) -> bool {
+                self.0 > 0
             }
         }
-        let cancel = AtomicBool::new(false);
-        let reader = CancelAfter {
-            data: vec![7u8; 1024],
-            pos: 0,
-            cancel: &cancel,
+        let tmp = TempDir::new("cancel-middle");
+        let zip = tmp.join("big.zip");
+        let data: Vec<u8> = (0..4 * CHUNK).map(|i| (i % 251) as u8).collect();
+        let entry = TestEntry {
+            name: "big.bin",
+            data: &data,
+            mode: None,
+            stored: true,
         };
-        let mut output = Vec::new();
-        let mut remaining = MAX_TOTAL_BYTES;
-        let mut buf = [0u8; 64];
-        let err =
-            copy_entry(reader, &mut output, &cancel, 1024, &mut remaining, &mut buf).unwrap_err();
+        build_zip(&zip, &[entry]);
+        let into = tmp.join("into");
+        std::fs::create_dir(&into).unwrap();
+        let mut stop = Stop(0);
+        let err = extract(&zip, &into, &mut stop).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
-        assert!(output.len() < 1024);
+        assert!(stop.0 < data.len() as u64);
+        assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
     }
 
     #[test]
     fn copy_entry_refuses_lying_sizes() {
-        let cancel = AtomicBool::new(false);
+        let mut cancel = AtomicBool::new(false);
         let mut buf = [0u8; 64];
-        let mut remaining = 100u64;
         let mut output = Vec::new();
         // Says 10 bytes, gives 100: refuses once past 10.
         let err = copy_entry(
             Cursor::new(vec![0u8; 100]),
             &mut output,
-            &cancel,
+            &mut cancel,
             10,
-            &mut remaining,
             &mut buf,
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         // Says 100 bytes, gives 10: refuses the short entry.
-        let mut remaining = 100u64;
         let err = copy_entry(
             Cursor::new(vec![0u8; 10]),
             &mut output,
-            &cancel,
+            &mut cancel,
             100,
-            &mut remaining,
-            &mut buf,
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        // Over the archive budget.
-        let mut remaining = 5u64;
-        let err = copy_entry(
-            Cursor::new(vec![0u8; 10]),
-            &mut output,
-            &cancel,
-            10,
-            &mut remaining,
             &mut buf,
         )
         .unwrap_err();

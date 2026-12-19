@@ -32,7 +32,8 @@ pub enum Step {
         to: PathBuf,
         id: FileId,
     },
-    /// A copy was created at `to` (a duplicate, a paste, a drop).
+    /// A copy was created at `to` (a duplicate, a paste, a drop), or an archive or what came
+    /// out of one.
     Copied { to: PathBuf, id: FileId },
     /// A new empty folder.
     Created { path: PathBuf, id: FileId },

@@ -10,6 +10,7 @@
 //! - `job`: runs one `Request` (or one undo/redo) to an `Outcome` on a worker thread.
 //! - `queue`: the UI thread's handle: submit, poll, answer a clash, cancel.
 
+pub mod archive;
 pub mod fs;
 mod job;
 pub mod names;
@@ -44,6 +45,10 @@ pub enum Request {
     Trash { items: Vec<PathBuf> },
     /// Deletes `items` outright. Records nothing: it can't be undone.
     Delete { items: Vec<PathBuf> },
+    /// Puts `items` in a new ZIP in `into`.
+    Compress { items: Vec<PathBuf>, into: PathBuf },
+    /// Extracts each ZIP into the folder it is in.
+    Extract { items: Vec<PathBuf> },
     /// Reverses `Record::steps`, last first (an undo or a redo).
     Revert(Record),
 }
@@ -64,7 +69,8 @@ pub enum Direction {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     /// The verb for messages: "Copy", "Move", "Rename", "Duplicate",
-    /// "New Folder", "Move to Trash", "Delete", "Replace" is never one (it is part of a copy).
+    /// "New Folder", "Compress", "Extract", "Move to Trash", "Delete". "Replace" is never one (it
+    /// is part of a copy).
     pub label: String,
     pub steps: Vec<Step>,
     /// Items the job put in place, for the UI to select: copies, moved items, the new folder,

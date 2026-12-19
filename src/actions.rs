@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use rune::{Chord, ChordKey, ChordMod, KeyEvent, MenuItem, Tx};
 
 use crate::app::State;
-use crate::windows::{Errand, Overlay};
+use crate::file_ops::is_zip;
 use crate::listing::Column;
 use crate::ops::Direction;
 use crate::path_bar::home;
 use crate::search::What;
 use crate::shortcuts::Shortcuts;
 use crate::tabs::Side;
+use crate::windows::{Errand, Overlay};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -28,6 +29,8 @@ pub enum Action {
     ShowInFolder,
     Rename,
     Duplicate,
+    Compress,
+    Extract,
     MoveToTrash,
     DeleteOutright,
     Undo,
@@ -130,6 +133,8 @@ impl Action {
         Action::ShowInFolder,
         Action::Rename,
         Action::Duplicate,
+        Action::Compress,
+        Action::Extract,
         Action::MoveToTrash,
         Action::DeleteOutright,
         Action::StopOperations,
@@ -211,6 +216,8 @@ impl Action {
                 const { &[Chord::new(ChordKey::Enter)] },
             ),
             Duplicate => ("Duplicate", "File", const { &[cmd('d')] }),
+            Compress => ("Compress", "File", &[]),
+            Extract => ("Extract", "File", &[]),
             MoveToTrash => (
                 "Move to Trash",
                 "File",
@@ -326,8 +333,12 @@ impl Action {
             Action::ShowInFolder => {
                 s.pane().results_shown() && s.pane().listing.selected().is_some()
             }
-            Action::Open | Action::QuickLook | Action::Rename => s.pane().listing.selected().is_some(),
+            Action::Open | Action::QuickLook | Action::Rename => {
+                s.pane().listing.selected().is_some()
+            }
+            Action::Extract => s.pane().listing.selected().is_some_and(is_zip),
             Action::Duplicate
+            | Action::Compress
             | Action::MoveToTrash
             | Action::DeleteOutright
             | Action::Cut
@@ -386,6 +397,8 @@ impl Action {
             Action::ShowInFolder => s.show_in_folder(tx),
             Action::Rename => s.start_rename(tx),
             Action::Duplicate => s.duplicate(),
+            Action::Compress => s.compress(),
+            Action::Extract => s.extract(),
             Action::MoveToTrash => s.move_to_trash(),
             Action::DeleteOutright => s.delete(),
             Action::StopOperations => s.cancel_jobs(),
@@ -451,6 +464,8 @@ impl Action {
             Action::NewFolder
                 | Action::Rename
                 | Action::Duplicate
+                | Action::Compress
+                | Action::Extract
                 | Action::MoveToTrash
                 | Action::DeleteOutright
                 | Action::Undo

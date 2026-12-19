@@ -112,6 +112,10 @@ fn spelled(path: &Path) -> &Path {
     }
 }
 
+pub fn is_zip(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".zip")
+}
+
 fn same_place(a: &Path, b: &Path) -> bool {
     spelled(a) == spelled(b)
 }
@@ -343,6 +347,26 @@ impl State {
     /// ⌫
     pub fn move_to_trash(&mut self) {
         let items = self.pane().selected_items();
+    pub fn compress(&mut self) {
+        let items = self.pane().selected_items();
+        if let Some(into) = items
+            .first()
+            .and_then(|item| item.parent())
+            .map(Path::to_path_buf)
+        {
+            self.ask(Request::Compress { items, into });
+        }
+    }
+
+    /// Extracts the selected ZIP files, each into the folder it is in.
+    pub fn extract(&mut self) {
+        let mut items = self.pane().selected_items();
+        items.retain(|item| is_zip(&item.to_string_lossy()));
+        if !items.is_empty() {
+            self.ask(Request::Extract { items });
+        }
+    }
+
         if !items.is_empty() {
             self.ask(Request::Trash { items });
         }

@@ -20,6 +20,7 @@
 //! - NewFolder: `first_free(into, 1, untitled_folder)`, `fs::create_dir`. Records `Created`.
 //! - Trash: `fs::trash` each. Records `Trashed`.
 //! - Delete: `fs::remove_all` each. Records nothing.
+//! - Compress, Extract: see `archive`. Record `Copied` for the archive or each extracted item.
 //! - Revert(record): runs the inverse of each step, last first. For each, the item must exist with
 //!   the expected `FileId` (else skipped: "changed since" / "no longer there") and the target
 //!   must be free (else skipped: "something else is there now"); a non-empty folder for
@@ -57,6 +58,7 @@ use rune::Waker;
 
 use super::fs::{self, CopyProgress, FileId};
 use super::names;
+use super::archive;
 use super::queue::{JobId, Message};
 use super::undo::{Record, Step};
 use super::{Answer, Choice, Clash, Outcome, Progress, Request};
@@ -100,6 +102,8 @@ pub(super) fn title(request: &Request) -> String {
         Request::NewFolder { into } => format!("Creating a folder in “{}”", leaf(into)),
         Request::Trash { items } => format!("Moving {} to the Trash", what(items)),
         Request::Delete { items } => format!("Deleting {}", what(items)),
+        Request::Compress { items, .. } => format!("Compressing {}", what(items)),
+        Request::Extract { items } => format!("Extracting {}", what(items)),
         Request::Revert(record) => format!("Reversing {}", record.label),
     }
 }
@@ -114,6 +118,8 @@ fn label(request: &Request) -> String {
         Request::NewFolder { .. } => "New Folder",
         Request::Trash { .. } => "Move to Trash",
         Request::Delete { .. } => "Delete",
+        Request::Compress { .. } => "Compress",
+        Request::Extract { .. } => "Extract",
         Request::Revert(record) => return record.label.clone(),
     }
     .to_string()
@@ -156,6 +162,19 @@ pub(super) fn run(request: Request, ctx: &Ctx) -> Outcome {
         Request::NewFolder { into } => job.new_folder(&into),
         Request::Trash { items } => job.each(&items, |job, item| {
             if let Err(err) = job.trash(item) {
+        Request::Compress { items, into } => job.compress(&items, &into),
+        Request::Extract { items } => {
+            for item in &items {
+                if job.stopped() {
+                    break;
+                }
+                let into = item.parent().unwrap_or(Path::new("/"));
+                match archive::extract(item, into, &mut job).and_then(|path| job.made(path)) {
+                    Ok(()) => {}
+                    Err(err) => job.fail("extract", item, "", &err),
+                }
+            }
+        }
                 job.fail("move", item, " to the Trash", &err);
             }
         }),
@@ -663,6 +682,31 @@ impl Job<'_> {
             }
         };
         self.out.steps.push(reversed);
+        Ok(())
+    }
+
+    fn compress(&mut self, items: &[PathBuf], into: &Path) {
+        self.count(items);
+        match archive::compress(items, into, self) {
+            Ok((path, left_out)) => {
+                let why = |path| (path, "a ZIP can’t hold it".to_string());
+                self.out.skipped = left_out.into_iter().map(why).collect();
+                if let Err(err) = self.made(path) {
+                    self.fail("compress", &items[0], "", &err);
+                }
+            }
+            Err(err) => self.fail("compress", &items[0], "", &err),
+        }
+    }
+
+    /// Records a new item that nothing was there before; undo moves it to the Trash.
+    fn made(&mut self, path: PathBuf) -> io::Result<()> {
+        let id = fs::identity(&path)?;
+        self.out.steps.push(Step::Copied {
+            to: path.clone(),
+            id,
+        });
+        self.out.placed.push(path);
         Ok(())
     }
 
