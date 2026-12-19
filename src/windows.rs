@@ -16,6 +16,7 @@ use crate::palette::Palette;
 use crate::pane::{Pane, PaneId};
 use crate::preview::Preview;
 use crate::settings::Saved;
+use crate::shortcuts::Recording;
 use crate::tabs::{Tab, Tabs};
 
 /// Rune's key for the window the app starts with. Closing it only hides it, so it is always
@@ -35,7 +36,7 @@ pub enum Overlay {
     GoTo(TextEdit),
     /// The Settings page, which covers the whole window. `back_to`: the search field that had
     /// the keyboard.
-    Settings { back_to: Option<String> },
+    Settings { back_to: Option<String>, recording: Option<Recording> },
 }
 
 pub struct Window {

@@ -186,7 +186,7 @@ pub fn view(p: &Palette, s: &State, t: Theme, accent: Color) -> El {
                     .grow(1.0)
                     .truncate(),
             );
-        if let Some(keys) = action.keys().first() {
+        if let Some(keys) = s.shortcuts.keys(action).first() {
             r = r.child(text(keys.label()).font(type_::BODY).color(fg2));
         }
         if !enabled {

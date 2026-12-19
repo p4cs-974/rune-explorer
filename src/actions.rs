@@ -12,6 +12,7 @@ use crate::listing::Column;
 use crate::ops::Direction;
 use crate::path_bar::home;
 use crate::search::What;
+use crate::shortcuts::Shortcuts;
 use crate::tabs::Side;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,7 +302,7 @@ impl Action {
         self.row().1
     }
 
-    /// Its shortcuts; the first is the one menus and the palette show. Empty: none.
+    /// Its built-in shortcuts; the first is the one menus and the palette show. Empty: none.
     pub fn keys(self) -> &'static [Chord] {
         self.row().2
     }
@@ -466,7 +467,12 @@ impl Action {
         )
     }
 
-    /// The action whose shortcut `k` is.
+    /// Whether Settings offers it. Text fields rely on the Edit menu’s own, and ⌘1…⌘9 are a set.
+    pub fn rebindable(self) -> bool {
+        !self.in_standard_menu() && !matches!(self, Action::Tab(_))
+    }
+
+    /// The action whose built-in shortcut `k` is.
     pub fn for_key(k: &KeyEvent) -> Option<Action> {
         // Rune also matches a punctuation chord with Shift held, so ⇧⌘. is both its own chord and
         // ⌘.: the chord that names Shift wins.
@@ -483,7 +489,7 @@ impl Action {
 
 /// The menu bar: one item per action, in its menu, besides those macOS already has. Items are `keys_first`, so a focused text
 /// field and `on_key` see a shortcut before the menu does; picking an item runs the action.
-pub fn menu_items() -> Vec<MenuItem<State>> {
+pub fn menu_items(shortcuts: &Shortcuts) -> Vec<MenuItem<State>> {
     Action::ALL
         .iter()
         .filter(|action| !action.in_standard_menu())
@@ -497,7 +503,7 @@ pub fn menu_items() -> Vec<MenuItem<State>> {
             if !action.menu().is_empty() {
                 item = item.menu(action.menu());
             }
-            if let Some(primary) = action.keys().first() {
+            if let Some(primary) = shortcuts.keys(action).first() {
                 item = item.key_equivalent(
                     primary.to_string().parse().expect("action shortcut parses"),
                 );

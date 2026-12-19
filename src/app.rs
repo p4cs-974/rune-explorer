@@ -17,6 +17,7 @@ use crate::pane::{Pane, PaneId};
 use crate::path_bar::{self, Target};
 use crate::{search_bar, settings_page};
 use crate::settings::{Saved, Settings, Widths};
+use crate::shortcuts::Shortcuts;
 use crate::tabs::{Side, Tab};
 use crate::windows::{self, Errand, MAIN, Overlay, Wakers, Window};
 
@@ -35,13 +36,17 @@ pub struct State {
     /// Hidden files, sort, column widths and whether a new window shows the Preview Panel: one
     /// copy; every Pane's listing follows it.
     pub prefs: Saved,
+    /// The user's own shortcuts.
+    pub shortcuts: Shortcuts,
     /// The Operation Queue and the Undo History.
     pub ops: FileOps,
     pub blood: Blood,
     pub viewer: Viewer,
     pub wakers: Wakers,
     pub(crate) settings: Settings,
+    /// Windows of the last session still to open.
     pub(crate) restoring: Vec<windows::Layout>,
+    /// Started without a folder, so quitting saves the windows for the next launch.
     remember: bool,
 }
 
@@ -73,6 +78,7 @@ fn state_at(path: PathBuf, settings: Settings) -> State {
         opened: 1,
         errands: Vec::new(),
         prefs,
+        shortcuts: Shortcuts::load(&settings),
         ops: FileOps::new(wake),
         blood: Blood::default(),
         viewer: Viewer::default(),
@@ -338,7 +344,7 @@ impl State {
             Overlay::None => {}
             Overlay::QuickLook(mut view) => view.clear(),
             // Back to the search field that had the keyboard.
-            Overlay::Settings { back_to: Some(field) } => tx.focus(field, false),
+            Overlay::Settings { back_to: Some(field), .. } => tx.focus(field, false),
             _ => tx.blur(),
         }
     }
@@ -472,21 +478,21 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
     tx.instant();
     if s.prompting() {
         // A dialog takes its own keys; nothing behind it hears the rest (⌘Q still quits).
-        return Action::for_key(k).is_some() || !k.mods.cmd;
+        return s.shortcuts.action(k, tx).is_some() || !k.mods.cmd;
     }
     if s.win.in_settings() {
         return settings_page::on_key(s, k, tx);
     }
     if matches!(s.win.overlay, Overlay::Batch(_)) {
         if k.key == Key::Escape { s.close_overlay(tx); }
-        return !k.mods.cmd || Action::for_key(k).is_some();
+        return !k.mods.cmd || s.shortcuts.action(k, tx).is_some();
     }
     if matches!(s.win.overlay, Overlay::QuickLook(_)) {
         match k.key {
             Key::Escape => s.close_overlay(tx),
             Key::Up | Key::Down if k.mods.is_empty() => { s.pane_mut().key(k, tx); }
-            _ if Action::for_key(k) == Some(Action::QuickLook) => Action::QuickLook.run(s, tx),
-            _ => return !k.mods.cmd || Action::for_key(k).is_some(),
+            _ if s.shortcuts.action(k, tx) == Some(Action::QuickLook) => Action::QuickLook.run(s, tx),
+            _ => return !k.mods.cmd || s.shortcuts.action(k, tx).is_some(),
         }
         return true;
     }
@@ -499,7 +505,7 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
     let typing = search_bar::typing(tx);
     if !for_overlay
         && !(typing && plain)
-        && let Some(action) = Action::for_key(k)
+        && let Some(action) = s.shortcuts.action(k, tx)
     {
         if typing && action.changes_files() {
             return true;
@@ -579,12 +585,12 @@ pub fn chrome() -> rune::Chrome {
 
 /// The app with its first window. Closing the window (⌘W on the last Tab) keeps the app running; the Dock icon reopens it.
 pub fn app() -> rune::App<State> {
-    let app = app_of(spec());
+    let app = app_of(spec(), &Shortcuts::load(&Settings::open()));
     let _ = windows::APP.set(app.handle());
     app
 }
 
-fn app_of(spec: AppSpec<State>) -> rune::App<State> {
+fn app_of(spec: AppSpec<State>, shortcuts: &Shortcuts) -> rune::App<State> {
     let mut app = rune::App::new(spec)
         .titlebar(titlebar())
         .chrome(chrome())
@@ -610,7 +616,7 @@ fn app_of(spec: AppSpec<State>) -> rune::App<State> {
             });
         })
         .on_open_url(on_open_url);
-    for item in crate::actions::menu_items() {
+    for item in crate::actions::menu_items(shortcuts) {
         app = app.menu_item(item);
     }
     app
@@ -660,7 +666,7 @@ pub fn test_app(dir: PathBuf) -> rune::Runtime<State> {
         setup: None,
         ..spec()
     };
-    let mut rt = app_of(spec).headless_runtime(WINDOW_SIZE, rune::Env::new(true, 1.0));
+    let mut rt = app_of(spec, &Shortcuts::default()).headless_runtime(WINDOW_SIZE, rune::Env::new(true, 1.0));
     rt.state = state_at(dir, Settings::memory());
     rt.use_clipboard(&rune::clipboard::memory());
     rt.update(|s: &mut State, tx: &mut Tx| s.load(tx));
