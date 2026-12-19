@@ -15,8 +15,10 @@ scripts/bundle.sh [--install]           # target/Rune Explorer.app, signed; --in
 scripts/release.sh                      # the .dmg people download from the site
 ```
 
-To release a version: set it in `Cargo.toml`, run `scripts/release.sh`, and change the version in
-`site/public/explorer/index.html` in the same commit.
+To release a version: set it in `Cargo.toml`, run `scripts/release.sh` (needs
+[uv](https://docs.astral.sh/uv/)), and change the version in `site/public/explorer/index.html` in
+the same commit. `packaging/disk-image/` holds the layout and the picture people see when they open
+the `.dmg`.
 
 **Keys** follow Finder. ⌘K opens the command palette: every command with its shortcut, fuzzy
 matched as you type, ↑/↓ and Return to run, Escape to close. In the list: ↑/↓, Home/End select;

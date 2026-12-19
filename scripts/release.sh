@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # release.sh
 # Builds the download at p4cs.com.br/explorer: bundle.sh's signed app, with symbols stripped and
-# this machine's paths left out of the binary, in a disk image with a link to /Applications.
+# this machine's paths left out of the binary, in the disk image disk-image.sh lays out.
 # Replaces the previous one in site/public/explorer/download/. The site's download links carry the
 # version, so update them in the same commit. Not notarized: that needs a paid Apple account.
 set -euo pipefail
@@ -26,13 +26,9 @@ if grep -rqaF "$HOME" "$APP"; then
   exit 1
 fi
 
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
-/usr/bin/ditto "$APP" "$STAGE/Rune Explorer.app"
-ln -s /Applications "$STAGE/Applications"
 mkdir -p "$OUT"
 rm -f "$OUT"/*.dmg
-hdiutil create -quiet -fs HFS+ -format ULMO -volname "Rune Explorer" -srcfolder "$STAGE" "$DMG"
+scripts/disk-image.sh "$APP" "$DMG"
 
 SIZE="$(stat -f %z "$DMG")"
 if [ "$SIZE" -gt "$LIMIT" ]; then
