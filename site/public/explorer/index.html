@@ -220,8 +220,8 @@
     @media (hover: hover) and (pointer: fine) {
       .sources a:hover { text-decoration-color: currentColor; }
     }
-    #finder, .earlier { margin-top: 40px; }
-    #finder h3, .earlier { font-size: clamp(28px, 4vw, 44px); }
+    #finder, #search, .earlier { margin-top: 40px; }
+    #finder h3, #search h3, .earlier { font-size: clamp(28px, 4vw, 44px); }
     #finder h4 {
       margin: 0;
       font: 500 24px/1.2 "Helvetica Neue", Helvetica, Arial, sans-serif;
@@ -247,7 +247,7 @@
     th { font-weight: normal; color: #bbb; }
     th:first-child { text-align: left; }
     td { white-space: nowrap; padding-left: 12px; }
-    #finder .sources { justify-content: flex-start; margin-inline: -12px; }
+    #finder .sources, #search .sources { justify-content: flex-start; margin-inline: -12px; }
     @media (max-width: 760px) {
       .pairs, figure { grid-template-columns: 1fr; gap: 20px; }
     }
@@ -276,6 +276,22 @@
   </main>
   <section id="benchmarks" aria-labelledby="bench-title">
     <h2 id="bench-title">Benchmarks</h2>
+    <section id="search" aria-labelledby="search-title">
+      <h3 id="search-title">Built-in search</h3>
+      <p>Rune Explorer v0.4 searched 199,000 files. Each query had 10 matches. Times show p50 over 15 runs.</p>
+      <table aria-label="Built-in search times">
+        <thead>
+          <tr><th scope="col">Search</th><th scope="col">First match</th><th scope="col">All 10</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">File names</th><td>5 ms</td><td>55 ms</td></tr>
+          <tr><th scope="row">Contents</th><td>70 ms</td><td>1.28 s</td></tr>
+        </tbody>
+      </table>
+      <div class="sources">
+        <a href="https://github.com/p4cs-974/rune-explorer/blob/main/bench/results/search-20261219T041450Z.json">Search JSON</a>
+      </div>
+    </section>
     <section id="finder" aria-labelledby="finder-title">
       <h3 id="finder-title">Rune Explorer vs&nbsp;Finder</h3>
       <strong class="result">11.2× faster</strong>
@@ -378,7 +394,7 @@
       </div>
       <div class="comparison">
         <h4>Copying files</h4>
-        <p>Rune Explorer v0.3 copied a folder of 10,000 files in 243 ms on the same volume. Finder took 2.51 s. On another volume, Finder finished first at 1.49 s against 1.77 s.</p>
+        <p>Rune Explorer v0.4 copied a folder of 10,000 files to another volume in 871 ms. Finder took 1,473 ms. The other rows show v0.3 results.</p>
         <p>Times show p50 from paste to completion. We measured 5 runs per app for the folder and the two 1 GB files, and 3 for the 10,000 selected files. The other volume was a disk image on the internal SSD.</p>
         <table aria-label="File copy times">
           <thead>
@@ -386,13 +402,16 @@
           </thead>
           <tbody>
             <tr><th scope="row">Folder of 10,000 files, same volume</th><td>243 ms</td><td>2.51 s</td></tr>
-            <tr><th scope="row">Folder of 10,000 files, another volume</th><td>1.77 s</td><td>1.49 s</td></tr>
+            <tr><th scope="row">Folder of 10,000 files, another volume</th><td>871 ms</td><td>1,473 ms</td></tr>
             <tr><th scope="row">Two 1 GB files, same volume</th><td>93 ms</td><td>98 ms</td></tr>
             <tr><th scope="row">Two 1 GB files, another volume</th><td>1.56 s</td><td>1.65 s</td></tr>
             <tr><th scope="row">10,000 selected files, same volume</th><td>9.1 s</td><td>43.8 s</td></tr>
             <tr><th scope="row">10,000 selected files, another volume</th><td>10.2 s</td><td>76.9 s</td></tr>
           </tbody>
         </table>
+        <div class="sources">
+          <a href="https://github.com/p4cs-974/rune-explorer/blob/main/bench/results/finder-vs-rune-20261219T043313Z.json">v0.4 copy JSON</a>
+        </div>
       </div>
     </section>
     <h3 class="earlier">Earlier builds</h3>
