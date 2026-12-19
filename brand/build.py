@@ -2,7 +2,7 @@
 """Build every icon file from the two masters in brand/masters.
 
 Run from anywhere: python3 brand/build.py
-Needs Pillow, and macOS for iconutil (the .icns step).
+Needs Pillow, ffmpeg, and macOS for iconutil (the .icns step).
 """
 import shutil
 import subprocess
@@ -107,6 +107,14 @@ def social_preview(mac, out):
     img.save(out)
 
 
+def laugh_video(out):
+    """The main icon growing fangs and back, framed so that it lies exactly over icon-512.png:
+    the tile is 585 px wide in the video and 474 of the icon's 512."""
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(MASTERS / "split-laugh.mp4"),
+                    "-vf", "format=yuv444p,crop=632:632:324:44", "-an", "-c:v", "libx264", "-preset", "veryslow",
+                    "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)], check=True)
+
+
 def main():
     if DIST.exists():
         shutil.rmtree(DIST)
@@ -119,7 +127,8 @@ def main():
         if key == MAIN:
             web_icons(art, mac, SITE)
             social_preview(mac, SITE / "social-preview.png")
-    for f in sorted([*DIST.rglob("*"), *SITE.glob("*.png"), SITE / "favicon.ico"]):
+            laugh_video(SITE / "icon-laugh.mp4")
+    for f in sorted([*DIST.rglob("*"), *SITE.glob("*.png"), SITE / "favicon.ico", SITE / "icon-laugh.mp4"]):
         if f.is_file():
             print(f.relative_to(BRAND.parent), f.stat().st_size)
 
