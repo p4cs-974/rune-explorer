@@ -83,6 +83,7 @@ sed "s/@VERSION@/$VERSION/g" packaging/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp brand/dist/macos/AppIcon-Split.icns "$APP/Contents/Resources/AppIcon.icns"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
+scripts/third-party-notices.py > "$APP/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 
 # Embedded Finder Sync extension; intermediates/caches stay under the target dir.
 APPEX="$APP/Contents/PlugIns/FinderExtension.appex"

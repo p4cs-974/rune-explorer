@@ -5,7 +5,7 @@ Rune Explorer is a daily driver for its author first and a public showcase secon
 ## Product
 
 - macOS first. Code that touches the filesystem stays behind one boundary so other platforms remain cheap to add later.
-- Open source. Users build from source; no notarized release until there's a paid Apple Developer account. Builds are signed with one persistent self-signed certificate so their signing identity stays the same across rebuilds.
+- Open source. Each version is also a download on the project site (Apple silicon), built by `scripts/release.sh`. It isn't notarized until there's a paid Apple Developer account, so people allow it once in System Settings. Builds are signed with one persistent self-signed certificate so their signing identity stays the same across rebuilds.
 - The showcase has three parts: a reproducible benchmark harness against Finder on the same machine (cold start, a 100k-entry folder, search), a 30–60 second demo driven only from the keyboard, and an engineering write-up.
 - Whenever a measurement shows a real gain, the project site ([p4cs.com.br/explorer](https://p4cs.com.br/explorer)) gets the new numbers with charts, built from the raw results in `bench/results/`. The first benchmarks page goes up as a PR the owner merges; later updates that only add data merge themselves once the Cloudflare build passes.
 

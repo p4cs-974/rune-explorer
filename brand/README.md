@@ -10,7 +10,7 @@ Rune Explorer has two app icons, both painted in Anomaly's brush style.
 Both masters are 1024 px full-bleed squares, generated with Gemini (`gemini-nano-banana-3`). Everything else is built from them:
 
 ```sh
-python3 brand/build.py   # needs Pillow; macOS for iconutil
+python3 brand/build.py   # needs Pillow and ffmpeg; macOS for iconutil
 ```
 
 | File | What it is |
@@ -18,6 +18,7 @@ python3 brand/build.py   # needs Pillow; macOS for iconutil
 | `dist/macos/AppIcon-Split.icns`, `AppIcon-Line.icns` | App icons on Apple's macOS grid: an 824 px squircle tile with a drop shadow on a 1024 px canvas, 16 to 1024 px |
 | `dist/macos/AppIcon-*.png` | The same icons as 1024 px PNGs, used to switch icons at runtime |
 | `../site/public/explorer/` icons, favicons and `social-preview.png` | The website's icons, and the 1280×640 preview it and GitHub use for links |
+| `../site/public/explorer/icon-laugh.mp4` | The main icon growing fangs and back, from `masters/split-laugh.mp4` (made with Gemini Omni). It lies exactly over `icon-512.png` |
 
 To change an icon, replace its master, rerun the build and commit the output. Never edit the built files by hand.
 

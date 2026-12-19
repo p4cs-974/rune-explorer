@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 60" fill="white">
+  <filter id="bristles">
+    <feTurbulence baseFrequency=".035 .75" numOctaves="3" result="noise"/>
+    <feColorMatrix in="noise" values="1 0 0 0 0  0 .28 0 0 .36  0 0 1 0 0  0 0 0 1 0" result="grain"/>
+    <feDisplacementMap in="SourceGraphic" in2="grain" scale="12" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <g filter="url(#bristles)">
+    <path d="M7 17Q23 10 54 9L25 9Q87 3 169 4L151 3Q197 2 232 6L224 7L238 9L228 11L235 12L229 14L232 15L224 18L235 17L231 21L238 21L232 24L234 25L229 27L234 27L227 31L232 31L226 34L237 33L231 36L233 38L222 41L228 42L219 44L234 44L226 46L230 48L208 49L224 51Q148 49 72 55L92 52Q39 55 12 59L23 56L4 57L16 53L7 53L12 50L2 51L12 47L6 46L11 43L1 44L8 41L6 39L16 36L4 37L10 33L3 32L12 28L6 28L15 24L2 25L11 21L8 20L24 16Z"/>
+    <path d="M13 12Q56 3 130 3Q48 6 13 12M103 56Q167 49 220 53Q159 52 103 56M0 23L26 15L12 20ZM213 39L240 34L235 36ZM3 55L35 49L11 54Z"/>
+  </g>
+</svg>

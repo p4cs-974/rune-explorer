@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Rune Explorer — Coming soon</title>
+  <title>Rune Explorer — File manager for macOS</title>
   <meta name="description" content="A file manager for macOS. Built with Rune.">
   <meta name="theme-color" content="#000000">
   <link rel="canonical" href="https://p4cs.com.br/explorer">
   <link rel="icon" href="/explorer/favicon.ico" sizes="48x48">
   <link rel="icon" href="/explorer/favicon-32.png" type="image/png" sizes="32x32">
   <link rel="apple-touch-icon" href="/explorer/apple-touch-icon.png">
-  <meta property="og:title" content="Rune Explorer — Coming soon">
+  <meta property="og:title" content="Rune Explorer — File manager for macOS">
   <meta property="og:description" content="A file manager for macOS. Built with Rune.">
   <meta property="og:image" content="https://p4cs.com.br/explorer/social-preview.png">
   <meta property="og:image:width" content="1280">
@@ -46,11 +46,21 @@
       justify-content: center;
       text-align: center;
     }
-    img {
+    .icon {
+      position: relative;
       width: min(50vw, 29svh, 300px);
-      height: auto;
       margin-bottom: clamp(24px, 4svh, 48px);
+      padding: 0;
+      border: 0;
+      border-radius: 22%;
+      background: none;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
     }
+    .icon img, .icon video { display: block; width: 100%; height: auto; }
+    .icon video { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+    .icon video.playing { opacity: 1; }
+    :focus-visible { outline: 2px solid white; outline-offset: 5px; }
     h1 {
       margin: 0;
       font: 500 min(14.5vw, 108px)/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
@@ -75,6 +85,33 @@
       a:hover { text-decoration: underline; }
     }
     a:active { opacity: .65; }
+    .release {
+      max-width: 100%;
+      color: #aaa;
+      font-size: 12px;
+    }
+    .download {
+      display: flex;
+      justify-content: center;
+      width: min(240px, 100%);
+      height: 60px;
+      padding: 0;
+      margin: 0 auto 6px;
+      background: url(/explorer/download.svg) center / contain no-repeat;
+      color: #000;
+      font: 600 19px/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
+      letter-spacing: -.035em;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .download:hover { text-decoration: none; }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .download { transition: transform 150ms ease-out; }
+      @media (hover: hover) and (pointer: fine) {
+        .download:hover { transform: scale(1.02); }
+      }
+      .download:active { transform: scale(.97); }
+    }
     .highlights {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
@@ -218,10 +255,18 @@
 </head>
 <body>
   <main>
-    <img src="/explorer/icon-512.png" srcset="/explorer/icon-192.png 192w, /explorer/icon-512.png 512w"
-         sizes="min(50vw, 29svh, 300px)" alt="" width="512" height="512">
+    <button class="icon" type="button" aria-label="Make Rune Explorer laugh">
+      <img src="/explorer/icon-512.png" srcset="/explorer/icon-192.png 192w, /explorer/icon-512.png 512w"
+           sizes="min(50vw, 29svh, 300px)" alt="" width="512" height="512">
+      <video src="/explorer/icon-laugh.mp4" preload="none" muted playsinline aria-hidden="true"
+             disablepictureinpicture disableremoteplayback></video>
+    </button>
     <h1>Rune Explorer</h1>
     <p>A file manager for macOS.</p>
+    <div class="release">
+      <a class="download" href="/explorer/download/Rune-Explorer-0.3.0.dmg" download>Download for Mac</a>
+      v0.3.0 · 12.6 MB · Apple silicon
+    </div>
     <section class="highlights" aria-labelledby="highlights-title">
       <h2 id="highlights-title">Speedup over Finder when entering a 101,000-item folder</h2>
       <a href="#warm-folder"><strong class="result">11.2×</strong>Warm folder</a>
@@ -413,5 +458,33 @@
       </div>
     </footer>
   </section>
+  <script>
+    const icon = document.querySelector('.icon');
+    const video = icon.querySelector('video');
+
+    async function laugh() {
+      if (!video.paused) return;
+      if (video.error) video.load();
+      try {
+        await video.play();
+      } catch {
+        return;
+      }
+      const reveal = () => {
+        if (!video.paused) video.classList.add('playing');
+      };
+      if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(reveal);
+      else requestAnimationFrame(reveal);
+    }
+
+    const showIcon = () => video.classList.remove('playing');
+    video.addEventListener('pause', showIcon);
+    video.addEventListener('ended', showIcon);
+    video.addEventListener('error', showIcon);
+    icon.addEventListener('click', laugh);
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      window.addEventListener('load', laugh);
+    }
+  </script>
 </body>
 </html>
