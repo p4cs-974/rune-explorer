@@ -1,6 +1,6 @@
 //! Every command the app has, in one table: its title, menu, shortcuts and what it does. The
 //! menu bar, the command palette and key handling all read this table, so a shortcut is
-//! defined once. Plain list keys (arrows, Home/End, Return, type-to-select) are not actions.
+//! defined once. Plain list keys (arrows, Home/End, type-to-select) are not actions.
 
 use std::path::PathBuf;
 
@@ -179,13 +179,19 @@ impl Action {
             Open => (
                 "Open",
                 "File",
-                const { &[key(ChordKey::Down), cmd('o')] },
+                const {
+                    &[
+                        Chord::new(ChordKey::Enter).with(ChordMod::Shift),
+                        key(ChordKey::Down),
+                        cmd('o'),
+                    ]
+                },
             ),
             NewFolder => ("New Folder", "File", const { &[shift_cmd('n')] }),
             Rename => (
                 "Rename",
                 "File",
-                const { &[Chord::new(ChordKey::Enter).with(ChordMod::Shift)] },
+                const { &[Chord::new(ChordKey::Enter)] },
             ),
             Duplicate => ("Duplicate", "File", const { &[cmd('d')] }),
             MoveToTrash => (

@@ -305,7 +305,7 @@ fn delete_outright_asks_until_told_not_to() {
 fn rename_in_place_refuses_a_taken_name_and_stays_open() {
     let mut w = Window::new("rename", &["a.txt", "b.txt"]);
     w.select(&["a.txt"]);
-    w.press(Key::Enter, SHIFT);
+    w.press(Key::Enter, Mods::default());
     w.rt.frame(1.0 / 60.0);
     // The stem is selected: typing replaces it and keeps the extension.
     w.type_text("b");
@@ -327,12 +327,37 @@ fn rename_in_place_refuses_a_taken_name_and_stays_open() {
 
     // Escape leaves the name as it was; ⌫ in the field edits it and trashes nothing.
     w.select(&["a.txt"]);
-    w.press(Key::Enter, SHIFT);
+    w.press(Key::Enter, Mods::default());
     w.rt.frame(1.0 / 60.0);
     w.press(Key::Backspace, Mods::default());
     w.press(Key::Escape, Mods::default());
     w.settle();
     assert_eq!(listed(&w.rt.state), ["a.txt", "b.txt"]);
+}
+
+#[test]
+fn return_renames_and_shift_return_opens() {
+    let mut w = Window::new("return", &["docs/a.txt"]);
+    w.select(&["docs"]);
+    w.press(Key::Enter, SHIFT);
+    w.settle();
+    assert!(w.rt.state.ops.rename.is_none());
+    assert_eq!(w.rt.state.location(), w.root.join("docs"));
+
+    w.select(&["a.txt"]);
+    w.press(Key::Enter, Mods::default());
+    assert!(w.rt.state.ops.rename.is_some());
+    w.press(Key::Escape, Mods::default());
+
+    // Behind an open palette whose field lost focus, neither key reaches the files.
+    w.press(Key::Command('k'), CMD);
+    w.rt.update(|_, tx| tx.blur());
+    w.rt.frame(1.0 / 60.0);
+    w.press(Key::Enter, Mods::default());
+    w.press(Key::Backspace, Mods::default());
+    w.settle();
+    assert!(w.rt.state.ops.rename.is_none());
+    assert!(w.exists("docs/a.txt"));
 }
 
 #[test]

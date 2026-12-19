@@ -447,7 +447,11 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
         // A dialog takes its own keys; nothing behind it hears the rest (⌘Q still quits).
         return Action::for_key(k).is_some() || !k.mods.cmd;
     }
-    if let Some(action) = Action::for_key(k) {
+    // With an overlay open, plain keys are its own, even once its field has lost focus: ⌫ and
+    // Return must not reach the files behind it.
+    let plain = !k.mods.cmd && !k.mods.ctrl;
+    let for_overlay = plain && !matches!(s.overlay, Overlay::None);
+    if !for_overlay && let Some(action) = Action::for_key(k) {
         if s.ops.rename.is_some() {
             if action.changes_files() {
                 return true;
@@ -475,12 +479,8 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if k.mods.cmd || k.mods.ctrl {
+    if !plain {
         return false;
-    }
-    if k.key == Key::Enter {
-        s.open_selected(tx);
-        return true;
     }
     s.pane_mut().key(k, tx)
 }
@@ -598,6 +598,14 @@ mod tests {
     use std::thread;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+    const SHIFT: Mods = Mods {
+        shift: true,
+        cmd: false,
+        alt: false,
+        ctrl: false,
+        logo: false,
+    };
+
     #[test]
     fn navigates_lists_three_rows_and_down_moves_selection() {
         let nanos = SystemTime::now()
@@ -709,10 +717,10 @@ mod tests {
         assert_eq!(rt.state.pane().listing.len(), 5);
         assert_eq!(rt.state.pane().listing.selected(), Some("bravo.txt"));
 
-        // Enter opens a folder; Cmd+Up returns with the folder we came from selected.
+        // ⇧Return opens a folder; Cmd+Up returns with the folder we came from selected.
         press(&mut rt, Key::Home, Mods::default());
         assert_eq!(rt.state.pane().listing.selected(), Some("inner"));
-        press(&mut rt, Key::Enter, Mods::default());
+        press(&mut rt, Key::Enter, SHIFT);
         wait_loaded(&mut rt);
         assert_eq!(rt.state.pane().history.current(), dir.join("inner"));
         press(&mut rt, Key::Up, cmd);
@@ -781,7 +789,7 @@ mod tests {
 
         // Opening the symlink lists the real folder under the symlink's path.
         rt.update(|s: &mut State, _: &mut Tx| s.select("shortcut"));
-        press(&mut rt, Key::Enter, Mods::default());
+        press(&mut rt, Key::Enter, SHIFT);
         wait_loaded(&mut rt);
         let shortcut = here.join("shortcut");
         assert_eq!(rt.state.pane().history.current(), shortcut);
@@ -791,7 +799,7 @@ mod tests {
 
         // Deeper, then Cmd+Up twice walks back through the symlink, not to `elsewhere`.
         rt.update(|s: &mut State, _: &mut Tx| s.select("inside"));
-        press(&mut rt, Key::Enter, Mods::default());
+        press(&mut rt, Key::Enter, SHIFT);
         wait_loaded(&mut rt);
         assert_eq!(rt.state.pane().history.current(), shortcut.join("inside"));
         let cmd = Mods {
@@ -937,7 +945,7 @@ mod tests {
         rt.update(|s: &mut State, tx: &mut Tx| s.navigate(root.join("right"), tx));
         wait_loaded(&mut rt);
 
-        // ⌥⌘← focuses the left Pane; Return opens its selection there only.
+        // ⌥⌘← focuses the left Pane; ⇧Return opens its selection there only.
         let alt_cmd = Mods {
             cmd: true,
             alt: true,
@@ -946,7 +954,7 @@ mod tests {
         press(&mut rt, Key::Left, alt_cmd);
         assert_eq!(rt.state.tabs.active().focus(), Side::Left);
         press(&mut rt, Key::Down, Mods::default());
-        press(&mut rt, Key::Enter, Mods::default());
+        press(&mut rt, Key::Enter, SHIFT);
         wait_loaded(&mut rt);
         assert_eq!(rt.state.location(), root.join("left/inner"));
         let locations: Vec<_> = rt

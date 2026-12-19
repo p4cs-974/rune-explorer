@@ -16,7 +16,7 @@ scripts/bundle.sh [--install]           # target/Rune Explorer.app, signed; --in
 
 **Keys** follow Finder. ⌘K opens the command palette: every command with its shortcut, fuzzy
 matched as you type, ↑/↓ and Return to run, Escape to close. In the list: ↑/↓, Home/End select;
-type a name's first letters to jump to it; Return, ⌘↓ or ⌘O opens; ⌘↑ goes to the enclosing
+type a name's first letters to jump to it; ⇧Return, ⌘↓ or ⌘O opens; ⌘↑ goes to the enclosing
 folder; ⌘[ / ⌘] (or ⌘← / ⌘→) go back and forward; ⇧⌘. shows hidden files; ⌥⌘C copies the
 selected items' paths. ⇧⌘C/H/D/O/A/U and ⌥⌘L go to Computer, Home, Desktop, Documents,
 Applications, Utilities and Downloads. Double-click opens; files open in their default app, folders
@@ -33,7 +33,7 @@ images, PDF pages, text and code with highlighting, Markdown, audio and video ar
 everything else goes through an embedded QuickLook view. Size, dates and kind show for all.
 
 **File operations.** ⌘C, ⌘X and ⌘V copy, cut and paste files, to and from Finder too; ⌥⌘V moves
-what ⌘C copied. ⌘D duplicates, ⇧⌘N makes a folder and opens its name, ⇧↩ renames. ⌫ moves the
+what ⌘C copied. ⌘D duplicates, ⇧⌘N makes a folder and opens its name, Return renames. ⌫ moves the
 selection to the Trash. **⌘⌫ deletes outright**, unlike in Finder, after a confirmation; its
 *Don't ask again* is undone by *Toggle Confirmation Before Deleting Immediately* in the palette.
 ⌘Z and ⇧⌘Z undo and redo every operation since the app opened, except outright deletes; an item something
