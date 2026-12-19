@@ -8,7 +8,8 @@ mod ops;
 use rune::tok::{self, Theme, radius, type_};
 use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, text};
 
-use crate::app::{Overlay, State};
+use crate::app::State;
+use crate::windows::Overlay;
 use crate::pane::Pane;
 use crate::listing::LoadState;
 use crate::{palette, path_bar};
@@ -37,7 +38,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let t = tok::theme(dark);
     let accent = tok::accent(0, dark);
-    let tab = s.tabs.active();
+    let tab = s.win.tabs.active();
     let split = tab.is_split();
     let mut body = row()
         .key("body")
@@ -51,7 +52,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let focused = split && pane.id == s.pane().id;
         body = body.child(pane_panel(s, pane, focused, t, accent, dark));
     }
-    if s.prefs.preview {
+    if s.win.preview_shown {
         body = body.child(
             col()
                 .key("preview")
@@ -69,11 +70,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(t.bg)
         .child(titlebar(s, t, cx.titlebar_inset()));
-    if s.tabs.len() > 1 {
+    if s.win.tabs.len() > 1 {
         root = root.child(tab_bar(s, t));
     }
     root = root.child(body).children(ops::strip(s, t, dark));
-    match &s.overlay {
+    match &s.win.overlay {
         Overlay::Palette(p) => root.child(palette::view(p, s, t, accent)),
         _ => root.children(ops::prompt(s, t, dark)),
     }
@@ -86,7 +87,7 @@ const PREVIEW_W: f32 = 320.0;
 /// press in a Pane focuses it.
 fn pane_panel(s: &State, pane: &Pane, focused: bool, t: Theme, accent: Color, dark: bool) -> El {
     let id = pane.id;
-    let dropping = s.ops.drop_over == Some((id, None));
+    let dropping = s.win.drop_over == Some((id, None));
     let lit = focused || dropping;
     col()
         .key(pane.panel_key())
@@ -119,8 +120,8 @@ fn tab_bar(s: &State, t: Theme) -> El {
         .px(8.0)
         .pb(6.0)
         .gap(4.0);
-    for (i, tab) in s.tabs.iter().enumerate() {
-        let active = i == s.tabs.active_index();
+    for (i, tab) in s.win.tabs.iter().enumerate() {
+        let active = i == s.win.tabs.active_index();
         let title = crate::app::folder_title(tab.focused().location());
         bar = bar.child(
             row()
@@ -159,7 +160,7 @@ fn titlebar(s: &State, t: Theme, inset: f32) -> El {
             some => format!("{some} of {}", pane.listing.len()),
         },
     };
-    let notice = s.notice.as_deref().map(|n| {
+    let notice = s.win.notice.as_deref().map(|n| {
         text(n)
             .key("notice")
             .font(type_::BODY)

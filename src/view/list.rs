@@ -55,7 +55,7 @@ pub fn view(s: &State, pane: &Pane, t: Theme, accent: Color, dark: bool) -> El {
             pane.listing.len(),
             ROW_H,
             move |s: &State, i| row_key(s, id, i),
-            move |s: &State, i| match s.tabs.pane(id) {
+            move |s: &State, i| match s.win.tabs.pane(id) {
                 Some(pane) => row_el(s, pane, i, t, accent, dark),
                 None => el(),
             },
@@ -194,7 +194,7 @@ fn resize_handle(column: Column, t: Theme) -> El {
 }
 
 fn row_key(s: &State, id: PaneId, i: usize) -> Cow<'_, str> {
-    match s.tabs.pane(id) {
+    match s.win.tabs.pane(id) {
         Some(pane) if i < pane.listing.len() => Cow::Borrowed(&pane.listing.get(i).name),
         _ => Cow::Owned(i.to_string()),
     }
@@ -205,7 +205,7 @@ fn row_el(s: &State, pane: &Pane, i: usize, t: Theme, accent: Color, dark: bool)
     let id = pane.id;
     let selected = pane.listing.is_selected(&e.name);
     let dropping = e.kind.is_folder()
-        && matches!(&s.ops.drop_over, Some((p, Some(n))) if *p == id && **n == *e.name);
+        && matches!(&s.win.drop_over, Some((p, Some(n))) if *p == id && **n == *e.name);
     let (fg, fg2) = if selected {
         (Color::WHITE, Color::WHITE)
     } else {
@@ -227,7 +227,7 @@ fn row_el(s: &State, pane: &Pane, i: usize, t: Theme, accent: Color, dark: bool)
     };
     let w = s.prefs.widths;
 
-    let name = match s.ops.renaming(id, &e.name) {
+    let name = match s.renaming(id, &e.name) {
         Some(rename) => name_field(rename, t),
         None => text(&*e.name)
             .font(type_::TITLE)
@@ -267,7 +267,7 @@ fn row_el(s: &State, pane: &Pane, i: usize, t: Theme, accent: Color, dark: bool)
         })
         .on_drag_start(move |s: &mut State, tx: &mut Tx| {
             let selected = |p: &Pane| p.listing.is_selected(&start_name);
-            if !s.tabs.pane(id).is_some_and(selected) {
+            if !s.win.tabs.pane(id).is_some_and(selected) {
                 s.select_in(id, &start_name, tx);
             }
         })
@@ -342,7 +342,7 @@ fn name_field(rename: &Rename, t: Theme) -> El {
         .fill(t.card)
         .border(1.0, outline)
         .color(t.text)
-        .on_edit_opt(|s: &mut State| s.ops.rename.as_mut().map(|r| &mut r.edit))
+        .on_edit_opt(|s: &mut State| s.win.rename.as_mut().map(|r| &mut r.edit))
         .on_submit(|s: &mut State, tx: &mut Tx| s.commit_rename(tx))
         .on_input_key(|s: &mut State, k: &KeyEvent, tx: &mut Tx| {
             let cancel = k.key == Key::Escape;

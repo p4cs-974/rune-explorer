@@ -122,7 +122,7 @@ impl Media {
                             .radius(radius::SM)
                             .fill(t.control_track)
                             .hover(t.control_off)
-                            .on_press(|s: &mut crate::app::State| s.preview.toggle_media())
+                            .on_press(|s: &mut crate::app::State| s.win.preview.toggle_media())
                             .child(
                                 icon(if playing { &PAUSE } else { &PLAY }, 12.0).color(t.text),
                             ),

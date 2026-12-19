@@ -292,7 +292,7 @@ impl Preview {
 
 /// The panel body.
 pub fn view(s: &State, t: Theme) -> El {
-    let preview = &s.preview;
+    let preview = &s.win.preview;
     let Some(target) = preview.target.as_deref() else {
         return col()
             .key("preview-body")
@@ -578,7 +578,7 @@ mod tests {
         fs::write(dir.join("tiny.png"), TINY_PNG).unwrap();
         let mut rt = crate::app::test_runtime(dir.clone());
         rt.update(|s: &mut State, _: &mut Tx| {
-            s.prefs.preview = true;
+            s.win.preview_shown = true;
             s.select("notes.txt");
         });
         rt.frame(1.0 / 60.0);
@@ -668,7 +668,7 @@ mod tests {
         .unwrap();
         let mut rt = crate::app::test_runtime(dir.clone());
         rt.update(|s: &mut State, _: &mut Tx| {
-            s.prefs.preview = true;
+            s.win.preview_shown = true;
             s.select("notes.txt");
         });
         rt.frame(1.0 / 60.0);

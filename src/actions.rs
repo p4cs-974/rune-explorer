@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use rune::{Chord, ChordKey, ChordMod, KeyEvent, MenuItem, Tx};
 
-use crate::app::{Overlay, State};
+use crate::app::State;
+use crate::windows::{Errand, Overlay};
 use crate::listing::Column;
 use crate::ops::Direction;
 use crate::path_bar::home;
@@ -16,6 +17,7 @@ use crate::tabs::Side;
 pub enum Action {
     CommandPalette,
     Open,
+    NewWindow,
     NewFolder,
     Rename,
     Duplicate,
@@ -114,6 +116,7 @@ impl Action {
     pub const ALL: &'static [Action] = &[
         Action::CommandPalette,
         Action::Open,
+        Action::NewWindow,
         Action::NewFolder,
         Action::Rename,
         Action::Duplicate,
@@ -187,6 +190,7 @@ impl Action {
                     ]
                 },
             ),
+            NewWindow => ("New Window", "File", const { &[cmd('n')] }),
             NewFolder => ("New Folder", "File", const { &[shift_cmd('n')] }),
             Rename => (
                 "Rename",
@@ -310,31 +314,32 @@ impl Action {
             Action::StopOperations => s.ops.is_running(),
             Action::Undo => s.ops.can_undo(),
             Action::Redo => s.ops.can_redo(),
-            Action::NextTab | Action::PreviousTab => s.tabs.len() > 1,
-            Action::Tab(n) => (n as usize) <= s.tabs.len() || n == 9,
-            Action::FocusLeftPane => s.tabs.active().focus() == Side::Right,
+            Action::NextTab | Action::PreviousTab => s.win.tabs.len() > 1,
+            Action::Tab(n) => (n as usize) <= s.win.tabs.len() || n == 9,
+            Action::FocusLeftPane => s.win.tabs.active().focus() == Side::Right,
             Action::FocusRightPane => {
-                s.tabs.active().is_split() && s.tabs.active().focus() == Side::Left
+                s.win.tabs.active().is_split() && s.win.tabs.active().focus() == Side::Left
             }
             _ => true,
         }
     }
 
     /// Runs it, unless a dialog is waiting for an answer. A held key runs the file operations
-    /// once: a repeating ⌫ must not empty a folder.
+    /// and New Window once: a repeating ⌫ must not empty a folder.
     pub fn run(self, s: &mut State, tx: &mut Tx) {
-        if s.prompting() || (self.changes_files() && tx.key_repeat()) {
+        if s.prompting() || (tx.key_repeat() && (self.changes_files() || self == Action::NewWindow)) {
             return;
         }
         match self {
             Action::CommandPalette => {
-                if matches!(s.overlay, Overlay::Palette(_)) {
+                if matches!(s.win.overlay, Overlay::Palette(_)) {
                     s.close_overlay(tx);
                 } else {
                     s.open_palette(tx);
                 }
             }
             Action::Open => s.open_selected(tx),
+            Action::NewWindow => s.new_window(tx),
             Action::NewFolder => s.new_folder(),
             Action::Rename => s.start_rename(tx),
             Action::Duplicate => s.duplicate(),
@@ -372,7 +377,7 @@ impl Action {
             Action::PreviousTab => s.previous_tab(tx),
             Action::Tab(9) => s.select_tab(usize::MAX, tx),
             Action::Tab(n) => {
-                if (n as usize) <= s.tabs.len() {
+                if (n as usize) <= s.win.tabs.len() {
                     s.select_tab(n as usize - 1, tx);
                 }
             }
@@ -440,7 +445,7 @@ pub fn menu_items() -> Vec<MenuItem<State>> {
         .map(|&action| {
             let mut item =
                 MenuItem::with_action(action.title(), move |s: &mut State, tx: &mut Tx| {
-                    action.run(s, tx)
+                    s.in_front(Errand::Run(action), tx)
                 })
                 .id(format!("{action:?}"))
                 .keys_first();
@@ -573,7 +578,7 @@ mod tests {
 
         // ⌘K opens the palette; typing "enclosing" + Return goes to the parent.
         press(&mut rt, Key::Command('k'), mods(true, false));
-        assert!(matches!(rt.state.overlay, Overlay::Palette(_)));
+        assert!(matches!(rt.state.win.overlay, Overlay::Palette(_)));
         rt.frame(1.0 / 60.0);
         for ch in "enclosing".chars() {
             rt.key(KeyEvent {
@@ -582,7 +587,7 @@ mod tests {
             });
             rt.frame(1.0 / 60.0);
         }
-        match &rt.state.overlay {
+        match &rt.state.win.overlay {
             Overlay::Palette(p) => assert_eq!(p.query.text, "enclosing"),
             _ => panic!("palette closed while typing"),
         }
@@ -592,7 +597,7 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         wait_loaded(&mut rt);
-        assert!(matches!(rt.state.overlay, Overlay::None));
+        assert!(matches!(rt.state.win.overlay, Overlay::None));
         assert_eq!(rt.state.location(), root.as_path());
 
         std::fs::remove_dir_all(&root).unwrap();

@@ -90,11 +90,11 @@ fn strip_row(job: &JobStatus, t: Theme, kit: &Kit) -> El {
 
 /// The dialog waiting for an answer, if any.
 pub fn prompt(s: &State, t: Theme, dark: bool) -> Option<El> {
-    if let Some(confirm) = &s.ops.confirm {
+    if let Some(confirm) = &s.win.confirm {
         return Some(confirm_delete(confirm, t, dark));
     }
     s.clash()
-        .map(|(id, clash)| name_clash(id, clash, s.ops.apply_to_all, t, dark))
+        .map(|(id, clash)| name_clash(id, clash, s.win.apply_to_all, t, dark))
 }
 
 fn confirm_delete(confirm: &ConfirmDelete, t: Theme, dark: bool) -> El {
@@ -107,7 +107,7 @@ fn confirm_delete(confirm: &ConfirmDelete, t: Theme, dark: bool) -> El {
     let check = Checkbox::new(confirm.dont_ask_again)
         .label("Don’t ask again")
         .on_toggle(|s: &mut State| {
-            if let Some(confirm) = &mut s.ops.confirm {
+            if let Some(confirm) = &mut s.win.confirm {
                 confirm.dont_ask_again = !confirm.dont_ask_again;
             }
         })
@@ -152,7 +152,7 @@ fn name_clash(id: JobId, clash: &Clash, apply_to_all: bool, t: Theme, dark: bool
     } else {
         "Keep both, or replace the one there? It goes to the Trash."
     };
-    let toggle = |s: &mut State| s.ops.apply_to_all = !s.ops.apply_to_all;
+    let toggle = |s: &mut State| s.win.apply_to_all = !s.win.apply_to_all;
     let check = Checkbox::new(apply_to_all)
         .label("Apply to all")
         .on_toggle(toggle)

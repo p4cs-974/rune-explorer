@@ -5,7 +5,8 @@ use rune::tok::{Theme, radius, type_};
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 
 use crate::actions::Action;
-use crate::app::{Overlay, State};
+use crate::app::State;
+use crate::windows::Overlay;
 
 pub struct Palette {
     pub query: TextEdit,
@@ -103,12 +104,12 @@ pub fn view(p: &Palette, s: &State, t: Theme, accent: Color) -> El {
         .grow(1.0)
         .color(t.text)
         .placeholder("Search commands", t.text_secondary)
-        .on_edit_opt(|s: &mut State| match &mut s.overlay {
+        .on_edit_opt(|s: &mut State| match &mut s.win.overlay {
             Overlay::Palette(p) => Some(&mut p.query),
             _ => None,
         })
         .on_input_change(|s: &mut State, tx: &mut Tx| {
-            if let Overlay::Palette(p) = &mut s.overlay {
+            if let Overlay::Palette(p) = &mut s.win.overlay {
                 p.picked = 0;
             }
             tx.scroll_to_y("palette-list", 0.0);
@@ -126,7 +127,7 @@ pub fn view(p: &Palette, s: &State, t: Theme, accent: Color) -> El {
                 }
                 _ => return false,
             };
-            if let Overlay::Palette(p) = &mut s.overlay {
+            if let Overlay::Palette(p) = &mut s.win.overlay {
                 let last = matches(&p.query.text).len().saturating_sub(1);
                 p.picked = p.picked.saturating_add_signed(step).min(last);
                 tx.scroll_into_view_in("palette-list", format!("palette-row-{}", p.picked));
@@ -134,7 +135,7 @@ pub fn view(p: &Palette, s: &State, t: Theme, accent: Color) -> El {
             true
         })
         .on_submit(|s: &mut State, tx: &mut Tx| {
-            let action = match &s.overlay {
+            let action = match &s.win.overlay {
                 Overlay::Palette(p) => matches(&p.query.text).get(p.picked).copied(),
                 _ => None,
             };

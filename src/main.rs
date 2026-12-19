@@ -16,6 +16,7 @@ mod preview;
 mod settings;
 mod tabs;
 mod view;
+mod windows;
 
 fn main() {
     // Without Rune's tooling, `--snap`/`--tree`/`--script` are ignored and the app would open a
