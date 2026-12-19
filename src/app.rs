@@ -40,7 +40,9 @@ pub struct State {
     pub blood: Blood,
     pub viewer: Viewer,
     pub wakers: Wakers,
-    settings: Settings,
+    pub(crate) settings: Settings,
+    pub(crate) restoring: Vec<windows::Layout>,
+    remember: bool,
 }
 
 /// `rune-explorer [PATH]`: PATH if given, else $HOME.
@@ -76,6 +78,8 @@ fn state_at(path: PathBuf, settings: Settings) -> State {
         viewer: Viewer::default(),
         wakers,
         settings,
+        restoring: Vec::new(),
+        remember: false,
     }
 }
 
@@ -388,14 +392,19 @@ impl State {
 }
 
 fn init() -> State {
-    state_at(start_dir(), Settings::open())
+    let mut s = state_at(start_dir(), Settings::open());
+    s.remember = std::env::args_os().len() == 1;
+    if s.remember && s.prefs.restore {
+        s.restore_session();
+    }
+    s
 }
 
 /// Runs before the first frame with the waker background threads signal, so the first read of
 /// $HOME starts before anything is drawn.
 fn setup(s: &mut State, wake: Waker) {
     s.wakers.add(MAIN, wake);
-    s.pane_mut().start_load();
+    for pane in s.win.tabs.panes_mut() { pane.start_load(); }
 }
 
 /// Drains queued reader updates for every Pane of the window, bounded so one frame never absorbs a whole
@@ -406,6 +415,10 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     const MAX_ENTRIES_PER_POLL: usize = 131_072;
     // What only this window shows, and what others show too.
     let mut changed = s.run_errands(tx);
+    for layout in std::mem::take(&mut s.restoring) {
+        s.open_window(Some(layout), tx);
+        changed = true;
+    }
     let mut shared = false;
     let mut more = false;
     for pane in s.win.tabs.panes_mut() {
@@ -563,6 +576,7 @@ fn app_of(spec: AppSpec<State>) -> rune::App<State> {
             }
         })
         .on_quit_cleanup(QUIT_CLEANUP, |s, cleanup, _| {
+            if s.remember { s.save_session(); }
             let stopped = s.stop_for_quit();
             std::thread::spawn(move || {
                 stopped();

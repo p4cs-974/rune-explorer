@@ -137,7 +137,18 @@ pub fn view(s: &State, t: Theme, dark: bool) -> El {
             ],
             t,
         ))
-        .child(group("Search", search, t));
+        .child(group("Search", search, t))
+        .child(group("Windows", vec![
+            setting("setting-restore", "Restore tabs and windows", "Reopen folders from the last quit. Turning this off clears saved paths.", s.prefs.restore, |s, _| {
+                s.prefs.restore = !s.prefs.restore;
+                s.save_settings();
+                if !s.prefs.restore { s.save_session(); }
+            }),
+            setting("setting-dialog", "Dialog Helper", "Send the current folder to an Open or Save panel. Requires Accessibility.", s.prefs.dialog, |s, _| {
+                s.prefs.dialog = !s.prefs.dialog;
+                s.save_settings();
+            }),
+        ], t));
 
     col()
         .key(PAGE)

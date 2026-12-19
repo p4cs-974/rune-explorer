@@ -59,7 +59,41 @@ pub struct Window {
     pub drop_over: Option<(PaneId, Option<String>)>,
 }
 
+type SavedTab = (String, Option<String>, bool);
+pub(crate) type Layout = (Vec<SavedTab>, usize, bool);
+
 impl Window {
+    fn layout(&self) -> Layout {
+        let tabs = self.tabs.iter().map(|tab| {
+            let mut panes = tab.panes().map(|(_, p)| p.location().to_str().unwrap_or_default().to_owned());
+            (panes.next().unwrap(), panes.next(), tab.focus() == crate::tabs::Side::Right)
+        }).collect();
+        (tabs, self.tabs.active_index(), self.preview_shown)
+    }
+
+    fn restore(&mut self, (tabs, active, preview): Layout, prefs: &Saved, wake: &Waker) {
+        let fallback = self.tabs.active().focused().location().to_owned();
+        let mut missing = false;
+        let mut pane = |path: String| {
+            let path = PathBuf::from(path);
+            let path = if path.is_absolute() && path.is_dir() { path } else {
+                missing = true;
+                fallback.clone()
+            };
+            Pane::new(path, prefs, wake.clone())
+        };
+        for (i, (left, right, focus_right)) in tabs.into_iter().enumerate() {
+            let mut tab = Tab::new(pane(left));
+            if let Some(path) = right {
+                tab.set_split(true, |_| pane(path));
+                if !focus_right { tab.set_focus(crate::tabs::Side::Left); }
+            }
+            if i == 0 { self.tabs = Tabs::new(tab); } else { self.tabs.open(tab); }
+        }
+        self.tabs.select(active);
+        self.preview_shown = preview;
+        if missing { self.notice = Some("Unavailable folders reopened at Home".into()); }
+    }
     /// The app's first window at `path`, not yet reading.
     pub fn main(path: PathBuf, prefs: &Saved, wake: &Waker) -> Window {
         Window::new(MAIN.to_string(), path, prefs, wake)
@@ -165,6 +199,26 @@ pub fn on_close(s: &mut State, tx: &mut Tx) {
 }
 
 impl State {
+    pub fn save_session(&mut self) {
+        let mut layouts = Vec::new();
+        if self.prefs.restore {
+            let mut windows: Vec<_> = self.windows().filter(|w| w.open).collect();
+            windows.sort_by_key(|w| w.key == self.front);
+            layouts.extend(windows.into_iter().map(Window::layout));
+        }
+        if let Err(e) = self.settings.prefs.set("windows", &layouts) {
+            eprintln!("Could not save windows: {e:?}");
+        }
+    }
+
+    pub fn restore_session(&mut self) {
+        let Some(layouts) = self.settings.prefs.get::<Vec<Layout>>("windows") else { return };
+        let mut layouts = layouts.into_iter().filter(|l| !l.0.is_empty());
+        if let Some(first) = layouts.next() {
+            self.win.restore(first, &self.prefs, &self.wakers.all());
+            self.restoring.extend(layouts);
+        }
+    }
     pub fn windows(&self) -> impl Iterator<Item = &Window> {
         std::iter::once(&self.win).chain(&self.others)
     }
@@ -201,12 +255,19 @@ impl State {
 
     /// ⌘N: a window where the app starts, a little below and right of this one.
     pub fn new_window(&mut self, tx: &mut Tx) {
+        self.open_window(None, tx);
+    }
+
+    pub fn open_window(&mut self, layout: Option<Layout>, tx: &mut Tx) {
         self.opened += 1;
         let key = format!("window-{}", self.opened);
         let path = self.start.clone();
-        let title = app::folder_title(&path);
         let mut window = Window::new(key.clone(), path, &self.prefs, &self.wakers.all());
-        window.tabs.active_mut().focused_mut().start_load();
+        if let Some(layout) = layout {
+            window.restore(layout, &self.prefs, &self.wakers.all());
+        }
+        let title = app::folder_title(window.tabs.active().focused().location());
+        for pane in window.tabs.panes_mut() { pane.start_load(); }
 
         let size = self
             .win
@@ -339,6 +400,29 @@ mod tests {
         assert_eq!(rt.shared_window_keys(), [SECOND]);
         in_window(&mut rt, SECOND, wait_loaded);
         rt
+    }
+
+    #[test]
+    fn session_restores_windows_split_and_missing_paths() {
+        let dir = fixture("session");
+        let mut rt = two_windows(&dir);
+        rt.update(|s, tx| {
+            s.new_tab(tx);
+            s.toggle_split(tx);
+            s.navigate(dir.join("sub"), tx);
+            s.save_session();
+            s.others.clear();
+            s.win.tabs.select(0);
+            fs::remove_dir_all(dir.join("sub")).unwrap();
+            s.restore_session();
+            assert_eq!(s.win.tabs.active_index(), 1);
+            assert_eq!(s.win.tabs.active().focus(), crate::tabs::Side::Right);
+            assert_eq!(s.location(), dir);
+            assert!(s.win.notice.is_some());
+            assert_eq!(s.restoring.len(), 1);
+            s.restoring.clear();
+        });
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

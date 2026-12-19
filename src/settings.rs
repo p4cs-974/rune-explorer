@@ -66,6 +66,8 @@ pub struct Saved {
     pub confirm_delete: bool,
     /// Search with the Blood Tools instead of the built-in search.
     pub blood: bool,
+    pub dialog: bool,
+    pub restore: bool,
 }
 
 impl Default for Saved {
@@ -77,12 +79,14 @@ impl Default for Saved {
             preview: false,
             confirm_delete: true,
             blood: false,
+            dialog: false,
+            restore: true,
         }
     }
 }
 
 pub struct Settings {
-    prefs: Prefs,
+    pub(crate) prefs: Prefs,
 }
 
 const HIDDEN: &str = "show_hidden";
@@ -138,6 +142,8 @@ impl Settings {
             preview: self.prefs.get(PREVIEW).unwrap_or(d.preview),
             confirm_delete: self.prefs.get(CONFIRM_DELETE).unwrap_or(d.confirm_delete),
             blood: self.prefs.get(BLOOD).unwrap_or(d.blood),
+            dialog: self.prefs.get("dialog_helper").unwrap_or(d.dialog),
+            restore: self.prefs.get("restore_windows").unwrap_or(d.restore),
         }
     }
 
@@ -182,6 +188,12 @@ impl Settings {
             }
             if before.blood != now.blood {
                 self.prefs.set(BLOOD, &now.blood)?;
+            }
+            if before.dialog != now.dialog {
+                self.prefs.set("dialog_helper", &now.dialog)?;
+            }
+            if before.restore != now.restore {
+                self.prefs.set("restore_windows", &now.restore)?;
             }
             Ok::<(), rune::prefs::PrefsError>(())
         })();
@@ -233,6 +245,8 @@ mod tests {
             preview: true,
             confirm_delete: false,
             blood: true,
+            dialog: true,
+            restore: false,
         };
         s.save(&now);
         let reopened = Settings {
