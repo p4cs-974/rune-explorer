@@ -9,12 +9,14 @@ use std::time::Duration;
 use rune::{AppSpec, Key, KeyEvent, QuitResponse, TextEdit, Tx, Waker};
 
 use crate::actions::Action;
+use crate::blood_switch::{Blood, Check};
 use crate::file_ops::FileOps;
 use crate::file_viewer::{self, Request};
 use crate::listing::{Column, Sort};
 use crate::palette::Palette;
 use crate::pane::{Pane, PaneId};
 use crate::path_bar::{self, Target};
+use crate::search_bar;
 use crate::settings::{Saved, Settings, Widths};
 use crate::tabs::{Side, Tab};
 use crate::windows::{self, Errand, MAIN, Overlay, Wakers, Window};
@@ -36,6 +38,7 @@ pub struct State {
     pub prefs: Saved,
     /// The Operation Queue and the Undo History.
     pub ops: FileOps,
+    pub blood: Blood,
     pub wakers: Wakers,
     settings: Settings,
     notices: (Sender<String>, Receiver<String>),
@@ -70,6 +73,7 @@ fn state_at(path: PathBuf, settings: Settings) -> State {
         errands: Vec::new(),
         prefs,
         ops: FileOps::new(wake),
+        blood: Blood::default(),
         wakers,
         settings,
         notices: mpsc::channel(),
@@ -101,6 +105,7 @@ impl State {
             self.close_overlay(tx);
             self.win.tabs.active_mut().set_focus(side);
             self.retitle(tx);
+            tx.blur();
             tx.instant();
         }
     }
@@ -169,6 +174,7 @@ impl State {
         self.commit_rename(tx);
         self.close_overlay(tx);
         self.win.notice = None;
+        tx.blur();
         tx.instant();
         self.retitle(tx);
     }
@@ -253,7 +259,7 @@ impl State {
         self.prefs.show_hidden = !self.prefs.show_hidden;
         let on = self.prefs.show_hidden;
         for pane in self.panes_mut() {
-            pane.listing.set_show_hidden(on);
+            pane.set_show_hidden(on, tx);
         }
         self.save_settings();
         tx.instant();
@@ -290,6 +296,14 @@ impl State {
     /// Persists hidden files, sort and widths, writing only what changed.
     pub fn save_settings(&mut self) {
         self.settings.save(&self.prefs);
+    }
+
+    pub fn blood_check(&self) -> Option<Check> {
+        self.settings.blood_check()
+    }
+
+    pub fn save_blood_check(&mut self, check: &Check) {
+        self.settings.save_blood_check(check);
     }
 
     pub fn open_palette(&mut self, tx: &mut Tx) {
@@ -414,6 +428,7 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         s.home_of_mut(None).notice = Some(notice);
         shared = true;
     }
+    shared |= s.poll_blood(tx);
     shared |= s.poll_ops(tx);
     changed |= s.poll_names(tx);
     let target = s.win.preview_shown.then(|| s.pane().selected_item()).flatten();
@@ -451,7 +466,16 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
     // Return must not reach the files behind it.
     let plain = !k.mods.cmd && !k.mods.ctrl;
     let for_overlay = plain && !matches!(s.win.overlay, Overlay::None);
-    if !for_overlay && let Some(action) = Action::for_key(k) {
+    // What a focused search field passes on, such as ⌘⌫ with nothing to delete, was meant for the
+    // text and never for the files.
+    let typing = search_bar::typing(tx);
+    if !for_overlay
+        && !(typing && plain)
+        && let Some(action) = Action::for_key(k)
+    {
+        if typing && action.changes_files() {
+            return true;
+        }
         if s.win.rename.is_some() {
             if action.changes_files() {
                 return true;
@@ -479,8 +503,15 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if !plain {
+    if !plain || typing {
         return false;
+    }
+    if k.key == Key::Escape && s.pane().search.is_some() {
+        s.close_search(tx);
+        return true;
+    }
+    if k.key == Key::Up && s.leave_results(tx) {
+        return true;
     }
     // Moving the selection concerns this window alone: the others needn't redraw.
     tx.local_only();

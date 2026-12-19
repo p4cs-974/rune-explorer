@@ -53,6 +53,28 @@ folders, A applies the answer to the rest.
 ⇧↑/⇧↓, ⇧-click, ⌘-click and ⌘A select several items. Drag them out to other apps, including
 their Open and Save windows; files dropped on a Pane, or on a folder in it, are copied there.
 
+**Search.** ⌘F looks in the names of everything below the focused Pane's folder, ⇧⌘F inside the
+files; pressing the other one switches and keeps the text. Results appear as they are found. Return
+or ↓ goes into them, and every key works there as it does on files: Return renames, ⇧Return opens,
+⌫ moves to the Trash. ⌘R shows a result in its folder. Escape brings the folder back as it was.
+
+Letter case never matters, and the text is looked for exactly as typed, within one name or one
+line. Files that Git ignores are searched too. Hidden files are searched while ⇧⌘. shows them;
+otherwise the search bar says they were left out, along with anything that couldn't be read or that
+iCloud hasn't downloaded.
+
+**Blood Tools.** Search runs inside the app. *Search with the Blood Tools or Built In* in the
+palette, off by default, uses `bfd` and `bgrep` instead: closed source, for Apple silicon only. The
+app downloads them from the `anomalyco/tap` formulas into
+`~/Library/Application Support/Rune Explorer/bin`, checks their sha256 and tries them on a small
+folder before using them. They update only when you run *Update Blood Tools*; with the toggle on the
+app looks once a day whether there is something newer, and with it off it never connects for them.
+When they can't run, the built-in search takes over and the search bar says so.
+
+**Windows.** ⌘N opens another window where the app starts. Each has its own Tabs, Panes and Preview
+Panel; operations, undo and settings are shared. Closing a window leaves its operations running.
+Folders opened from other apps go to the window in front.
+
 **Path bar.** Click the path at the top (or press ⇧⌘G) to type a location: `~` and `..` work,
 Tab completes a folder name, Return goes there, Escape cancels. Clicking a folder in the path goes
 straight to it.

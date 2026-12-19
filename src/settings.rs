@@ -1,10 +1,12 @@
 //! Global settings that outlive a launch: hidden files, sort, column widths, whether the
-//! Preview Panel shows and whether deleting outright asks first. They apply to
-//! every folder, never per folder. Stored with Rune's prefs (`prefs.json` under
+//! Preview Panel shows, whether deleting outright asks first and whether the Blood Tools do the
+//! searching. They apply to every folder, never per folder. Stored with Rune's prefs (`prefs.json` under
 //! `~/Library/Application Support/<bundle id>/`; `RUNE_PREFS_DIR` moves it for tests).
 
 use rune::prefs::Prefs;
 
+use crate::blood_switch::Check;
+use crate::blood_tools::Builds;
 use crate::file_viewer::BUNDLE_ID;
 use crate::listing::{Column, Sort};
 
@@ -62,6 +64,8 @@ pub struct Saved {
     pub preview: bool,
     /// Deleting outright (⌘⌫) asks first.
     pub confirm_delete: bool,
+    /// Search with the Blood Tools instead of the built-in search.
+    pub blood: bool,
 }
 
 impl Default for Saved {
@@ -72,6 +76,7 @@ impl Default for Saved {
             widths: Widths::default(),
             preview: false,
             confirm_delete: true,
+            blood: false,
         }
     }
 }
@@ -85,6 +90,8 @@ const SORT: &str = "sort";
 const WIDTHS: &str = "column_widths";
 const PREVIEW: &str = "preview_panel";
 const CONFIRM_DELETE: &str = "confirm_delete";
+const BLOOD: &str = "blood_tools";
+const BLOOD_CHECK: &str = "blood_check";
 
 impl Settings {
     pub fn open() -> Settings {
@@ -130,6 +137,22 @@ impl Settings {
             widths,
             preview: self.prefs.get(PREVIEW).unwrap_or(d.preview),
             confirm_delete: self.prefs.get(CONFIRM_DELETE).unwrap_or(d.confirm_delete),
+            blood: self.prefs.get(BLOOD).unwrap_or(d.blood),
+        }
+    }
+
+    /// The last daily check for newer Blood Tools.
+    pub fn blood_check(&self) -> Option<Check> {
+        let (at, bfd, bgrep) = self.prefs.get(BLOOD_CHECK)?;
+        let offered = Builds { bfd, bgrep };
+        Some(Check { at, offered })
+    }
+
+    pub fn save_blood_check(&mut self, check: &Check) {
+        let Builds { bfd, bgrep } = &check.offered;
+        let value = (check.at, bfd.clone(), bgrep.clone());
+        if let Err(err) = self.prefs.set(BLOOD_CHECK, &value) {
+            eprintln!("rune-explorer: could not save settings: {err:?}");
         }
     }
 
@@ -156,6 +179,9 @@ impl Settings {
             }
             if before.confirm_delete != now.confirm_delete {
                 self.prefs.set(CONFIRM_DELETE, &now.confirm_delete)?;
+            }
+            if before.blood != now.blood {
+                self.prefs.set(BLOOD, &now.blood)?;
             }
             Ok::<(), rune::prefs::PrefsError>(())
         })();
@@ -206,6 +232,7 @@ mod tests {
             widths: Widths::default().with(Column::Kind, 5000.0),
             preview: true,
             confirm_delete: false,
+            blood: true,
         };
         s.save(&now);
         let reopened = Settings {

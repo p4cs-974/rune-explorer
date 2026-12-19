@@ -1,30 +1,64 @@
-//! Back/forward stacks of visited paths.
+//! Back/forward stacks of visited places: folders, and searches of them that were left with
+//! results on screen, so going back brings the results back.
 
 use std::path::{Path, PathBuf};
 
+use crate::search::What;
+
+/// A search as it was left.
+pub struct PastSearch {
+    pub text: String,
+    pub what: What,
+    /// Names of the selected results.
+    pub selected: Vec<Box<str>>,
+}
+
+struct Place {
+    path: PathBuf,
+    search: Option<PastSearch>,
+}
+
 pub struct History {
-    back: Vec<PathBuf>,
-    current: PathBuf,
-    forward: Vec<PathBuf>,
+    back: Vec<Place>,
+    current: Place,
+    forward: Vec<Place>,
 }
 
 impl History {
     pub fn new(start: PathBuf) -> History {
         History {
             back: Vec::new(),
-            current: start,
+            current: Place {
+                path: start,
+                search: None,
+            },
             forward: Vec::new(),
         }
     }
 
     pub fn current(&self) -> &Path {
-        &self.current
+        &self.current.path
+    }
+
+    /// Records the search the current place is left with.
+    pub fn keep_search(&mut self, search: Option<PastSearch>) {
+        self.current.search = search;
+    }
+
+    /// The search the current place was left with, to run again.
+    pub fn take_search(&mut self) -> Option<PastSearch> {
+        self.current.search.take()
     }
 
     pub fn go(&mut self, to: PathBuf) {
-        if to == self.current {
+        if to == self.current.path {
+            self.current.search = None;
             return;
         }
+        let to = Place {
+            path: to,
+            search: None,
+        };
         let prev = std::mem::replace(&mut self.current, to);
         self.back.push(prev);
         self.forward.clear();

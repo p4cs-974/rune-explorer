@@ -11,6 +11,7 @@ use crate::windows::{Errand, Overlay};
 use crate::listing::Column;
 use crate::ops::Direction;
 use crate::path_bar::home;
+use crate::search::What;
 use crate::tabs::Side;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +20,9 @@ pub enum Action {
     Open,
     NewWindow,
     NewFolder,
+    SearchNames,
+    SearchContents,
+    ShowInFolder,
     Rename,
     Duplicate,
     MoveToTrash,
@@ -33,6 +37,8 @@ pub enum Action {
     CopyPath,
     StopOperations,
     ToggleConfirmDelete,
+    ToggleBlood,
+    UpdateBlood,
     ToggleHidden,
     SortByName,
     SortByKind,
@@ -118,6 +124,9 @@ impl Action {
         Action::Open,
         Action::NewWindow,
         Action::NewFolder,
+        Action::SearchNames,
+        Action::SearchContents,
+        Action::ShowInFolder,
         Action::Rename,
         Action::Duplicate,
         Action::MoveToTrash,
@@ -165,6 +174,8 @@ impl Action {
         Action::FocusRightPane,
         Action::TogglePreview,
         Action::ToggleConfirmDelete,
+        Action::ToggleBlood,
+        Action::UpdateBlood,
         Action::MakeDefaultViewer,
         Action::RestoreFinderViewer,
     ];
@@ -192,6 +203,9 @@ impl Action {
             ),
             NewWindow => ("New Window", "File", const { &[cmd('n')] }),
             NewFolder => ("New Folder", "File", const { &[shift_cmd('n')] }),
+            SearchNames => ("Search Names…", "File", const { &[cmd('f')] }),
+            SearchContents => ("Search Contents…", "File", const { &[shift_cmd('f')] }),
+            ShowInFolder => ("Show in Enclosing Folder", "File", const { &[cmd('r')] }),
             Rename => (
                 "Rename",
                 "File",
@@ -279,6 +293,8 @@ impl Action {
                 const { &[shift_cmd('p')] },
             ),
             ToggleConfirmDelete => ("Toggle Confirmation Before Deleting Immediately", "", &[]),
+            ToggleBlood => ("Search with the Blood Tools or Built In", "", &[]),
+            UpdateBlood => ("Update Blood Tools", "", &[]),
             MakeDefaultViewer => ("Make Rune Explorer the Default File Viewer", "", &[]),
             RestoreFinderViewer => ("Make Finder the Default File Viewer", "", &[]),
         }
@@ -305,12 +321,16 @@ impl Action {
             Action::Back => s.pane().history.can_back(),
             Action::Forward => s.pane().history.can_forward(),
             Action::EnclosingFolder => s.location().parent().is_some(),
+            Action::ShowInFolder => {
+                s.pane().results_shown() && s.pane().listing.selected().is_some()
+            }
             Action::Open | Action::Rename => s.pane().listing.selected().is_some(),
             Action::Duplicate
             | Action::MoveToTrash
             | Action::DeleteOutright
             | Action::Cut
             | Action::Copy => s.pane().listing.selection_len() > 0,
+            Action::UpdateBlood => s.prefs.blood,
             Action::StopOperations => s.ops.is_running(),
             Action::Undo => s.ops.can_undo(),
             Action::Redo => s.ops.can_redo(),
@@ -340,7 +360,10 @@ impl Action {
             }
             Action::Open => s.open_selected(tx),
             Action::NewWindow => s.new_window(tx),
-            Action::NewFolder => s.new_folder(),
+            Action::NewFolder => s.new_folder(tx),
+            Action::SearchNames => s.open_search(What::Names, tx),
+            Action::SearchContents => s.open_search(What::Contents, tx),
+            Action::ShowInFolder => s.show_in_folder(tx),
             Action::Rename => s.start_rename(tx),
             Action::Duplicate => s.duplicate(),
             Action::MoveToTrash => s.move_to_trash(),
@@ -355,6 +378,8 @@ impl Action {
             Action::SelectAll => s.pane_mut().listing.select_all(),
             Action::CopyPath => s.copy_path(tx),
             Action::ToggleConfirmDelete => s.toggle_confirm_delete(),
+            Action::ToggleBlood => s.toggle_blood(tx),
+            Action::UpdateBlood => s.update_blood(),
             Action::ToggleHidden => s.toggle_hidden(tx),
             Action::SortByName => s.sort_by(Column::Name, tx),
             Action::SortByKind => s.sort_by(Column::Kind, tx),

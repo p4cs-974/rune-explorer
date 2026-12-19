@@ -3,7 +3,7 @@
 //! Selection is stored by name (single source of truth); its row is derived,
 //! so it stays stable while batches arrive and can be set before load.
 
-use crate::fs_reader::{Entry, Kind};
+use crate::fs_reader::{Entry, Kind, leaf};
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -340,14 +340,21 @@ fn cmp_name(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// Natural order of two entries' names: by the items' own names, then, for search results from
+/// different folders, by their whole paths.
+#[inline]
+fn cmp_item(a: &str, b: &str) -> Ordering {
+    cmp_name(leaf(a), leaf(b)).then_with(|| a.cmp(b))
+}
+
 #[inline]
 fn cmp_key(ka: u128, a: &Entry, kb: u128, b: &Entry) -> Ordering {
     if (ka | kb) & NON_ASCII_KEY == 0 {
-        ka.cmp(&kb).then_with(|| cmp_name(&a.name, &b.name))
+        ka.cmp(&kb).then_with(|| cmp_item(&a.name, &b.name))
     } else {
         let fa = ka & FILE_BIT != 0;
         let fb = kb & FILE_BIT != 0;
-        fa.cmp(&fb).then_with(|| cmp_name(&a.name, &b.name))
+        fa.cmp(&fb).then_with(|| cmp_item(&a.name, &b.name))
     }
 }
 
@@ -374,7 +381,7 @@ fn cmp_name_desc(a: u32, b: u32, entries: &[Entry], keys: &[u128]) -> Ordering {
         } else {
             Ordering::Equal
         };
-        ord.then_with(|| cmp_name(&entries[b as usize].name, &entries[a as usize].name))
+        ord.then_with(|| cmp_item(&entries[b as usize].name, &entries[a as usize].name))
     })
 }
 
@@ -541,7 +548,7 @@ impl Listing {
         let mut added = Vec::with_capacity(batch.len());
         for (i, e) in batch.into_iter().enumerate() {
             let visible = self.show_hidden || !e.hidden;
-            self.keys.push(name_key(&e.name, is_dir(&e)));
+            self.keys.push(name_key(e.leaf(), is_dir(&e)));
             self.entries.push(e);
             if visible {
                 added.push(base + i as u32);
@@ -701,7 +708,7 @@ impl Listing {
             .partition_point(|&i| is_dir(&entries[i as usize]));
         let (dir_rows, file_rows) = self.order.split_at(dirs);
         let by_name = |&i: &u32| {
-            let ord = cmp_name(&entries[i as usize].name, name);
+            let ord = cmp_item(&entries[i as usize].name, name);
             if descending { ord.reverse() } else { ord }
         };
         if let Ok(row) = dir_rows.binary_search_by(by_name) {
@@ -871,7 +878,7 @@ impl Listing {
 
     /// Applies current settings in one pass: rebuilding the filtered order if
     /// show_hidden changed, then sorting once for the current sort.
-    fn apply_settings(&mut self, show_hidden: bool, sort: Sort) {
+    pub(crate) fn apply_settings(&mut self, show_hidden: bool, sort: Sort) {
         let hidden_changed = self.show_hidden != show_hidden;
         let sort_changed = self.sort != sort;
         if !hidden_changed && !sort_changed {
@@ -905,9 +912,19 @@ impl Listing {
     /// `self`, carrying selection/cursor/anchor over by name, and applying
     /// `select_names` (the names that exist) when given. The caller reveals the
     /// cursor after a selection replacement.
-    pub(crate) fn swap_in(&mut self, mut fresh: Listing, select_names: Option<Vec<Box<str>>>) {
+    pub(crate) fn swap_in(&mut self, fresh: Listing, select_names: Option<Vec<Box<str>>>) {
+        let row = self.selected_row();
+        self.swap_in_at(fresh, select_names, row);
+    }
+
+    /// `swap_in` with the row the cursor was on, for when its name has changed already.
+    fn swap_in_at(
+        &mut self,
+        mut fresh: Listing,
+        select_names: Option<Vec<Box<str>>>,
+        old_cursor_row: Option<usize>,
+    ) {
         let old_version = self.version;
-        let old_cursor_row = self.selected_row();
         let old_hint = self.selected_hint.get();
         let cursor = self.cursor.take();
         let anchor = self.anchor.take();
@@ -953,13 +970,39 @@ impl Listing {
         *self = fresh;
     }
 
+    /// Takes over from `shown`, whose rows are on screen: they redraw.
+    pub fn succeed(&mut self, shown: &Listing) {
+        self.version = shown.version.wrapping_add(1);
+    }
+
+    /// Follows renamed and vanished items without reading anything again: `now` gives an entry's
+    /// new name, or `None` when it is gone. What was selected stays selected.
+    pub fn amend(&mut self, now: impl Fn(&str) -> Option<Box<str>>) {
+        let mut fresh = Listing::new(self.show_hidden, self.sort);
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            if let Some(name) = now(&entry.name) {
+                kept.push(entry.renamed(name));
+            }
+        }
+        fresh.push(kept);
+        fresh.state = std::mem::replace(&mut self.state, LoadState::Done);
+        let follow = |name: &Box<str>| now(name).unwrap_or_else(|| name.clone());
+        self.selected = self.selected.iter().map(follow).collect();
+        let row = self.selected_row();
+        self.cursor = self.cursor.as_ref().map(follow);
+        self.anchor = self.anchor.as_ref().map(follow);
+        self.selected_hint.set(None);
+        self.swap_in_at(fresh, None, row);
+    }
+
     pub fn find_prefix(&self, prefix: &str) -> Option<usize> {
         if prefix.is_empty() {
             return None;
         }
         let wanted: Vec<char> = prefix.chars().flat_map(char::to_lowercase).collect();
         self.order.iter().position(|&i| {
-            let mut it = self.entries[i as usize].name.chars().flat_map(char::to_lowercase);
+            let mut it = self.entries[i as usize].leaf().chars().flat_map(char::to_lowercase);
             wanted.iter().all(|&pc| it.next() == Some(pc))
         })
     }

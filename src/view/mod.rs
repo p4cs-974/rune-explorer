@@ -12,7 +12,7 @@ use crate::app::State;
 use crate::windows::Overlay;
 use crate::pane::Pane;
 use crate::listing::LoadState;
-use crate::{palette, path_bar};
+use crate::{palette, path_bar, search_bar};
 
 /// Height of the titlebar band the app draws; `app::spec` reserves it and centres the window
 /// buttons in it.
@@ -104,6 +104,11 @@ fn pane_panel(s: &State, pane: &Pane, focused: bool, t: Theme, accent: Color, da
         .on_press(move |s: &mut State, tx: &mut Tx| s.focus_pane(id, tx))
         .on_drop_files(move |s: &mut State, files, _| s.drop_files(id, None, files))
         .on_drop_hover(move |s: &mut State, over, _| s.hover_drop(id, None, over))
+        .children(
+            pane.search
+                .as_ref()
+                .map(|search| search_bar::view(s, pane, search, t, dark)),
+        )
         .child(match pane.listing.load_state() {
             LoadState::Failed(err) => message(err, t),
             _ => list::view(s, pane, t, accent, dark),
@@ -154,6 +159,8 @@ const TAB_H: f32 = 34.0;
 fn titlebar(s: &State, t: Theme, inset: f32) -> El {
     let pane = s.pane();
     let count = match pane.listing.load_state() {
+        // The search bar counts results, and says more.
+        _ if pane.results_shown() => String::new(),
         LoadState::Loading => "Loading…".to_string(),
         _ => match pane.listing.selection_len() {
             0 | 1 => pane.listing.len().to_string(),

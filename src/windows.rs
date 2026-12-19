@@ -341,6 +341,7 @@ mod tests {
             wait_loaded(rt);
             rt.update(|s, _| assert_eq!(s.location(), s.start));
             press(rt, Key::Command('t'), CMD);
+            wait_loaded(rt);
             press(rt, Key::Down, Mods::default());
             rt.update(|s, _| {
                 assert_eq!(s.win.tabs.len(), 2);

@@ -11,11 +11,13 @@ use rune::{
 use crate::app::State;
 use crate::file_ops::{RENAME_FIELD, Rename};
 use crate::format;
-use crate::fs_reader::Kind;
+use crate::fs_reader::{Entry, Kind};
 use crate::listing::{Column, Sort};
 use crate::pane::{Pane, PaneId};
 
 const ROW_H: f32 = 30.0;
+/// A search result has a second line: the folder it is in, and the text found in it.
+const RESULT_H: f32 = 46.0;
 const HEADER_H: f32 = 26.0;
 /// Width of the invisible hit area straddling each fixed column's left edge.
 const HANDLE_W: f32 = 8.0;
@@ -46,6 +48,7 @@ static CHEVRON_DOWN: Icon = Icon {
 /// (`s.prefs.widths`). Rows look their Pane up by id, so a handler always reaches its own Pane.
 pub fn view(s: &State, pane: &Pane, t: Theme, accent: Color, dark: bool) -> El {
     let id = pane.id;
+    let row_h = if pane.results_shown() { RESULT_H } else { ROW_H };
     let rows = col()
         .key("rows")
         .w_full()
@@ -53,7 +56,7 @@ pub fn view(s: &State, pane: &Pane, t: Theme, accent: Color, dark: bool) -> El {
         .growth(GrowthSpec::default())
         .virtual_rows(
             pane.listing.len(),
-            ROW_H,
+            row_h,
             move |s: &State, i| row_key(s, id, i),
             move |s: &State, i| match s.win.tabs.pane(id) {
                 Some(pane) => row_el(s, pane, i, t, accent, dark),
@@ -229,12 +232,24 @@ fn row_el(s: &State, pane: &Pane, i: usize, t: Theme, accent: Color, dark: bool)
 
     let name = match s.renaming(id, &e.name) {
         Some(rename) => name_field(rename, t),
-        None => text(&*e.name)
+        None => text(e.leaf())
             .font(type_::TITLE)
             .color(fg)
             .grow(1.0)
             .min_w(NAME_MIN_W)
             .truncate(),
+    };
+    let (name, row_h) = if pane.results_shown() {
+        let where_found = text(where_found(e))
+            .key("where")
+            .font(type_::BODY)
+            .color(fg2)
+            .truncate();
+        let lines = col().grow(1.0).min_w(NAME_MIN_W).gap(1.0);
+        let name = row().w_full().child(name);
+        (lines.child(name).child(where_found), RESULT_H)
+    } else {
+        (name, ROW_H)
     };
 
     // The row spans the panel; the visible pill is inset so selection reads as a rounded chip.
@@ -321,7 +336,18 @@ fn row_el(s: &State, pane: &Pane, i: usize, t: Theme, accent: Color, dark: bool)
             .on_drop_files(move |s: &mut State, files, _| s.drop_files(id, Some(&into), files))
             .on_drop_hover(move |s: &mut State, over, _| s.hover_drop(id, Some(&over_name), over));
     }
-    row().w_full().h(ROW_H).px(6.0).child(pill)
+    row().w_full().h(row_h).px(6.0).child(pill)
+}
+
+/// The folder a search result is in, from the searched one, then the line found in it.
+fn where_found(e: &Entry) -> String {
+    let folder = e.name.rsplit_once('/').map_or("", |(folder, _)| folder);
+    match &e.found {
+        None if folder.is_empty() => "In this folder".to_string(),
+        None => folder.to_string(),
+        Some(found) if folder.is_empty() => format!("Line {}: {}", found.line, found.text),
+        Some(found) => format!("{folder}  ·  Line {}: {}", found.line, found.text),
+    }
 }
 
 /// Outline of a name field whose name was refused.

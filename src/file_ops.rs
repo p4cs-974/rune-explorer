@@ -3,17 +3,18 @@
 //! it put there, file it in the Undo History, say what went wrong). The queue and the history are
 //! the app's, not a Pane's, so one of each covers every Tab and window.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rune::{ClipboardContent, TextEdit, Tx, Waker};
 
 use crate::app::{State, folder_title};
+use crate::fs_reader::leaf;
 use crate::ops::names;
 use crate::ops::queue::{Finished, JobStatus};
 use crate::ops::{Answer, Choice, Clash, Direction, History, JobId, Outcome, Queue, Request, Step};
-use crate::pane::PaneId;
+use crate::pane::{Pane, PaneId};
 use crate::windows::Overlay;
 
 /// A job shorter than this never shows in the operations strip.
@@ -31,8 +32,9 @@ pub struct ConfirmDelete {
 /// The name field open on a row.
 pub struct Rename {
     pub pane: PaneId,
-    folder: PathBuf,
-    pub name: String,
+    /// The item it renames, and its row's name in the listing (a path for a search result).
+    item: PathBuf,
+    pub name: Box<str>,
     pub edit: TextEdit,
     /// Why the last try was refused; the field stays open.
     pub refused: Option<String>,
@@ -46,8 +48,8 @@ pub struct FileOps {
     history: History,
     /// What ⌘X put on the clipboard: ⌘V moves exactly these, and copies anything else.
     cut: Vec<PathBuf>,
-    /// The same items as their folder and names, which every visible row looks itself up in.
-    cut_rows: (PathBuf, HashSet<Box<str>>),
+    /// The same items, which every visible row looks itself up in.
+    cut_rows: HashSet<PathBuf>,
     /// The Pane each running job was asked from.
     asked_from: Vec<(JobId, PaneId)>,
     /// ⌘Z and ⇧⌘Z presses not yet run, and the Pane they came from: one at a time, in order.
@@ -93,7 +95,7 @@ impl FileOps {
     }
 
     pub fn is_cut(&self, location: &Path, name: &str) -> bool {
-        !self.cut.is_empty() && self.cut_rows.1.contains(name) && self.cut_rows.0 == location
+        !self.cut.is_empty() && self.cut_rows.contains(&location.join(name))
     }
 }
 
@@ -122,6 +124,53 @@ fn changed_paths(step: &Step) -> Vec<&Path> {
         Step::Created { path, .. } | Step::Removed { path, .. } => vec![path],
         Step::Trashed { from, .. } => vec![from],
     }
+}
+
+/// Whether a step put an item somewhere it wasn't: a search may have more to find then. Renaming
+/// in place doesn't count: the result keeps its row, even if its new name no longer matches.
+fn adds_item(step: &Step) -> bool {
+    match step {
+        Step::Moved { from, to, .. } => from.parent() != to.parent(),
+        Step::Copied { .. } | Step::Untrashed { .. } | Step::Created { .. } => true,
+        Step::Removed { .. } | Step::Trashed { .. } => false,
+    }
+}
+
+/// Renames and takes out the results in `pane` that a job renamed or took away, at once: searching
+/// a big folder again would leave them there for seconds.
+fn follow_in_results(pane: &mut Pane, location: &Path, outcome: &Outcome) {
+    let below = |path: &Path| {
+        let name = spelled(path).strip_prefix(location).ok()?.to_str()?;
+        Some(name.to_string())
+    };
+    let mut now: HashMap<String, Option<String>> = HashMap::new();
+    let gone = outcome.deleted.iter().map(PathBuf::as_path);
+    let gone = gone.chain(outcome.steps.iter().filter_map(|step| match step {
+        Step::Trashed { from, .. } => Some(from.as_path()),
+        Step::Removed { path, .. } => Some(path.as_path()),
+        _ => None,
+    }));
+    now.extend(gone.filter_map(|path| Some((below(path)?, None))));
+    for step in &outcome.steps {
+        if let Step::Moved { from, to, .. } = step
+            && let Some(old) = below(from)
+        {
+            now.insert(old, below(to));
+        }
+    }
+    if now.is_empty() {
+        return;
+    }
+    pane.listing.amend(|name| {
+        // The item itself, or a folder it is in.
+        let ends = name.match_indices('/').map(|(at, _)| at);
+        for end in ends.chain([name.len()]) {
+            if let Some(now) = now.get(&name[..end]) {
+                return now.as_ref().map(|now| format!("{now}{}", &name[end..]).into());
+            }
+        }
+        Some(name.into())
+    });
 }
 
 /// "“a.txt”", or "3 items".
@@ -185,7 +234,7 @@ impl State {
         self.win
             .rename
             .as_ref()
-            .filter(|r| r.pane == pane && r.name == name)
+            .filter(|r| r.pane == pane && *r.name == *name)
     }
 
     /// Whether this window has a dialog up: commands wait until it is answered.
@@ -250,15 +299,13 @@ impl State {
         self.win.notice = Some(format!("{verb} {}.", count(&items)));
         tx.copy_rich(ClipboardContent::default().with_files(items.iter().cloned()));
         self.ops.cut = if cut { items } else { Vec::new() };
-        if cut {
-            let names = self.pane().listing.selected_names();
-            self.ops.cut_rows = (self.location().to_path_buf(), names.into_iter().collect());
-        }
+        self.ops.cut_rows = self.ops.cut.iter().cloned().collect();
     }
 
     /// ⌘V, and ⌥⌘V with `move_them`: puts the clipboard's files in the Focused Pane's Location.
-    /// Files that ⌘X put there move; others are copied.
+    /// Files that ⌘X put there move; others are copied. A search closes, to show them arrive.
     pub fn paste(&mut self, move_them: bool, tx: &mut Tx) {
+        self.close_search(tx);
         let (pane, into) = (self.pane().id, self.location().to_path_buf());
         tx.read_clipboard(move |s: &mut State, content, _| {
             let items = content.files().to_vec();
@@ -285,7 +332,8 @@ impl State {
         }
     }
 
-    pub fn new_folder(&mut self) {
+    pub fn new_folder(&mut self, tx: &mut Tx) {
+        self.close_search(tx);
         let into = self.location().to_path_buf();
         self.ask(Request::NewFolder { into });
     }
@@ -433,18 +481,18 @@ impl State {
             return;
         };
         let entry = pane.listing.get(row);
-        let name = entry.name.to_string();
+        let name = entry.name.clone();
         let is_dir = entry.kind == crate::fs_reader::Kind::Dir;
-        let selected = names::rename_selection(&name, is_dir);
-        let mut edit = TextEdit::new(name.clone());
+        let selected = names::rename_selection(entry.leaf(), is_dir);
+        let mut edit = TextEdit::new(entry.leaf());
         edit.anchor = selected.start;
         edit.focus = selected.end;
-        let (pane_id, folder) = (pane.id, pane.location().to_path_buf());
+        let (pane_id, item) = (pane.id, pane.location().join(&*name));
         pane.reveal_selection(tx);
         tx.focus_when_shown_in(pane.list_key(), RENAME_FIELD, false);
         self.win.rename = Some(Rename {
             pane: pane_id,
-            folder,
+            item,
             name,
             edit,
             refused: None,
@@ -463,10 +511,10 @@ impl State {
             return;
         }
         let (pane, to) = (rename.pane, rename.edit.text.clone());
-        if to == rename.name {
+        if to == leaf(&rename.name) {
             return self.cancel_rename(tx);
         }
-        let item = rename.folder.join(&rename.name);
+        let item = rename.item.clone();
         let id = self.submit(Request::Rename { item, to }, Direction::Forward, pane);
         if let Some(rename) = &mut self.win.rename {
             rename.job = Some(id);
@@ -506,7 +554,7 @@ impl State {
         let answered = answer.is_some();
         if let (Some(refused), Some(rename)) = (answer, self.win.rename.as_mut()) {
             let pane = self.win.tabs.active().focused();
-            let still_there = pane.id == rename.pane && pane.location() == rename.folder;
+            let still_there = pane.id == rename.pane && pane.location().join(&*rename.name) == rename.item;
             if still_there && refused.is_some() {
                 rename.job = None;
                 rename.refused = refused;
@@ -565,7 +613,7 @@ impl State {
         self.ops.history.settle(direction, outcome);
     }
 
-    /// Re-reads every Pane whose folder the job changed, and selects what it put there in Pane
+    /// Brings every Pane the job touched up to date, and selects what it put there in Pane
     /// `select_in`.
     fn refresh_after(&mut self, outcome: &Outcome, select_in: Option<PaneId>) {
         let changed: Vec<&Path> = outcome
@@ -576,20 +624,30 @@ impl State {
             .collect();
         for pane in self.panes_mut() {
             let location = spelled(pane.location()).to_path_buf();
+            let results = pane.results_shown();
             let touched = changed.iter().any(|p| {
                 let p = spelled(p);
-                p.parent() == Some(location.as_path()) || location.starts_with(p)
+                p.parent() == Some(location.as_path())
+                    || location.starts_with(p)
+                    || (results && p.starts_with(&location))
             });
             if !touched {
                 continue;
+            }
+            if results {
+                follow_in_results(pane, &location, outcome);
+                if !outcome.steps.iter().any(adds_item) {
+                    continue;
+                }
             }
             pane.refresh();
             if select_in == Some(pane.id) {
                 let names: Vec<Box<str>> = outcome
                     .placed
                     .iter()
-                    .filter(|p| p.parent().is_some_and(|f| same_place(f, &location)))
-                    .filter_map(|p| p.file_name()?.to_str().map(Into::into))
+                    .filter_map(|p| spelled(p).strip_prefix(&location).ok()?.to_str())
+                    .filter(|name| results || !name.contains('/'))
+                    .map(Into::into)
                     .collect();
                 if !names.is_empty() {
                     pane.select_after_refresh(names);

@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
+use crate::blood_tools;
 use crate::file_types::{self, FileType};
+use crate::search::{self, Query, Summary};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -33,6 +35,8 @@ impl Kind {
 
 #[derive(Clone)]
 pub struct Entry {
+    /// Its name in the folder or, for a search result, its path below the searched folder
+    /// (`src/main.rs`). Either way, unique in its listing and joined onto the Location to reach it.
     pub name: Box<str>,
     pub kind: Kind,
     /// Icon and Kind text, classified once here on the reader thread.
@@ -40,9 +44,58 @@ pub struct Entry {
     pub size: u64,
     pub modified: i64,
     pub hidden: bool,
+    /// The first matching line, for a result of searching contents.
+    pub found: Option<Box<Found>>,
+}
+
+/// The first line of a file that a contents search matched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// 1-based.
+    pub line: u64,
+    /// Trimmed, and cut to what a row can show.
+    pub text: Box<str>,
+}
+
+/// The last part of an entry's `name`.
+pub fn leaf(name: &str) -> &str {
+    name.rsplit_once('/').map_or(name, |(_, leaf)| leaf)
 }
 
 impl Entry {
+    /// The last part of `name`: the item's own name, also for a search result. A folder's own
+    /// entries have no `/` in their names.
+    pub fn leaf(&self) -> &str {
+        leaf(&self.name)
+    }
+
+    /// The same item under another name.
+    pub fn renamed(&self, name: Box<str>) -> Entry {
+        let leaf = leaf(&name);
+        Entry {
+            ty: file_types::classify(leaf, self.kind),
+            hidden: leaf.starts_with('.') || (self.hidden && !self.leaf().starts_with('.')),
+            name,
+            ..self.clone()
+        }
+    }
+
+    /// The entry for `root/name`, from its own (lstat) metadata. `hidden` says only whether the
+    /// item itself is: not whether a folder above it is.
+    pub fn at(root: &Path, name: &str, md: &fs::Metadata, found: Option<Box<Found>>) -> Entry {
+        let kind = kind_of(md.file_type(), || root.join(name));
+        let leaf = leaf(name);
+        Entry {
+            ty: file_types::classify(leaf, kind),
+            name: name.into(),
+            kind,
+            size: if kind == Kind::Dir { 0 } else { md.len() },
+            modified: md.st_mtime(),
+            hidden: leaf.starts_with('.') || md.st_flags() & libc::UF_HIDDEN != 0,
+            found,
+        }
+    }
+
     /// A zero-sized, unmodified, visible entry, classified as the reader would.
     #[cfg(test)]
     pub fn named(name: &str, kind: Kind) -> Entry {
@@ -53,6 +106,7 @@ impl Entry {
             size: 0,
             modified: 0,
             hidden: false,
+            found: None,
         }
     }
 }
@@ -60,6 +114,8 @@ impl Entry {
 pub enum Update {
     /// One batch of entries, unsorted, in readdir order.
     Entries(Vec<Entry>),
+    /// What a search left out; comes just before its `Done`.
+    Searched(Summary),
     Done,
     Failed(String),
 }
@@ -69,6 +125,13 @@ pub struct Reader {
     generation: Arc<AtomicU64>,
     tx: Sender<(u64, Update)>,
     rx: Receiver<(u64, Update)>,
+}
+
+/// A Tab closed while its Pane searches a whole disk stops that.
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Reader {
@@ -82,7 +145,31 @@ impl Reader {
         }
     }
 
+    /// Reads folder `path`, dropping whatever was being read.
     pub fn read(&mut self, path: PathBuf) {
+        self.start(move |cancelled, send| {
+            if read_bulk(&path, cancelled, send) == BulkOutcome::Fallback {
+                read_with_read_dir(&path, cancelled, send);
+            }
+        });
+    }
+
+    /// Searches, dropping whatever was being read. With `blood` the Blood Tools do it, if they're
+    /// installed.
+    pub fn search(&mut self, query: Query, blood: bool) {
+        self.start(move |cancelled, send| {
+            let tools = blood.then(|| {
+                let installed = blood_tools::installed(&blood_tools::folder());
+                installed.map_or(Err("They aren’t installed.".to_string()), |(tools, _)| Ok(tools))
+            });
+            search::run(&query, tools, cancelled, send);
+        });
+    }
+
+    fn start(
+        &mut self,
+        read: impl FnOnce(&(dyn Fn() -> bool + Sync), &mut dyn FnMut(Update)) + Send + 'static,
+    ) {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let current = Arc::clone(&self.generation);
         let tx = self.tx.clone();
@@ -93,9 +180,7 @@ impl Reader {
                 wake();
             };
             let cancelled = || current.load(Ordering::Relaxed) != generation;
-            if read_bulk(&path, &cancelled, &mut send) == BulkOutcome::Fallback {
-                read_with_read_dir(&path, &cancelled, &mut send);
-            }
+            read(&cancelled, &mut send);
         });
     }
 
@@ -330,6 +415,7 @@ fn parse_bulk_entry(
         size,
         modified,
         hidden,
+        found: None,
     };
     Ok((Some(entry), end))
 }
@@ -419,6 +505,7 @@ fn read_with_read_dir(dir_path: &Path, cancelled: &dyn Fn() -> bool, send: &mut 
             size,
             modified,
             hidden,
+            found: None,
         });
     }
     if cancelled() {
@@ -454,6 +541,7 @@ mod tests {
         loop {
             match reader.try_recv() {
                 Some(Update::Entries(batch)) => entries.extend(batch),
+                Some(Update::Searched(_)) => {}
                 Some(Update::Done) => return (entries, Ok(())),
                 Some(Update::Failed(err)) => return (entries, Err(err)),
                 None => {
@@ -601,6 +689,7 @@ mod tests {
         loop {
             match reader.try_recv() {
                 Some(Update::Entries(batch)) => sizes.push(batch.len()),
+                Some(Update::Searched(_)) => {}
                 Some(Update::Done) => break,
                 Some(Update::Failed(err)) => panic!("read failed: {err}"),
                 None => {
@@ -636,7 +725,7 @@ mod tests {
         {
             let mut send = |update: Update| match update {
                 Update::Entries(batch) => entries.extend(batch),
-                Update::Done => {}
+                Update::Searched(_) | Update::Done => {}
                 Update::Failed(err) => failure = Some(err),
             };
             read_with_read_dir(path, &|| false, &mut send);
@@ -651,7 +740,7 @@ mod tests {
         {
             let mut send = |update: Update| match update {
                 Update::Entries(batch) => entries.extend(batch),
-                Update::Done => {}
+                Update::Searched(_) | Update::Done => {}
                 Update::Failed(err) => failure = Some(err),
             };
             fell_back = read_bulk(path, &|| false, &mut send) == BulkOutcome::Fallback;
