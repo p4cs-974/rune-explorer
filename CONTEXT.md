@@ -36,7 +36,11 @@ _Avoid_: active pane, current view
 
 **Preview Panel**:
 A fixed, collapsible side panel, one per window, that shows the Focused Pane's selected item's contents or metadata.
-_Avoid_: Quick Look, preview popup, inspector
+_Avoid_: preview popup, inspector
+
+**Quick Look**:
+The selected item shown over the list for as long as it takes to look, opened and closed with Space. The Preview Panel stays as it was.
+_Avoid_: preview, full-screen preview
 
 ### File operations
 
@@ -51,6 +55,14 @@ _Avoid_: transfer manager, job list
 **Operations Strip**:
 The lines along the bottom of the window, one per Operation that has run a while or waits for an answer, each with its progress and a way to stop it.
 _Avoid_: progress window, activity panel
+
+**Batch Rename**:
+One Operation that gives several items new names from a find and replace and a pattern, all shown before any changes. It renames nothing while one of the names can't be used.
+_Avoid_: bulk rename, multi-rename
+
+**Compress**, **Extract**:
+The Operations that make a ZIP of items and that unpack one, each beside the original. An archive that isn't safe is refused whole, never in part.
+_Avoid_: zip, unzip, archive (as a verb)
 
 **Name Clash**:
 An Operation bringing an item into a folder that already holds that name. The answers are Keep Both, Replace, Skip and, for two folders, Merge.
@@ -97,7 +109,7 @@ The small companion that Finder loads to put Rune Explorer's actions directly in
 _Avoid_: Services item, Quick Action, plugin
 
 **Dialog Helper**:
-A future opt-in companion that steers other apps' Open and Save windows to a folder chosen in Rune Explorer. It never replaces those windows.
+The opt-in command that takes another app's Open or Save window to the Focused Pane's Location. It never replaces or confirms those windows.
 _Avoid_: dialog replacement, open panel override
 
 ### Intelligence

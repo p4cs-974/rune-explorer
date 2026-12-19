@@ -56,9 +56,19 @@ Browse folders from the home directory, back and forward, parent folder, a path 
 - A Settings page (⌘,) in place of the window's Tabs and Panes, with every setting as it is now: Default File Viewer, Finder Extension, hidden files, Preview Panel, the question before deleting immediately, Blood Tools. Escape goes back to the window as it was.
 - New Window (⌘N), opening where the app starts. The Operation Queue and the Undo History stay one per app; Tabs, Panes, focus and the Preview Panel are per window. ⌘W closes the current Tab first, and the window only when one Tab is left. Links and reveal requests go to the frontmost window.
 
-### After v0.4
+### v0.5: Around the files
 
-- Dialog Helper: steers other apps' Open and Save windows to a folder chosen in Rune Explorer. Needs the Accessibility permission, or "System & App Protection Override" from macOS 27.3 on.
+- Dialog Helper, opt-in: ⌥⌘O takes another app's Open or Save window to the Focused Pane's Location through that window's Go to Folder. It never confirms one. Needs the Accessibility permission, or "System & App Protection Override" from macOS 27.3 on.
+- Quick Look: Space shows the selected item over the list, ↑/↓ browse.
+- Return on several items renames them all, with find and replace, a pattern and every new name shown first. Nothing is renamed while one clashes, and it undoes as one Operation.
+- Compress and Extract ZIP files as Operations. Archives that could write outside their folder are refused whole.
+- Windows, Tabs, Splits and Locations come back on launch.
+- Shortcuts can be changed in Settings, with conflicts refused and a reset.
+
+### After v0.5
+
+- Other archive formats, and passwords.
+- Window positions on launch.
 
 ## Parked decisions
 

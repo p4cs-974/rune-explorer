@@ -38,6 +38,9 @@ lights up). Unsplitting keeps that Pane.
 images, PDF pages, text and code with highlighting, Markdown, audio and video are drawn by Rune;
 everything else goes through an embedded QuickLook view. Size, dates and kind show for all.
 
+**Quick Look.** Space shows the selected item over the list for a moment, ↑/↓ move to the next one
+and Space or Escape close it. It leaves the Preview Panel as it was.
+
 **File operations.** ⌘C, ⌘X and ⌘V copy, cut and paste files, to and from Finder too; ⌥⌘V moves
 what ⌘C copied. ⌘D duplicates, ⇧⌘N makes a folder and opens its name, Return renames. ⌫ moves the
 selection to the Trash. **⌘⌫ deletes outright**, unlike in Finder, after a confirmation; its
@@ -49,6 +52,15 @@ Copies and moves run in the background, with a line each at the bottom of the wi
 take more than a moment; ⌘. stops them all. When a name is already taken, only that operation
 waits: Return keeps both, R replaces (the old item goes to the Trash), S skips, M merges two
 folders, A applies the answer to the rest.
+
+Return on several items renames them all: what to find in each name, what to put in its place, and
+a pattern where `{name}` is the name so far and `{n}` counts from 1. Extensions stay. Every new name
+shows before anything changes, names that can't be used say why, and one ⌘Z brings them all back.
+
+*Compress* and *Extract* are in the File menu and the command palette. The ZIP, or what comes out of
+one, goes beside the original under a free name, and ⌘Z moves it to the Trash. An archive with paths
+that lead outside its folder, links, special files, a password, or far more data than its size can
+explain is refused whole. A ZIP made here leaves links out and says which.
 
 ⇧↑/⇧↓, ⇧-click, ⌘-click and ⌘A select several items. Drag them out to other apps, including
 their Open and Save windows; files dropped on a Pane, or on a folder in it, are copied there.
@@ -65,8 +77,8 @@ iCloud hasn't downloaded.
 
 **Settings.** ⌘, opens the Settings page in place of the window's files, and Escape, ⌘, or Done
 goes back to them as they were. Everything on it applies at once, in every window: the Default File
-Viewer, hidden files, the Preview Panel, the question before deleting immediately and the Blood
-Tools. Tab or ↑/↓ move between settings; Space or Return changes one.
+Viewer, hidden files, the Preview Panel, the question before deleting immediately, the Blood
+Tools, restoring windows, the Dialog Helper and keyboard shortcuts. Tab or ↑/↓ move between settings; Space or Return changes one.
 
 **Blood Tools.** Search runs inside the app. *Use the Blood Tools* in Settings, off by default, uses
 `bfd` and `bgrep` instead: closed source, for Apple silicon only. The
@@ -78,7 +90,20 @@ When they can't run, the built-in search takes over and the search bar says so.
 
 **Windows.** ⌘N opens another window where the app starts. Each has its own Tabs, Panes and Preview
 Panel; operations, undo and settings are shared. Closing a window leaves its operations running.
-Folders opened from other apps go to the window in front.
+Folders opened from other apps go to the window in front. Quitting remembers the windows, Tabs,
+Splits and folders, and opening the app without a path brings them back; *Restore tabs and windows*
+in Settings turns that off and forgets them. A folder that is gone, or doesn't answer within 400 ms,
+opens where the app starts instead. Window positions, histories and selections aren't kept.
+
+**Keyboard shortcuts.** In Settings, press a command's shortcut and type the new keys. They need ⌘ or
+a function key, and keys that another command or macOS has are refused by name. ⌫ brings back one
+default, *Reset All* every one. The Edit menu's own commands and ⌘1…⌘9 stay fixed.
+
+**Dialog Helper.** Off by default. Once on in Settings, ⌥⌘O takes the Open or Save window another app
+has up to the focused Pane's folder, through that window's own Go to Folder. It never opens or saves;
+that stays with you. It needs the Accessibility permission, which only you can grant, and does nothing
+without it. It works with the standard macOS windows, one at a time: with several up it asks you to
+close some first. Checked on macOS 27.2 only.
 
 **Path bar.** Click the path at the top (or press ⇧⌘G) to type a location: `~` and `..` work,
 Tab completes a folder name, Return goes there, Escape cancels. Clicking a folder in the path goes
