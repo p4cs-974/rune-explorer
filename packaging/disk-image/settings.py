@@ -13,7 +13,7 @@ files = [str(app)]
 symlinks = {"Applications": "/Applications"}
 
 background = str(here / "background.tiff")
-window_rect = ((200, 200), (660, 550))  # includes the title bar, about 30 points
+window_rect = ((200, 200), (660, 572))  # includes the title bar, 32 points
 icon_size = 112
 text_size = 13
-icon_locations = {app.name: (180, 170), "Applications": (480, 170)}
+icon_locations = {app.name: (180, 130), "Applications": (480, 130)}

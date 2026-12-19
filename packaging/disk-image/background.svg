@@ -1,29 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="660" height="600" viewBox="0 0 660 600">
-  <!-- Taller than the window, so no edge shows whatever the title bar's height. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1300" viewBox="0 0 2000 1300">
+  <!-- The window shows the top left 660 x 540, or 480 where people show Finder's path and status
+       bars. The rest covers a window made bigger: Finder paints white past the picture's edge. -->
   <!-- Finder supplies the icons and labels. #757575 keeps black and white labels legible. -->
-  <rect width="660" height="600" fill="#757575"/>
-  <rect y="290" width="660" height="310" fill="#0e0e0e"/>
+  <rect width="2000" height="1300" fill="#757575"/>
+  <rect y="250" width="2000" height="1050" fill="#0e0e0e"/>
 
   <filter id="bristles" x="-15%" y="-25%" width="130%" height="150%">
     <feTurbulence baseFrequency=".035 .75" numOctaves="3" result="grain"/>
     <feDisplacementMap in="SourceGraphic" in2="grain" scale="7" xChannelSelector="R" yChannelSelector="G"/>
   </filter>
-  <g fill="white" filter="url(#bristles)">
+  <g fill="white" filter="url(#bristles)" transform="translate(0 -40)">
     <path d="M260 174Q292 158 363 163L345 161L386 165L383 171Q313 168 264 183L277 178L261 181L267 177Z"/>
     <path d="M353 139Q378 151 400 169Q377 179 350 202L354 196L344 202Q356 186 381 169L355 146L361 149Z"/>
     <path d="M263 171Q308 154 363 161Q311 157 263 171M273 185Q305 173 342 173Q303 175 273 185M352 204L383 180L369 192Z"/>
   </g>
 
   <g font-family="Helvetica Neue, Helvetica, sans-serif" font-size="18" fill="white">
-    <text x="78" y="347" font-size="26" font-weight="bold" letter-spacing="-.8">First-time setup</text>
+    <text x="78" y="307" font-size="26" font-weight="bold" letter-spacing="-.8">First-time setup</text>
     <g fill="#aaa">
-      <text x="78" y="387">1.</text>
-      <text x="78" y="420">2.</text>
-      <text x="78" y="453">3.</text>
+      <text x="78" y="347">1.</text>
+      <text x="78" y="380">2.</text>
+      <text x="78" y="413">3.</text>
     </g>
-    <text x="108" y="387">Drag Rune Explorer to Applications.</text>
-    <text x="108" y="420">Open it. When macOS blocks it, close the message.</text>
-    <text x="108" y="453">In System Settings › Privacy &amp; Security, scroll down</text>
-    <text x="108" y="478">and click <tspan font-weight="bold">Open Anyway</tspan>.</text>
+    <text x="108" y="347">Drag Rune Explorer to Applications.</text>
+    <text x="108" y="380">Open it. When macOS blocks it, close the message.</text>
+    <text x="108" y="413">In System Settings › Privacy &amp; Security, scroll down</text>
+    <text x="108" y="438">and click <tspan font-weight="bold">Open Anyway</tspan>.</text>
   </g>
 </svg>
