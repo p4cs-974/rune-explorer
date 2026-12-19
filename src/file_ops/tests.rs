@@ -115,6 +115,24 @@ fn batch_rename_passes_names_along_and_round() {
 }
 
 #[test]
+fn batch_rename_waits_for_what_is_inside_and_sees_names_as_the_disk_does() {
+    let mut w = Window::new("batch-inside", &["x/a", "x/b", "1", "2"]);
+    let ask = |w: &mut Window, to: &[(&str, &str)]| {
+        let changes = to.iter().map(|(from, to)| (w.root.join(from), to.to_string())).collect();
+        w.rt.update(|s, _| {
+            s.ask(crate::ops::Request::BatchRename(changes));
+        });
+        w.settle();
+    };
+    ask(&mut w, &[("x", "y"), ("x/a", "b"), ("x/b", "a")]);
+    assert_eq!((w.read("y/b"), w.read("y/a")), ("x/a".into(), "x/b".into()));
+    for pair in [("ß", "ss"), ("Σ", "ς"), ("é", "E\u{301}")] {
+        ask(&mut w, &[("1", pair.0), ("2", pair.1)]);
+        assert_eq!((w.read("1"), w.read("2")), ("1".into(), "2".into()));
+    }
+}
+
+#[test]
 fn compress_and_extract_select_what_they_made_and_undo() {
     use crate::actions::Action;
     let mut w = Window::new("zip", &["docs/a.txt", "docs/sub/b.txt", "c.txt"]);
@@ -558,4 +576,24 @@ fn dropped_files_are_copied_to_the_pane_or_the_folder_under_them() {
     w.rt.drop_files(vec![w.root.join("here/x.txt")], Some((450.0, 450.0)));
     w.settle();
     assert_eq!(listed(&w.rt.state), ["sub", "b.txt", "x.txt"]);
+}
+
+#[test]
+#[ignore = "timing"]
+fn batch_rename_of_ten_thousand_numbers() {
+    let files: Vec<String> = (0..10_000).map(|n| format!("{n}.txt")).collect();
+    let mut w = Window::new("batch-many", &files.iter().map(String::as_str).collect::<Vec<_>>());
+    let changes: Vec<_> = (0..10_000)
+        .map(|n| (w.root.join(format!("{n}.txt")), format!("{}.txt", n + 1)))
+        .collect();
+    let at = std::time::Instant::now();
+    let problems = crate::ops::names::batch_problems(&changes, |p| p.exists());
+    assert!(problems.iter().all(Option::is_none));
+    println!("checked in {:?}", at.elapsed());
+    w.rt.update(|s, _| {
+        s.ask(crate::ops::Request::BatchRename(changes));
+    });
+    w.settle();
+    println!("renamed in {:?}", at.elapsed());
+    assert_eq!(w.read("10000.txt"), "9999.txt");
 }

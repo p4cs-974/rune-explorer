@@ -313,4 +313,16 @@ mod tests {
         let kept: Vec<_> = keys.0.iter().map(|(a, _)| *a).collect();
         assert_eq!(kept.len(), 1, "{kept:?}");
     }
+
+    #[test]
+    fn a_key_menus_cannot_show_still_works_and_the_app_opens_again() {
+        let mut rt = test_runtime(std::env::temp_dir());
+        assert_eq!(record(&mut rt, Action::NewTab, Key::Command('ç'), cmd(false)), None);
+        let loaded = Shortcuts::load(&rt.state.settings);
+        assert_eq!(loaded.keys(Action::NewTab)[0].to_string(), "mod+ç");
+        crate::actions::menu_items(&loaded);
+        press(&mut rt, Key::Escape, Mods::default());
+        press(&mut rt, Key::Command('ç'), cmd(false));
+        rt.update(|s, _| assert_eq!(s.win.tabs.len(), 2));
+    }
 }

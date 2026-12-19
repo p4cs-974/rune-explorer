@@ -570,12 +570,12 @@ impl Job<'_> {
                 pending.push((from, to, id));
             }
         }
-        // What is inside a folder goes before the folder.
-        pending.sort_by_key(|(from, ..)| std::cmp::Reverse(from.components().count()));
         self.progress.items_total = pending.len() as u64;
         // The item moved aside: it never stays there.
         let mut aside: Option<(PathBuf, PathBuf)> = None;
         while !pending.is_empty() {
+            // What is inside a folder goes before the folder.
+            pending.sort_by_key(|(from, ..)| std::cmp::Reverse(from.components().count()));
             let before = pending.len();
             let mut waiting = Vec::new();
             for (from, to, id) in pending {
@@ -588,6 +588,14 @@ impl Job<'_> {
                         "“{}” changed, so the rest keep their names.",
                         leaf(&from)
                     ));
+                }
+                // A folder goes once nothing in it waits for a name, or the paths would be off.
+                let inside = |(path, ..): &(PathBuf, _, _)| path.starts_with(&from);
+                let depth = |path: &Path| path.components().count();
+                let mut deeper = waiting.iter().take_while(|(p, ..): &&(PathBuf, _, _)| depth(p) > depth(&from));
+                if deeper.any(inside) {
+                    waiting.push((from, to, id));
+                    continue;
                 }
                 match rename_item(&from, &to) {
                     Ok(()) => {
@@ -615,6 +623,7 @@ impl Job<'_> {
             // The other way round next: a run of numbers moves up or down in one pass.
             waiting.reverse();
             if waiting.len() == before {
+                waiting.sort_by_key(|(from, ..)| std::cmp::Reverse(from.components().count()));
                 let (from, to, id) = waiting.remove(0);
                 if aside.is_some() {
                     self.put_back(aside);

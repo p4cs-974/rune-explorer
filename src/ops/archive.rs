@@ -37,7 +37,7 @@ use super::names;
 /// Bytes moved at a time while reading or writing entries; cancel is checked between chunks.
 const CHUNK: usize = 64 * 1024;
 /// Most entries an archive may hold.
-const MAX_ENTRIES: usize = 100_000;
+const MAX_ENTRIES: usize = 1_000_000;
 /// Deepest archive path Rune accepts, in components.
 const MAX_DEPTH: usize = 128;
 /// Longest decoded entry name, in bytes.
@@ -129,12 +129,13 @@ fn rename_fresh(
     ))
 }
 
-fn open_regular(path: &Path) -> io::Result<File> {
-    // O_NOFOLLOW refuses a symlink swapped in after the caller's lstat; O_NONBLOCK keeps a FIFO
-    // swapped in from blocking the open, and the metadata check then refuses it.
+/// Opens the file at `path`. `links` refuses a symlink swapped in after the caller's lstat:
+/// `O_NOFOLLOW` as the item itself, `O_NOFOLLOW_ANY` anywhere on the way to it too.
+fn open_regular(path: &Path, links: libc::c_int) -> io::Result<File> {
+    // O_NONBLOCK keeps a FIFO swapped in from blocking the open; the check below refuses it.
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(links | libc::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.file_type().is_file() {
         return Err(invalid("Only a regular file can be opened here."));
@@ -150,6 +151,7 @@ fn is_folder(path: &Path) -> io::Result<bool> {
 // Compression
 
 struct TopItem {
+    /// With no symlink on the way, so one found while reading was swapped in.
     path: PathBuf,
     name: String,
     is_dir: bool,
@@ -203,13 +205,17 @@ fn plan_items(items: &[PathBuf]) -> io::Result<Vec<TopItem>> {
             return Err(invalid("That item can’t be compressed."));
         };
         let name = archive_leaf(file_name)?;
-        if !seen.insert(name.to_lowercase()) {
+        if !seen.insert(names::folded(&name)) {
             return Err(invalid(format!(
                 "Two items would both be called “{name}” in the archive."
             )));
         }
         plan.push(TopItem {
-            path: item.clone(),
+            path: item
+                .parent()
+                .unwrap_or(Path::new("/"))
+                .canonicalize()?
+                .join(file_name),
             name,
             is_dir,
         });
@@ -273,7 +279,8 @@ fn options(meta: &std::fs::Metadata) -> SimpleFileOptions {
     let options = SimpleFileOptions::default()
         .compression_method(method)
         .unix_permissions(mode)
-        .large_file(meta.len() > u64::from(u32::MAX));
+        // Short of 4 GiB, since what won't compress comes out a little larger.
+        .large_file(meta.len() >= 4_000_000_000);
     match zip_date(meta.mtime()) {
         Some(date) => options.last_modified_time(date),
         None => options,
@@ -325,7 +332,11 @@ fn write_archive(
             let mut folders = VecDeque::from([(top.path.clone(), top.name.clone())]);
             while let Some((folder, rel)) = folders.pop_front() {
                 check_cancel(job)?;
-                zip.add_directory(rel.clone(), options(&std::fs::metadata(&folder)?))
+                let opened = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_DIRECTORY)
+                    .open(&folder)?;
+                zip.add_directory(rel.clone(), options(&opened.metadata()?))
                     .map_err(zip_io)?;
                 let mut children: Vec<_> = read_dir(&folder)?.collect::<io::Result<_>>()?;
                 children.sort_by_key(|entry| entry.file_name());
@@ -360,7 +371,7 @@ fn add_file(
     buf: &mut [u8],
 ) -> io::Result<()> {
     check_cancel(job)?;
-    let mut input = open_regular(path)?;
+    let mut input = open_regular(path, libc::O_NOFOLLOW_ANY)?;
     let options = options(&input.metadata()?);
     zip.start_file(rel, options).map_err(zip_io)?;
     loop {
@@ -428,7 +439,7 @@ fn entry_key(components: &[String]) -> String {
         if i > 0 {
             key.push('\0');
         }
-        key.push_str(&component.to_lowercase());
+        key.push_str(&names::folded(component));
     }
     key
 }
@@ -545,7 +556,8 @@ fn archive_folder_name(item: &Path) -> String {
         }
         _ => leaf,
     };
-    if name.trim().is_empty() {
+    // `..zip` and `...zip` leave `.` and `..`.
+    if name.trim_matches([' ', '.']).is_empty() {
         "Archive".to_string()
     } else {
         name
@@ -573,9 +585,13 @@ fn extract_into(
     into: &Path,
     job: &mut dyn CopyProgress,
 ) -> io::Result<()> {
-    let file = open_regular(item)?;
+    let file = open_regular(item, libc::O_NOFOLLOW)?;
     let archive_len = file.metadata()?.len();
     let mut archive = ZipArchive::new(file).map_err(zip_io)?;
+    // The crate keeps only the last of them.
+    if archive.has_duplicate_names() {
+        return Err(bad("This archive has two items with the same name."));
+    }
     let count = archive.len();
     if count > MAX_ENTRIES {
         return Err(bad(format!(
@@ -660,10 +676,6 @@ fn validate_entries<R: Read + Seek>(
         } else {
             total_declared = total_declared.saturating_add(size);
         }
-        // Finder keeps what a ZIP has no place for in a second tree, of no use here.
-        if parsed.components[0] == "__MACOSX" {
-            continue;
-        }
         entries.push(Entry {
             components: parsed.components,
             is_dir: parsed.is_dir,
@@ -678,11 +690,17 @@ fn validate_entries<R: Read + Seek>(
             "This archive expands far beyond its compressed size, so Rune won’t extract it.",
         ));
     }
+    // Finder keeps what a ZIP has no place for in a second tree of `._` files, of no use here.
+    let second = |e: &Entry| e.components[0] == "__MACOSX";
+    let sidecar = |e: &Entry| e.is_dir || e.components.last().is_some_and(|n| n.starts_with("._"));
+    if !entries.iter().all(second) && entries.iter().filter(|e| second(e)).all(sidecar) {
+        entries.retain(|e| !second(e));
+    }
     check_structure(&entries)?;
     Ok(entries)
 }
 
-/// Refuses duplicate names (ignoring ASCII/Unicode case) and a file used as a folder.
+/// Refuses duplicate names (as a Mac volume compares them) and a file used as a folder.
 fn check_structure(entries: &[Entry]) -> io::Result<()> {
     let mut kinds: HashMap<String, bool> = HashMap::with_capacity(entries.len());
     for entry in entries {
@@ -700,7 +718,7 @@ fn check_structure(entries: &[Entry]) -> io::Result<()> {
             if i > 0 {
                 prefix.push('\0');
             }
-            prefix.push_str(&component.to_lowercase());
+            prefix.push_str(&names::folded(component));
             if i + 1 < entry.components.len() && kinds.get(&prefix) == Some(&false) {
                 let name = entry.components.join("/");
                 return Err(bad(format!(
@@ -1396,6 +1414,77 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_swapped_for_a_link_while_it_is_read_lets_nothing_in() {
+        struct Swap(PathBuf, PathBuf, PathBuf, bool);
+        impl CopyProgress for Swap {
+            fn bytes(&mut self, _: u64) {
+                if !std::mem::replace(&mut self.3, true) {
+                    std::fs::rename(&self.0, &self.1).unwrap();
+                    std::os::unix::fs::symlink(&self.2, &self.0).unwrap();
+                }
+            }
+            fn item(&mut self) {}
+            fn cancelled(&self) -> bool {
+                false
+            }
+        }
+        let tmp = TempDir::new("swap");
+        let (src, out) = (tmp.join("src"), tmp.join("out"));
+        write_file(&src.join("a.txt"), b"public");
+        write_file(&src.join("sub/b.txt"), b"inside");
+        write_file(&tmp.join("outside/sub/secret.txt"), b"SECRET");
+        std::fs::create_dir(&out).unwrap();
+        let mut job = Swap(src.clone(), tmp.join("was"), tmp.join("outside"), false);
+        assert!(compress(std::slice::from_ref(&src), &out, &mut job).is_err());
+        assert!(job.3);
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn refuses_a_name_written_twice() {
+        let tmp = TempDir::new("twice");
+        let zip = tmp.join("twice.zip");
+        let entry = |name, data| TestEntry {
+            name,
+            data,
+            mode: None,
+            stored: true,
+        };
+        build_zip(&zip, &[entry("dup1.txt", b"one"), entry("dup2.txt", b"two")]);
+        let mut bytes = std::fs::read(&zip).unwrap();
+        for at in 0..bytes.len() - 4 {
+            if &bytes[at..at + 4] == b"dup2" {
+                bytes[at + 3] = b'1';
+            }
+        }
+        std::fs::write(&zip, bytes).unwrap();
+        let into = tmp.join("into");
+        std::fs::create_dir(&into).unwrap();
+        assert!(extract(&zip, &into, &mut AtomicBool::new(false)).is_err());
+        assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn odd_archive_names_and_a_folder_called_macosx_survive() {
+        let tmp = TempDir::new("odd");
+        write_file(&tmp.join("__MACOSX/note.txt"), b"keep me");
+        write_file(&tmp.join("b.txt"), b"b");
+        let items = [tmp.join("__MACOSX"), tmp.join("b.txt")];
+        for (i, leaf) in ["..zip", "...zip"].into_iter().enumerate() {
+            let out = tmp.join(&format!("out{i}"));
+            std::fs::create_dir(&out).unwrap();
+            let mut job = AtomicBool::new(false);
+            let (made, _) = compress(&items, &out, &mut job).unwrap();
+            let zip = out.join(leaf);
+            std::fs::rename(made, &zip).unwrap();
+            let folder = extract(&zip, &out, &mut job).unwrap();
+            assert_eq!(folder, out.join("Archive"));
+            let note = std::fs::read(folder.join("__MACOSX/note.txt")).unwrap();
+            assert_eq!(note, b"keep me");
+        }
+    }
+
+    #[test]
     fn compress_skips_nested_symlinks_and_special_files() {
         let tmp = TempDir::new("skipnested");
         let src = tmp.join("src");
@@ -1413,7 +1502,8 @@ mod tests {
         let mut cancel = AtomicBool::new(false);
 
         let (archive, left_out) = compress(std::slice::from_ref(&src), &out, &mut cancel).unwrap();
-        assert_eq!(left_out, [src.join("link"), src.join("pipe")]);
+        let real = src.canonicalize().unwrap();
+        assert_eq!(left_out, [real.join("link"), real.join("pipe")]);
         let file = File::open(&archive).unwrap();
         let mut zip = ZipArchive::new(file).unwrap();
         let mut names: Vec<String> = (0..zip.len())

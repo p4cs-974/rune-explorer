@@ -171,6 +171,13 @@ pub fn check_leaf(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The same string for every name a Mac volume takes for `name`: letter case and how accents are
+/// spelled don't count. By way of upper case, since `ß` is `ss` there and `ς` is `σ`.
+pub fn folded(name: &str) -> String {
+    let upper = name.nfd().collect::<String>().to_uppercase();
+    upper.to_lowercase().nfd().collect()
+}
+
 /// What keeps each `(item, new leaf name)` of a batch from its new name: a name that can't be
 /// one, that two items would share, or that something outside the batch has (`exists`). Names are
 /// compared as a Mac volume does, without letter case or how accents are spelled.
@@ -178,12 +185,7 @@ pub fn batch_problems(
     changes: &[(PathBuf, String)],
     exists: impl Fn(&Path) -> bool,
 ) -> Vec<Option<String>> {
-    let folded = |path: &Path| {
-        path.to_string_lossy()
-            .nfc()
-            .collect::<String>()
-            .to_lowercase()
-    };
+    let folded = |path: &Path| folded(&path.to_string_lossy());
     let mut wanted: HashMap<String, u32> = HashMap::new();
     let targets: Vec<PathBuf> = changes
         .iter()

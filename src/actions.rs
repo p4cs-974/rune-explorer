@@ -526,10 +526,11 @@ pub fn menu_items(shortcuts: &Shortcuts) -> Vec<MenuItem<State>> {
             if !action.menu().is_empty() {
                 item = item.menu(action.menu());
             }
-            if let Some(primary) = shortcuts.keys(action).first() {
-                item = item.key_equivalent(
-                    primary.to_string().parse().expect("action shortcut parses"),
-                );
+            // A menu can't show every key a keyboard has (⌘Ç); the app still hears them.
+            if let Some(primary) = shortcuts.keys(action).first()
+                && let Ok(keys) = primary.to_string().parse()
+            {
+                item = item.key_equivalent(keys);
             }
             item
         })

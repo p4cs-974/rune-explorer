@@ -5,7 +5,7 @@
 //! app's, in `State` itself.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,8 @@ pub struct Window {
     pub drop_over: Option<(PaneId, Option<String>)>,
 }
 
+/// The folders of its one or two Panes, an empty one for a folder that isn't there any more, and
+/// whether the right one has the focus.
 type SavedTab = (String, Option<String>, bool);
 pub(crate) type Layout = (Vec<SavedTab>, usize, bool);
 
@@ -78,17 +80,11 @@ impl Window {
 
     fn restore(&mut self, (tabs, active, preview): Layout, prefs: &Saved, wake: &Waker) {
         let fallback = self.tabs.active().focused().location().to_owned();
-        let paths = tabs.iter().flat_map(|(left, right, _)| std::iter::once(left).chain(right));
-        let there = folders_there(paths.map(PathBuf::from).collect());
         let mut missing = false;
         let mut pane = |path: String| {
-            let path = PathBuf::from(path);
-            let path = if there.contains(&path) {
-                path
-            } else {
-                missing = true;
-                fallback.clone()
-            };
+            let gone = path.is_empty();
+            missing |= gone;
+            let path = if gone { fallback.clone() } else { PathBuf::from(path) };
             Pane::new(path, prefs, wake.clone())
         };
         for (i, (left, right, focus_right)) in tabs.into_iter().enumerate() {
@@ -247,7 +243,19 @@ impl State {
 
     pub fn restore_session(&mut self) {
         let Some(layouts) = self.settings.prefs.get::<Vec<Layout>>("windows") else { return };
-        let mut layouts = layouts.into_iter().filter(|l| !l.0.is_empty());
+        let mut layouts: Vec<_> = layouts.into_iter().filter(|l| !l.0.is_empty()).collect();
+        let mut paths: Vec<&mut String> = layouts
+            .iter_mut()
+            .flat_map(|(tabs, ..)| tabs)
+            .flat_map(|(left, right, _)| std::iter::once(left).chain(right))
+            .collect();
+        let there = folders_there(paths.iter().map(PathBuf::from).collect());
+        for path in &mut paths {
+            if !there.contains(Path::new(path.as_str())) {
+                path.clear();
+            }
+        }
+        let mut layouts = layouts.into_iter();
         if let Some(first) = layouts.next() {
             self.win.restore(first, &self.prefs, &self.wakers.all());
             self.restoring.extend(layouts);
@@ -374,7 +382,6 @@ mod tests {
     use crate::app::{test_app, wait_loaded};
     use rune::{Key, KeyEvent, Mods, Runtime};
     use std::fs;
-    use std::path::Path;
 
     const CMD: Mods = Mods {
         cmd: true,
