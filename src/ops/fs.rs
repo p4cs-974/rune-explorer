@@ -13,7 +13,10 @@ use std::io;
 use std::os::macos::fs::MetadataExt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 /// `CLONE_NOFOLLOW` from `<sys/clonefile.h>` / `clonefile(2)` (libc 0.2.191 does not define
 /// it): clone the symbolic link itself rather than following it.
@@ -364,38 +367,190 @@ fn copy_entry(
         std::os::unix::fs::symlink(target, to)?;
         progress.bytes(meta.len());
         progress.item();
+        Ok(())
     } else if meta.is_dir() {
         std::fs::create_dir(to)?;
         progress.item();
-        for entry in std::fs::read_dir(from)? {
-            if progress.cancelled() {
-                return Err(cancelled_error());
-            }
-            let entry = entry?;
-            let child_from = entry.path();
-            let child_to = to.join(entry.file_name());
-            let child_meta = std::fs::symlink_metadata(&child_from)?;
-            copy_entry(&child_from, &child_to, &child_meta, progress).map_err(|err| {
-                // Two names that differ only in case, onto a volume that can't tell them apart.
-                if err.kind() == io::ErrorKind::AlreadyExists {
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    io::Error::other(format!("Two items would both be called “{name}” there."))
-                } else {
-                    err
-                }
-            })?;
-        }
-        copy_dir_metadata(from, to)?;
+        copy_tree(from, to, progress)
     } else if meta.is_file() {
-        copy_file(from, to, meta, progress)?;
+        copy_file(from, to, meta, progress)
     } else {
         // Opening a named pipe would wait for ever.
-        return Err(io::Error::other(
+        Err(io::Error::other(
             "Pipes, sockets and devices can’t be copied there.",
-        ));
+        ))
+    }
+}
+
+/// Something inside a folder being copied.
+struct Child {
+    from: PathBuf,
+    to: PathBuf,
+    meta: std::fs::Metadata,
+}
+
+/// How many files of a folder are copied at once. Nearly all the time goes to system calls that
+/// wait for one another: copying 10,000 files of 4 KB to a disk image took 1.85 s with one
+/// thread and 0.88 s with four; six and eight were slower again.
+const COPY_THREADS: usize = 4;
+
+/// Copies what is in folder `from` into the new folder `to`, and then the folders' own metadata:
+/// adding an item changes a folder's date. This thread makes the folders and reports progress;
+/// the others copy everything else.
+fn copy_tree(from: &Path, to: &Path, progress: &mut dyn CopyProgress) -> io::Result<()> {
+    let threads = if is_local(to) { COPY_THREADS } else { 1 };
+    let tally = Tally::default();
+    let (queue, children) = mpsc::sync_channel::<Child>(1024);
+    let children = Mutex::new(children);
+    // Nothing is ever sent: it ends when the last thread does.
+    let (working, all_done) = mpsc::channel::<()>();
+    let mut folders = vec![(from.to_path_buf(), to.to_path_buf())];
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let (working, children, tally) = (working.clone(), &children, &tally);
+            scope.spawn(move || {
+                let _working = working;
+                loop {
+                    let next = children.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                    let Ok(child) = next else { return };
+                    if tally.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let copied = copy_entry(&child.from, &child.to, &child.meta, &mut &*tally);
+                    if let Err(err) = copied {
+                        tally.fail(name_clash(err, &child.to));
+                    }
+                }
+            });
+        }
+        drop(working);
+        if let Err(err) = queue_tree(&mut folders, &queue, &tally, progress) {
+            tally.fail(err);
+        }
+        drop(queue);
+        while let Err(RecvTimeoutError::Timeout) = all_done.recv_timeout(Duration::from_millis(2)) {
+            tally.report(progress);
+        }
+        tally.report(progress);
+    });
+    if progress.cancelled() {
+        return Err(cancelled_error());
+    }
+    if let Some(err) = tally.error.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        return Err(err);
+    }
+    // Inner folders come after the ones they are in.
+    for (from, to) in folders.iter().rev() {
+        copy_dir_metadata(from, to)?;
     }
     Ok(())
+}
+
+/// Makes every folder below the first of `folders`, adding it there, and queues the rest. Stops
+/// early once `tally` says so.
+fn queue_tree(
+    folders: &mut Vec<(PathBuf, PathBuf)>,
+    queue: &mpsc::SyncSender<Child>,
+    tally: &Tally,
+    progress: &mut dyn CopyProgress,
+) -> io::Result<()> {
+    let mut at = 0;
+    while let Some((from, to)) = folders.get(at).cloned() {
+        at += 1;
+        for entry in std::fs::read_dir(&from)? {
+            tally.report(progress);
+            if tally.stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let entry = entry?;
+            let (from, to) = (entry.path(), to.join(entry.file_name()));
+            let meta = std::fs::symlink_metadata(&from)?;
+            if meta.is_dir() {
+                std::fs::create_dir(&to).map_err(|err| name_clash(err, &to))?;
+                progress.item();
+                folders.push((from, to));
+                continue;
+            }
+            let mut child = Child { from, to, meta };
+            while let Err(TrySendError::Full(back)) = queue.try_send(child) {
+                child = back;
+                std::thread::sleep(Duration::from_millis(1));
+                tally.report(progress);
+                if tally.stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two names that differ only in case, onto a volume that can't tell them apart.
+fn name_clash(err: io::Error, to: &Path) -> io::Error {
+    if err.kind() != io::ErrorKind::AlreadyExists {
+        return err;
+    }
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    io::Error::other(format!("Two items would both be called “{name}” there."))
+}
+
+/// What the threads of `copy_tree` have done and not yet reported.
+#[derive(Default)]
+struct Tally {
+    bytes: AtomicU64,
+    items: AtomicU64,
+    /// Set by a cancel or the first error: every thread stops.
+    stop: AtomicBool,
+    error: Mutex<Option<io::Error>>,
+}
+
+impl Tally {
+    fn fail(&self, err: io::Error) {
+        self.error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(err);
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Passes it on to the caller, and the caller's cancel to the threads.
+    fn report(&self, progress: &mut dyn CopyProgress) {
+        match self.bytes.swap(0, Ordering::Relaxed) {
+            0 => {}
+            bytes => progress.bytes(bytes),
+        }
+        for _ in 0..self.items.swap(0, Ordering::Relaxed) {
+            progress.item();
+        }
+        if progress.cancelled() {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl CopyProgress for &Tally {
+    fn bytes(&mut self, bytes: u64) {
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn item(&mut self) {
+        self.items.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether `path` is on a disk of this Mac: how a file server takes several files at once isn't
+/// known here, so it gets them one at a time.
+fn is_local(path: &Path) -> bool {
+    let Ok(path) = c_path(path) else { return false };
+    // SAFETY: an all-zero statfs is valid, and statfs fills it for a NUL-terminated path.
+    unsafe {
+        let mut volume: libc::statfs = std::mem::zeroed();
+        libc::statfs(path.as_ptr(), &mut volume) == 0 && volume.f_flags & libc::MNT_LOCAL as u32 != 0
+    }
 }
 
 struct CopyCallback<'a> {
@@ -640,6 +795,152 @@ mod tests {
         assert_eq!(identity(&b).unwrap(), id_b);
     }
 
+    fn set_xattr(path: &Path, name: &str, value: &[u8]) {
+        let path_c = c_path(path).unwrap();
+        let name_c = CString::new(name).unwrap();
+        // SAFETY: both names and the value are valid for the duration of the call.
+        let rc = unsafe {
+            libc::setxattr(
+                path_c.as_ptr(),
+                name_c.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "setxattr {name}: {}", io::Error::last_os_error());
+    }
+
+    fn xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+        let path_c = c_path(path).unwrap();
+        let name_c = CString::new(name).unwrap();
+        // SAFETY: `path_c` and `name_c` are valid NUL-terminated strings; a null buffer asks size.
+        let size = unsafe {
+            libc::getxattr(
+                path_c.as_ptr(),
+                name_c.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+            )
+        };
+        if size < 0 {
+            return None;
+        }
+        let mut value = vec![0u8; size as usize];
+        // SAFETY: `value` has room for `size` bytes from the call just above.
+        let got = unsafe {
+            libc::getxattr(
+                path_c.as_ptr(),
+                name_c.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        if got < 0 {
+            return None;
+        }
+        value.truncate(got as usize);
+        Some(value)
+    }
+
+    fn set_old_mtime(path: &Path, secs: u64) {
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Snap {
+        kind: u8,
+        mode: u32,
+        mtime: (i64, i64),
+        xattr: Option<Vec<u8>>,
+        content: Option<Vec<u8>>,
+        link: Option<PathBuf>,
+    }
+
+    fn snapshot(root: &Path) -> std::collections::BTreeMap<String, Snap> {
+        fn walk(path: &Path, rel: String, out: &mut std::collections::BTreeMap<String, Snap>) {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            let snap = if meta.file_type().is_symlink() {
+                Snap {
+                    kind: 2,
+                    mode: 0,
+                    mtime: (0, 0),
+                    xattr: None,
+                    content: None,
+                    link: Some(std::fs::read_link(path).unwrap()),
+                }
+            } else if meta.is_dir() {
+                Snap {
+                    kind: 0,
+                    mode: meta.st_mode() & 0o7777,
+                    mtime: (meta.st_mtime(), meta.st_mtime_nsec()),
+                    xattr: xattr(path, "com.rex.test"),
+                    content: None,
+                    link: None,
+                }
+            } else {
+                Snap {
+                    kind: 1,
+                    mode: meta.st_mode() & 0o7777,
+                    mtime: (meta.st_mtime(), meta.st_mtime_nsec()),
+                    xattr: xattr(path, "com.rex.test"),
+                    content: Some(std::fs::read(path).unwrap()),
+                    link: None,
+                }
+            };
+            let is_dir = meta.is_dir();
+            out.insert(rel.clone(), snap);
+            if is_dir {
+                let mut names: Vec<_> = std::fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                for name in names {
+                    let child = path.join(&name);
+                    let child_rel = if rel.is_empty() {
+                        name.to_string_lossy().into_owned()
+                    } else {
+                        format!("{rel}/{}", name.to_string_lossy())
+                    };
+                    walk(&child, child_rel, out);
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, String::new(), &mut out);
+        out
+    }
+
+    fn age_files(root: &Path, secs: u64) {
+        fn walk(path: &Path, secs: u64) {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            if meta.is_dir() {
+                let mut children: Vec<_> = std::fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect();
+                children.sort();
+                for (i, child) in children.iter().enumerate() {
+                    walk(child, secs + i as u64);
+                }
+                set_old_mtime(path, secs);
+            } else if meta.is_file() {
+                set_old_mtime(path, secs);
+            }
+        }
+        walk(root, secs);
+    }
+
     #[test]
     fn copy_item_copies_a_file_with_contents_and_mtime() {
         let fx = Fixture::new("copy-file");
@@ -790,6 +1091,129 @@ mod tests {
         );
         let sub = std::fs::metadata(dst.join("sub")).unwrap();
         assert_eq!(sub.modified().unwrap(), stamp);
+    }
+
+    #[test]
+    fn parallel_copy_keeps_folder_dates_and_xattrs() {
+        let fx = Fixture::new("parallel-dates");
+        let src = fx.path("src");
+        let dst = fx.path("dst");
+        std::fs::create_dir_all(src.join("sub/inner")).unwrap();
+        for i in 0..80 {
+            std::fs::write(src.join(format!("f{i:02}.dat")), vec![i as u8; 64 + i]).unwrap();
+        }
+        for i in 0..10 {
+            std::fs::write(src.join(format!("sub/g{i}.dat")), b"nested").unwrap();
+            std::fs::write(src.join(format!("sub/inner/h{i}.dat")), b"deep").unwrap();
+        }
+        set_xattr(&src.join("f00.dat"), "com.rex.test", b"file");
+        set_xattr(&src.join("sub"), "com.rex.test", b"folder");
+        age_files(&src, 1_600_000_000);
+        let stamps = [
+            ("", 1_600_000_101),
+            ("sub", 1_600_000_102),
+            ("sub/inner", 1_600_000_103),
+        ];
+        for (rel, secs) in stamps {
+            set_old_mtime(&src.join(rel), secs);
+        }
+
+        let mut progress = RecordingProgress::new();
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        copy_by_entry(&src, &dst, &meta, &mut progress).unwrap();
+
+        let never = AtomicBool::new(false);
+        assert_eq!((progress.items, progress.bytes), measure(&src, &never));
+        for (rel, secs) in stamps {
+            let meta = std::fs::metadata(dst.join(rel)).unwrap();
+            assert_eq!(
+                meta.modified().unwrap(),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+                "{rel}"
+            );
+        }
+        assert_eq!(
+            xattr(&dst.join("f00.dat"), "com.rex.test"),
+            Some(b"file".to_vec())
+        );
+        assert_eq!(
+            xattr(&dst.join("sub"), "com.rex.test"),
+            Some(b"folder".to_vec())
+        );
+    }
+
+    #[test]
+    fn parallel_copy_matches_measure_and_keeps_a_nested_and_wide_tree_identical() {
+        let fx = Fixture::new("parallel-tree");
+        let src = fx.path("src");
+        let dst = fx.path("dst");
+        let wide = src.join("wide");
+        let a = src.join("nested/a");
+        let b = src.join("nested/b");
+        std::fs::create_dir_all(&wide).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        for i in 0..80 {
+            std::fs::write(wide.join(format!("w{i:02}.dat")), vec![i as u8; 100 + i]).unwrap();
+        }
+        for i in 0..70 {
+            std::fs::write(a.join(format!("a{i:02}.dat")), vec![1u8; 32 + i]).unwrap();
+            std::fs::write(b.join(format!("b{i:02}.dat")), vec![2u8; 48 + i]).unwrap();
+        }
+        std::os::unix::fs::symlink("w00.dat", wide.join("link")).unwrap();
+        std::os::unix::fs::symlink("../wide/w01.dat", a.join("link")).unwrap();
+        set_xattr(&wide.join("w00.dat"), "com.rex.test", b"file");
+        set_xattr(&wide.join("w01.dat"), "com.rex.test", b"tag");
+        set_xattr(&wide, "com.rex.test", b"wide");
+        set_xattr(&a.join("a03.dat"), "com.rex.test", b"nested");
+        set_xattr(&b, "com.rex.test", b"b");
+        age_files(&src, 1_600_000_000);
+
+        let mut progress = RecordingProgress::new();
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        copy_by_entry(&src, &dst, &meta, &mut progress).unwrap();
+
+        let never = AtomicBool::new(false);
+        assert_eq!((progress.items, progress.bytes), measure(&src, &never));
+        assert_eq!(snapshot(&src), snapshot(&dst));
+    }
+
+    #[test]
+    fn a_cancelled_parallel_copy_leaves_nothing() {
+        let fx = Fixture::new("parallel-cancel");
+        let src = fx.path("src");
+        std::fs::create_dir(&src).unwrap();
+        for i in 0..200 {
+            std::fs::write(src.join(format!("f{i:03}.dat")), vec![i as u8; 64]).unwrap();
+        }
+        let dst = fx.path("dst");
+        let mut progress = RecordingProgress::new();
+        progress.cancel_after = Some(5);
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        let err = copy_by_entry(&src, &dst, &meta, &mut progress).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!exists(&dst));
+    }
+
+    #[test]
+    fn a_parallel_copy_error_partway_leaves_nothing() {
+        let fx = Fixture::new("parallel-error");
+        let src = fx.path("src");
+        let sub = src.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        for i in 0..100 {
+            std::fs::write(src.join(format!("f{i:03}.dat")), b"data").unwrap();
+        }
+        let pipe = sub.join("pipe");
+        let name = c_path(&pipe).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let dst = fx.path("dst");
+        let mut progress = RecordingProgress::new();
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        let err = copy_by_entry(&src, &dst, &meta, &mut progress).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!exists(&dst));
     }
 
     #[test]
