@@ -10,6 +10,7 @@ samples, not only summaries.
 | Benchmark | Script | What it measures | Windowed? |
 |---|---|---|---|
 | Startup | `scripts/bench-startup.sh [N=20] [PATH]` | Process start -> first presented frame and directory loaded (`rune::process_age`, `src/bench.rs`), wall-clock cross-check, and Rune launch marks (`bench marks {json}`) used for the AppKit-vs-ours split. First run is discarded as a warm-up. | Yes (real window) |
+| Startup of several builds | `scripts/bench-startup-ab.py ROUNDS PATH LABEL=BINARY...` | The same startup times for several builds, launch by launch in a rotating order, so the machine's load falls on all alike. Give one binary twice as a control: runs one after another can differ by 4 ms with the same binary. | Yes (real window) |
 | Frames | `RUNE_EXPLORER_BIN=target/bench/release/rune-explorer scripts/bench-frames.sh [PATH]` | Per-frame interval, CPU, total and stage times during a scripted 12 s arrow/scroll session on the 100k fixture (`RUNE_FRAME_LOG` + `--window-script`; needs Rune `frame-profile`, in this crate `--features bench`). | Yes (real window) |
 | Frames during a copy | `RUNE_EXPLORER_BIN=target/bench/release/rune-explorer scripts/bench-frames-copy.sh` | The same session in a fresh 100k folder while 200,000 small files are copied in from a disk image, dropped on the window with the window script's `drop_files`. Fails if the copy ended before the session did. | Yes (real window) |
 | Search | `scripts/bench-search.sh [--runs N=10] [--cancel-samples N=20]` | `search::run` for names and contents, with text found in 10 files, in 20,000 (the limit) and in none: time to the first results and to all of them, for the Built-in Search and, when the app has installed them, the Blood Tools; and how long a search takes to stop once cancelled. Backends alternate, the first repetition is dropped, and a wrong number of results fails the run. No window: the list's drawing isn't in it. | No |
@@ -36,6 +37,7 @@ All timestamps are UTC and the filename stamp is the run start time
 bench/results/
   startup-<timestamp>.json        # metadata + all runs (marks per run) + summary + AppKit split
   startup-<timestamp>.csv         # one row per run (including warm-up), marks flattened
+  startup-ab-<timestamp>.json     # metadata + every launch of each build + summary
   frames-<timestamp>.jsonl        # raw RUNE_FRAME_LOG JSONL, one live-window frame per line
   frames-<timestamp>.json         # metadata + run settings + frames-summary.py summary
   headless-<timestamp>.json       # metadata + parsed headless frame times + push microbench
