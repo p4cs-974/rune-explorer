@@ -198,6 +198,8 @@ fn shown(line: &str) -> Box<str> {
 }
 
 #[cfg(test)]
+mod bench;
+#[cfg(test)]
 mod tests {
     use super::*;
 
