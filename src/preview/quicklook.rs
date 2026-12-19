@@ -77,10 +77,13 @@ impl QuickLook {
         let mut inner = self.inner.borrow_mut();
         inner.applied = None;
         if let Some(view) = inner.view.take() {
-            // SAFETY: main-thread QLPreviewView -close on a live view, which releases its item.
-            // Without it every view dropped here would leak (QLPreviewView.h, `close`); once the
-            // view has left its window it is already deactivated, and closing it then aborts.
-            let _: () = unsafe { rune_objc::msg_send![&*view, close] };
+            // Without -close every view dropped here would leak (QLPreviewView.h, `close`). Only in
+            // a window, though: outside one it was never activated or is deactivated already, and
+            // -close aborts the app. A covered window leaves a new view in that state.
+            if view.window().is_some() {
+                // SAFETY: main-thread QLPreviewView -close on a live view, which releases its item.
+                let _: () = unsafe { rune_objc::msg_send![&*view, close] };
+            }
             view.remove_from_superview();
         }
     }
@@ -108,6 +111,15 @@ impl QuickLook {
             .w_full()
             .h_full()
             .native_view(slot)
+            // Out of the Tab order: inside a modal Rune would hand it the keyboard, and the keys
+            // that browse and close Quick Look would end there.
+            .focusable(false)
+    }
+
+    pub fn needs_attach(&self) -> bool {
+        let inner = self.inner.borrow();
+        inner.view.is_none() && inner.slot.as_ref().is_some_and(|slot| slot.is_backed())
+            && !inner.unavailable
     }
 
     /// Whether this handle has created a `NativeView` or loaded QuickLookUI.

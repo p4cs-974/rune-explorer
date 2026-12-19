@@ -22,7 +22,7 @@ impl State {
     pub fn open_settings(&mut self, tx: &mut Tx) {
         self.commit_rename(tx);
         let back_to = tx.focused().filter(|_| search_bar::typing(tx)).map(str::to_string);
-        self.win.overlay = Overlay::Settings { back_to };
+        self.win.overlay = Overlay::Settings { back_to, recording: None };
         self.read_viewer();
         self.look_at_blood();
         tx.instant();
@@ -31,7 +31,7 @@ impl State {
 
 /// The keys the focused control leaves. None reaches the files behind the page.
 pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
-    if let Some(action) = Action::for_key(k) {
+    if let Some(action) = s.shortcuts.action(k, tx) {
         action.run(s, tx);
         return true;
     }
@@ -98,6 +98,28 @@ pub fn view(s: &State, t: Theme, dark: bool) -> El {
         search.push(blood_tools(s, t, &kit));
     }
 
+    let steer = s.shortcuts.keys(Action::SteerDialog)[0].label();
+    let dialog_help =
+        format!("{steer} takes the one another app has up to this folder. It never opens or saves.");
+    let mut dialog = vec![setting(
+        "setting-dialog",
+        "Send folders to Open and Save windows",
+        &dialog_help,
+        s.prefs.dialog,
+        |s, _| {
+            s.prefs.dialog = !s.prefs.dialog;
+            s.save_settings();
+        },
+    )];
+    if s.prefs.dialog && !crate::dialog::allowed() {
+        let open = Button::new("System Settings…")
+            .on_press(|_: &mut State, _: &mut Tx| crate::dialog::show_permission())
+            .build(&kit)
+            .key("setting-dialog-permission");
+        let help = "macOS asks you to allow Rune Explorer under Privacy & Security → Accessibility.";
+        dialog.push(line("Permission needed", help, Some(open), t));
+    }
+
     let page = col()
         .w_full()
         .max_w(WIDTH)
@@ -137,7 +159,16 @@ pub fn view(s: &State, t: Theme, dark: bool) -> El {
             ],
             t,
         ))
-        .child(group("Search", search, t));
+        .child(group("Search", search, t))
+        .child(group("Windows", vec![
+            setting("setting-restore", "Restore tabs and windows", "Reopen folders from the last quit. Turning this off clears saved paths.", s.prefs.restore, |s, _| {
+                s.prefs.restore = !s.prefs.restore;
+                s.save_settings();
+                if !s.prefs.restore { s.save_session(); }
+            }),
+        ], t))
+        .child(group("Dialog Helper", dialog, t))
+        .child(group("Keyboard shortcuts", crate::shortcuts::rows(s, t, &kit), t));
 
     col()
         .key(PAGE)
@@ -147,7 +178,9 @@ pub fn view(s: &State, t: Theme, dark: bool) -> El {
         .fill(t.bg)
         .modal_tx(false, |s: &mut State, tx: &mut Tx| s.close_overlay(tx))
         // Before the focused control: a segmented control keeps ↑ and ↓ to itself.
-        .on_key_preview(|_: &mut State, k: &KeyEvent, tx: &mut Tx| move_focus(k, tx))
+        .on_key_preview(|s: &mut State, k: &KeyEvent, tx: &mut Tx| {
+            crate::shortcuts::capture(s, k, tx) || move_focus(k, tx)
+        })
         .child(title_band(t, &kit))
         .child(
             col()
@@ -249,7 +282,7 @@ fn group(title: &str, lines: Vec<El>, t: Theme) -> El {
 }
 
 /// One row: what it sets, a line of help where the name isn't enough, and its control.
-fn line(title: &str, help: &str, control: Option<El>, t: Theme) -> El {
+pub(crate) fn line(title: &str, help: &str, control: Option<El>, t: Theme) -> El {
     let help = (!help.is_empty())
         .then(|| text(help).font(HELP).color(t.text_secondary).wrap());
     row()
@@ -331,19 +364,13 @@ mod tests {
             key
         }
 
-        /// Moves to the control `key`, from the top down.
+        /// Moves to the control `key`; ↓ goes round from the last to the first.
         fn down_to(&mut self, key: &str) {
-            for _ in 0..10 {
-                self.press(Key::Up, PLAIN);
-            }
-            if self.focused().is_some_and(|at| at.contains(key)) {
-                return;
-            }
-            for _ in 0..10 {
-                self.press(Key::Down, PLAIN);
+            for _ in 0..100 {
                 if self.focused().is_some_and(|at| at.contains(key)) {
                     return;
                 }
+                self.press(Key::Down, PLAIN);
             }
             panic!("↓ never reached {key}, but {:?}", self.focused());
         }

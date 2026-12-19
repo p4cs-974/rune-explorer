@@ -25,6 +25,156 @@ const fn mods(cmd: bool, shift: bool, alt: bool) -> Mods {
     Mods { cmd, shift, alt, ctrl: false, logo: false }
 }
 
+#[test]
+fn batch_rename_shows_every_new_name_and_undoes_as_one() {
+    let mut w = Window::new("batch", &["a.txt", "b.txt", "c.md", "new-b.txt"]);
+    let others = |w: &Window| (w.read("new-b.txt"), w.read("c.md"));
+    w.select(&["a.txt", "b.txt"]);
+    w.press(Key::Enter, Mods::default());
+    w.rt.frame(1.0 / 60.0);
+    let name = |w: &mut Window, text: &str| {
+        w.rt.update(|_, tx| tx.focus("batch-pattern", false));
+        w.rt.frame(1.0 / 60.0);
+        w.cmd('a');
+        w.type_text(text);
+        w.rt.frame(1.0 / 60.0);
+    };
+    // A taken name is said before anything happens, and Return does nothing.
+    name(&mut w, "new-{name}");
+    assert!(w.shows("b.txt  →  new-b.txt  ·  This name is taken."));
+    w.press(Key::Enter, Mods::default());
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["a.txt", "b.txt", "c.md", "new-b.txt"]);
+    // The extension stays though the pattern doesn't mention it.
+    name(&mut w, "Photo {n}");
+    assert!(w.shows("b.txt  →  Photo 2.txt"));
+    w.press(Key::Enter, Mods::default());
+    w.settle();
+    assert_eq!(
+        listed(&w.rt.state),
+        ["c.md", "new-b.txt", "Photo 1.txt", "Photo 2.txt"]
+    );
+    assert_eq!(w.selected(), ["Photo 1.txt", "Photo 2.txt"]);
+    assert_eq!(w.read("Photo 2.txt"), "b.txt");
+    assert_eq!(others(&w), ("new-b.txt".into(), "c.md".into()));
+    w.cmd('z');
+    w.settle();
+    assert_eq!(
+        (w.read("a.txt"), w.read("b.txt")),
+        ("a.txt".into(), "b.txt".into())
+    );
+}
+
+#[test]
+fn batch_rename_finds_and_replaces_in_the_name_only() {
+    let mut w = Window::new("batch-find", &["txt one.txt", "txt two.txt"]);
+    w.select(&["txt one.txt", "txt two.txt"]);
+    w.press(Key::Enter, Mods::default());
+    w.rt.frame(1.0 / 60.0);
+    w.type_text("txt");
+    w.press(Key::Tab, Mods::default());
+    w.type_text("doc");
+    w.press(Key::Enter, Mods::default());
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["doc one.txt", "doc two.txt"]);
+}
+
+#[test]
+fn batch_rename_passes_names_along_and_round() {
+    let files = ["1.txt", "2.txt", "3.txt", "a", "b", "x/in", "Case"];
+    let mut w = Window::new("batch-ring", &files);
+    let to = [
+        ("1.txt", "2.txt"),
+        ("2.txt", "3.txt"),
+        ("3.txt", "4.txt"),
+        ("a", "b"),
+        ("b", "a"),
+        ("x", "y"),
+        ("x/in", "out"),
+        ("Case", "case"),
+    ];
+    let changes = to
+        .iter()
+        .map(|(from, to)| (w.root.join(from), to.to_string()))
+        .collect();
+    w.rt.update(|s, _| {
+        s.ask(crate::ops::Request::BatchRename(changes));
+    });
+    w.settle();
+    assert_eq!(
+        listed(&w.rt.state),
+        ["y", "2.txt", "3.txt", "4.txt", "a", "b", "case"]
+    );
+    let read = |w: &Window, names: &[&str]| names.iter().map(|n| w.read(n)).collect::<Vec<_>>();
+    let now = read(&w, &["2.txt", "3.txt", "4.txt", "b", "a", "y/out", "case"]);
+    assert_eq!(now, ["1.txt", "2.txt", "3.txt", "a", "b", "x/in", "Case"]);
+    w.cmd('z');
+    w.settle();
+    assert_eq!(read(&w, &files), files);
+    assert_eq!(listed(&w.rt.state).len(), 7);
+}
+
+#[test]
+fn batch_rename_waits_for_what_is_inside_and_sees_names_as_the_disk_does() {
+    let mut w = Window::new("batch-inside", &["x/a", "x/b", "1", "2"]);
+    let ask = |w: &mut Window, to: &[(&str, &str)]| {
+        let changes = to.iter().map(|(from, to)| (w.root.join(from), to.to_string())).collect();
+        w.rt.update(|s, _| {
+            s.ask(crate::ops::Request::BatchRename(changes));
+        });
+        w.settle();
+    };
+    ask(&mut w, &[("x", "y"), ("x/a", "b"), ("x/b", "a")]);
+    assert_eq!((w.read("y/b"), w.read("y/a")), ("x/a".into(), "x/b".into()));
+    for pair in [("ß", "ss"), ("Σ", "ς"), ("é", "E\u{301}")] {
+        ask(&mut w, &[("1", pair.0), ("2", pair.1)]);
+        assert_eq!((w.read("1"), w.read("2")), ("1".into(), "2".into()));
+    }
+}
+
+#[test]
+fn compress_and_extract_select_what_they_made_and_undo() {
+    use crate::actions::Action;
+    let mut w = Window::new("zip", &["docs/a.txt", "docs/sub/b.txt", "c.txt"]);
+    let run = |w: &mut Window, action: Action| {
+        w.rt.update(|s, tx| {
+            assert!(action.enabled(s));
+            action.run(s, tx);
+        });
+        w.settle();
+    };
+    std::os::unix::fs::symlink("a.txt", w.root.join("docs/link")).unwrap();
+    w.select(&["docs"]);
+    w.rt.update(|s, _| assert!(!Action::Extract.enabled(s)));
+    run(&mut w, Action::Compress);
+    assert_eq!(w.selected(), ["docs.zip"]);
+    assert!(w.shows("Compress left “link” alone: a ZIP can’t hold it."));
+    run(&mut w, Action::Extract);
+    assert_eq!(w.selected(), ["docs 2"]);
+    assert_eq!(w.read("docs 2/sub/b.txt"), "docs/sub/b.txt");
+    w.cmd('z');
+    w.settle();
+    w.cmd('z');
+    w.settle();
+    assert_eq!(listed(&w.rt.state), ["docs", "c.txt"]);
+
+    // Something that only looks like one says so and leaves nothing.
+    fs::write(w.root.join("fake.zip"), "not a zip").unwrap();
+    w.rt.update(|s, _| s.pane_mut().refresh());
+    w.settle();
+    w.select(&["fake.zip"]);
+    run(&mut w, Action::Extract);
+    assert!(
+        w.rt.state
+            .win
+            .notice
+            .as_deref()
+            .unwrap()
+            .starts_with("Couldn’t extract “fake.zip”")
+    );
+    assert_eq!(listed(&w.rt.state), ["docs", "c.txt", "fake.zip"]);
+}
+
 impl Window {
     /// A window on a fresh folder holding `files` ("sub/" makes a folder).
     fn new(name: &str, files: &[&str]) -> Window {
@@ -426,4 +576,24 @@ fn dropped_files_are_copied_to_the_pane_or_the_folder_under_them() {
     w.rt.drop_files(vec![w.root.join("here/x.txt")], Some((450.0, 450.0)));
     w.settle();
     assert_eq!(listed(&w.rt.state), ["sub", "b.txt", "x.txt"]);
+}
+
+#[test]
+#[ignore = "timing"]
+fn batch_rename_of_ten_thousand_numbers() {
+    let files: Vec<String> = (0..10_000).map(|n| format!("{n}.txt")).collect();
+    let mut w = Window::new("batch-many", &files.iter().map(String::as_str).collect::<Vec<_>>());
+    let changes: Vec<_> = (0..10_000)
+        .map(|n| (w.root.join(format!("{n}.txt")), format!("{}.txt", n + 1)))
+        .collect();
+    let at = std::time::Instant::now();
+    let problems = crate::ops::names::batch_problems(&changes, |p| p.exists());
+    assert!(problems.iter().all(Option::is_none));
+    println!("checked in {:?}", at.elapsed());
+    w.rt.update(|s, _| {
+        s.ask(crate::ops::Request::BatchRename(changes));
+    });
+    w.settle();
+    println!("renamed in {:?}", at.elapsed());
+    assert_eq!(w.read("10000.txt"), "9999.txt");
 }

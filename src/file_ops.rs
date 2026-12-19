@@ -112,6 +112,10 @@ fn spelled(path: &Path) -> &Path {
     }
 }
 
+pub fn is_zip(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".zip")
+}
+
 fn same_place(a: &Path, b: &Path) -> bool {
     spelled(a) == spelled(b)
 }
@@ -155,6 +159,15 @@ fn follow_in_results(pane: &mut Pane, location: &Path, outcome: &Outcome) {
         if let Step::Moved { from, to, .. } = step
             && let Some(old) = below(from)
         {
+            // An item a batch moved aside for a moment: where it ended up is what counts.
+            let was_aside = old
+                .rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.starts_with(".rename-"));
+            let first = now
+                .iter()
+                .find(|(_, to)| was_aside && to.as_ref() == Some(&old));
+            let old = first.map(|(name, _)| name.clone()).unwrap_or(old);
             now.insert(old, below(to));
         }
     }
@@ -224,7 +237,7 @@ impl State {
         id
     }
 
-    fn ask(&mut self, request: Request) -> JobId {
+    pub(crate) fn ask(&mut self, request: Request) -> JobId {
         let pane = self.pane().id;
         self.submit(request, Direction::Forward, pane)
     }
@@ -331,6 +344,26 @@ impl State {
         let items = self.pane().selected_items();
         if !items.is_empty() {
             self.ask(Request::Duplicate { items });
+        }
+    }
+
+    pub fn compress(&mut self) {
+        let items = self.pane().selected_items();
+        if let Some(into) = items
+            .first()
+            .and_then(|item| item.parent())
+            .map(Path::to_path_buf)
+        {
+            self.ask(Request::Compress { items, into });
+        }
+    }
+
+    /// Extracts the selected ZIP files, each into the folder it is in.
+    pub fn extract(&mut self) {
+        let mut items = self.pane().selected_items();
+        items.retain(|item| is_zip(&item.to_string_lossy()));
+        if !items.is_empty() {
+            self.ask(Request::Extract { items });
         }
     }
 
@@ -470,6 +503,12 @@ impl State {
 
     /// Opens the name field on the selected item, its name selected up to the extension.
     pub fn start_rename(&mut self, tx: &mut Tx) {
+        if self.pane().listing.selection_len() > 1 {
+            self.win.overlay =
+                Overlay::Batch(crate::batch::Batch::new(self.pane().selected_items()));
+            tx.focus(crate::batch::FIRST, false);
+            return;
+        }
         let pane = self.pane();
         let Some(row) = pane.listing.selected_row() else {
             return;

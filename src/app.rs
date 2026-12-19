@@ -17,6 +17,7 @@ use crate::pane::{Pane, PaneId};
 use crate::path_bar::{self, Target};
 use crate::{search_bar, settings_page};
 use crate::settings::{Saved, Settings, Widths};
+use crate::shortcuts::Shortcuts;
 use crate::tabs::{Side, Tab};
 use crate::windows::{self, Errand, MAIN, Overlay, Wakers, Window};
 
@@ -35,12 +36,19 @@ pub struct State {
     /// Hidden files, sort, column widths and whether a new window shows the Preview Panel: one
     /// copy; every Pane's listing follows it.
     pub prefs: Saved,
+    /// The user's own shortcuts.
+    pub shortcuts: Shortcuts,
     /// The Operation Queue and the Undo History.
     pub ops: FileOps,
     pub blood: Blood,
     pub viewer: Viewer,
+    pub dialog: crate::dialog::Helper,
     pub wakers: Wakers,
-    settings: Settings,
+    pub(crate) settings: Settings,
+    /// Windows of the last session still to open.
+    pub(crate) restoring: Vec<windows::Layout>,
+    /// Started without a folder, so quitting saves the windows for the next launch.
+    remember: bool,
 }
 
 /// `rune-explorer [PATH]`: PATH if given, else $HOME.
@@ -71,11 +79,15 @@ fn state_at(path: PathBuf, settings: Settings) -> State {
         opened: 1,
         errands: Vec::new(),
         prefs,
+        shortcuts: Shortcuts::load(&settings),
         ops: FileOps::new(wake),
         blood: Blood::default(),
         viewer: Viewer::default(),
+        dialog: Default::default(),
         wakers,
         settings,
+        restoring: Vec::new(),
+        remember: false,
     }
 }
 
@@ -332,8 +344,9 @@ impl State {
     pub fn close_overlay(&mut self, tx: &mut Tx) {
         match std::mem::replace(&mut self.win.overlay, Overlay::None) {
             Overlay::None => {}
+            Overlay::QuickLook(mut view) => view.clear(),
             // Back to the search field that had the keyboard.
-            Overlay::Settings { back_to: Some(field) } => tx.focus(field, false),
+            Overlay::Settings { back_to: Some(field), .. } => tx.focus(field, false),
             _ => tx.blur(),
         }
     }
@@ -388,14 +401,19 @@ impl State {
 }
 
 fn init() -> State {
-    state_at(start_dir(), Settings::open())
+    let mut s = state_at(start_dir(), Settings::open());
+    s.remember = std::env::args_os().len() == 1;
+    if s.remember && s.prefs.restore {
+        s.restore_session();
+    }
+    s
 }
 
 /// Runs before the first frame with the waker background threads signal, so the first read of
 /// $HOME starts before anything is drawn.
 fn setup(s: &mut State, wake: Waker) {
     s.wakers.add(MAIN, wake);
-    s.pane_mut().start_load();
+    for pane in s.win.tabs.panes_mut() { pane.start_load(); }
 }
 
 /// Drains queued reader updates for every Pane of the window, bounded so one frame never absorbs a whole
@@ -406,6 +424,10 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     const MAX_ENTRIES_PER_POLL: usize = 131_072;
     // What only this window shows, and what others show too.
     let mut changed = s.run_errands(tx);
+    for layout in std::mem::take(&mut s.restoring) {
+        s.open_window(Some(layout), tx);
+        changed = true;
+    }
     let mut shared = false;
     let mut more = false;
     for pane in s.win.tabs.panes_mut() {
@@ -414,9 +436,25 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         more |= polled.more;
     }
     shared |= s.poll_viewer();
+    shared |= s.poll_dialog();
     shared |= s.poll_blood(tx);
     shared |= s.poll_ops(tx);
     changed |= s.poll_names(tx);
+    if let Overlay::Batch(batch) = &mut s.win.overlay {
+        changed |= batch.plan();
+    }
+    if matches!(s.win.overlay, Overlay::QuickLook(_)) {
+        if s.prompting() {
+            s.close_overlay(tx);
+        } else if let Some(path) = s.pane().selected_item() {
+            if let Overlay::QuickLook(view) = &mut s.win.overlay {
+                view.show(&path);
+                changed |= view.needs_attach();
+            }
+        } else {
+            s.close_overlay(tx);
+        }
+    }
     let target = s.win.preview_drawn().then(|| s.pane().selected_item()).flatten();
     s.win.preview.follow(target.as_deref());
     changed |= s.win.preview.poll();
@@ -446,10 +484,23 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
     tx.instant();
     if s.prompting() {
         // A dialog takes its own keys; nothing behind it hears the rest (⌘Q still quits).
-        return Action::for_key(k).is_some() || !k.mods.cmd;
+        return s.shortcuts.action(k, tx).is_some() || !k.mods.cmd;
     }
     if s.win.in_settings() {
         return settings_page::on_key(s, k, tx);
+    }
+    if matches!(s.win.overlay, Overlay::Batch(_)) {
+        if k.key == Key::Escape { s.close_overlay(tx); }
+        return !k.mods.cmd || s.shortcuts.action(k, tx).is_some();
+    }
+    if matches!(s.win.overlay, Overlay::QuickLook(_)) {
+        match k.key {
+            Key::Escape => s.close_overlay(tx),
+            Key::Up | Key::Down if k.mods.is_empty() => { s.pane_mut().key(k, tx); }
+            _ if s.shortcuts.action(k, tx) == Some(Action::QuickLook) => Action::QuickLook.run(s, tx),
+            _ => return !k.mods.cmd || s.shortcuts.action(k, tx).is_some(),
+        }
+        return true;
     }
     // With an overlay open, plain keys are its own, even once its field has lost focus: ⌫ and
     // Return must not reach the files behind it.
@@ -460,7 +511,7 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
     let typing = search_bar::typing(tx);
     if !for_overlay
         && !(typing && plain)
-        && let Some(action) = Action::for_key(k)
+        && let Some(action) = s.shortcuts.action(k, tx)
     {
         if typing && action.changes_files() {
             return true;
@@ -540,12 +591,12 @@ pub fn chrome() -> rune::Chrome {
 
 /// The app with its first window. Closing the window (⌘W on the last Tab) keeps the app running; the Dock icon reopens it.
 pub fn app() -> rune::App<State> {
-    let app = app_of(spec());
+    let app = app_of(spec(), &Shortcuts::load(&Settings::open()));
     let _ = windows::APP.set(app.handle());
     app
 }
 
-fn app_of(spec: AppSpec<State>) -> rune::App<State> {
+fn app_of(spec: AppSpec<State>, shortcuts: &Shortcuts) -> rune::App<State> {
     let mut app = rune::App::new(spec)
         .titlebar(titlebar())
         .chrome(chrome())
@@ -563,6 +614,7 @@ fn app_of(spec: AppSpec<State>) -> rune::App<State> {
             }
         })
         .on_quit_cleanup(QUIT_CLEANUP, |s, cleanup, _| {
+            if s.remember { s.save_session(); }
             let stopped = s.stop_for_quit();
             std::thread::spawn(move || {
                 stopped();
@@ -570,7 +622,7 @@ fn app_of(spec: AppSpec<State>) -> rune::App<State> {
             });
         })
         .on_open_url(on_open_url);
-    for item in crate::actions::menu_items() {
+    for item in crate::actions::menu_items(shortcuts) {
         app = app.menu_item(item);
     }
     app
@@ -620,7 +672,7 @@ pub fn test_app(dir: PathBuf) -> rune::Runtime<State> {
         setup: None,
         ..spec()
     };
-    let mut rt = app_of(spec).headless_runtime(WINDOW_SIZE, rune::Env::new(true, 1.0));
+    let mut rt = app_of(spec, &Shortcuts::default()).headless_runtime(WINDOW_SIZE, rune::Env::new(true, 1.0));
     rt.state = state_at(dir, Settings::memory());
     rt.use_clipboard(&rune::clipboard::memory());
     rt.update(|s: &mut State, tx: &mut Tx| s.load(tx));

@@ -7,18 +7,21 @@ use std::path::PathBuf;
 use rune::{Chord, ChordKey, ChordMod, KeyEvent, MenuItem, Tx};
 
 use crate::app::State;
-use crate::windows::{Errand, Overlay};
+use crate::file_ops::is_zip;
 use crate::listing::Column;
 use crate::ops::Direction;
 use crate::path_bar::home;
 use crate::search::What;
+use crate::shortcuts::Shortcuts;
 use crate::tabs::Side;
+use crate::windows::{Errand, Overlay};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Settings,
     CommandPalette,
     Open,
+    QuickLook,
     NewWindow,
     NewFolder,
     SearchNames,
@@ -26,6 +29,8 @@ pub enum Action {
     ShowInFolder,
     Rename,
     Duplicate,
+    Compress,
+    Extract,
     MoveToTrash,
     DeleteOutright,
     Undo,
@@ -53,6 +58,7 @@ pub enum Action {
     Applications,
     Utilities,
     GoToFolder,
+    SteerDialog,
     NewTab,
     CloseTab,
     NextTab,
@@ -119,6 +125,7 @@ impl Action {
         Action::Settings,
         Action::CommandPalette,
         Action::Open,
+        Action::QuickLook,
         Action::NewWindow,
         Action::NewFolder,
         Action::SearchNames,
@@ -126,6 +133,8 @@ impl Action {
         Action::ShowInFolder,
         Action::Rename,
         Action::Duplicate,
+        Action::Compress,
+        Action::Extract,
         Action::MoveToTrash,
         Action::DeleteOutright,
         Action::StopOperations,
@@ -153,6 +162,7 @@ impl Action {
         Action::Applications,
         Action::Utilities,
         Action::GoToFolder,
+        Action::SteerDialog,
         Action::NewTab,
         Action::CloseTab,
         Action::NextTab,
@@ -178,6 +188,7 @@ impl Action {
         use Action::*;
         match self {
             Settings => ("Settings…", "", const { &[cmd(',')] }),
+            QuickLook => ("Quick Look", "File", const { &[Chord::new(ChordKey::Char(' '))] }),
             CommandPalette => (
                 "Command Palette…",
                 "View",
@@ -205,6 +216,8 @@ impl Action {
                 const { &[Chord::new(ChordKey::Enter)] },
             ),
             Duplicate => ("Duplicate", "File", const { &[cmd('d')] }),
+            Compress => ("Compress", "File", &[]),
+            Extract => ("Extract", "File", &[]),
             MoveToTrash => (
                 "Move to Trash",
                 "File",
@@ -256,6 +269,11 @@ impl Action {
             Applications => ("Applications", "Go", const { &[shift_cmd('a')] }),
             Utilities => ("Utilities", "Go", const { &[shift_cmd('u')] }),
             GoToFolder => ("Go to Folder…", "Go", const { &[shift_cmd('g')] }),
+            SteerDialog => (
+                "Send Folder to Open or Save Window",
+                "Go",
+                const { &[alt_cmd('o')] },
+            ),
             NewTab => ("New Tab", "File", const { &[cmd('t')] }),
             CloseTab => ("Close Tab", "File", const { &[cmd('w')] }),
             NextTab => (
@@ -298,7 +316,7 @@ impl Action {
         self.row().1
     }
 
-    /// Its shortcuts; the first is the one menus and the palette show. Empty: none.
+    /// Its built-in shortcuts; the first is the one menus and the palette show. Empty: none.
     pub fn keys(self) -> &'static [Chord] {
         self.row().2
     }
@@ -315,8 +333,12 @@ impl Action {
             Action::ShowInFolder => {
                 s.pane().results_shown() && s.pane().listing.selected().is_some()
             }
-            Action::Open | Action::Rename => s.pane().listing.selected().is_some(),
+            Action::Open | Action::QuickLook | Action::Rename => {
+                s.pane().listing.selected().is_some()
+            }
+            Action::Extract => s.pane().listing.selected().is_some_and(is_zip),
             Action::Duplicate
+            | Action::Compress
             | Action::MoveToTrash
             | Action::DeleteOutright
             | Action::Cut
@@ -337,7 +359,12 @@ impl Action {
     /// Runs it, unless a dialog is waiting for an answer. A held key runs the file operations
     /// and New Window once: a repeating ⌫ must not empty a folder.
     pub fn run(self, s: &mut State, tx: &mut Tx) {
-        if (s.win.in_settings() && !self.in_settings())
+        if matches!(s.win.overlay, Overlay::QuickLook(_)) {
+            if self == Action::QuickLook && !tx.key_repeat() { s.close_overlay(tx); }
+            return;
+        }
+        if matches!(s.win.overlay, Overlay::Batch(_))
+            || (s.win.in_settings() && !self.in_settings())
             || s.prompting()
             || (tx.key_repeat() && (self.changes_files() || self == Action::NewWindow)) {
             return;
@@ -354,6 +381,15 @@ impl Action {
                 }
             }
             Action::Open => s.open_selected(tx),
+            Action::QuickLook => {
+                if !tx.key_repeat() && let Some(path) = s.pane().selected_item() {
+                    let mut view = crate::preview::QuickLook::new();
+                    view.show(&path);
+                    s.win.overlay = Overlay::QuickLook(view);
+                    tx.blur();
+                    tx.wake_after(std::time::Duration::from_millis(16));
+                }
+            }
             Action::NewWindow => s.new_window(tx),
             Action::NewFolder => s.new_folder(tx),
             Action::SearchNames => s.open_search(What::Names, tx),
@@ -361,6 +397,8 @@ impl Action {
             Action::ShowInFolder => s.show_in_folder(tx),
             Action::Rename => s.start_rename(tx),
             Action::Duplicate => s.duplicate(),
+            Action::Compress => s.compress(),
+            Action::Extract => s.extract(),
             Action::MoveToTrash => s.move_to_trash(),
             Action::DeleteOutright => s.delete(),
             Action::StopOperations => s.cancel_jobs(),
@@ -388,6 +426,7 @@ impl Action {
             Action::Applications => s.navigate(PathBuf::from("/Applications"), tx),
             Action::Utilities => s.navigate(PathBuf::from("/Applications/Utilities"), tx),
             Action::GoToFolder => s.start_go_to(tx),
+            Action::SteerDialog => s.steer_dialog(tx),
             Action::NewTab => s.new_tab(tx),
             Action::CloseTab => s.close_tab(tx),
             Action::NextTab => s.next_tab(tx),
@@ -425,6 +464,8 @@ impl Action {
             Action::NewFolder
                 | Action::Rename
                 | Action::Duplicate
+                | Action::Compress
+                | Action::Extract
                 | Action::MoveToTrash
                 | Action::DeleteOutright
                 | Action::Undo
@@ -449,7 +490,12 @@ impl Action {
         )
     }
 
-    /// The action whose shortcut `k` is.
+    /// Whether Settings offers it. Text fields rely on the Edit menu’s own, and ⌘1…⌘9 are a set.
+    pub fn rebindable(self) -> bool {
+        !self.in_standard_menu() && !matches!(self, Action::Tab(_))
+    }
+
+    /// The action whose built-in shortcut `k` is.
     pub fn for_key(k: &KeyEvent) -> Option<Action> {
         // Rune also matches a punctuation chord with Shift held, so ⇧⌘. is both its own chord and
         // ⌘.: the chord that names Shift wins.
@@ -466,7 +512,7 @@ impl Action {
 
 /// The menu bar: one item per action, in its menu, besides those macOS already has. Items are `keys_first`, so a focused text
 /// field and `on_key` see a shortcut before the menu does; picking an item runs the action.
-pub fn menu_items() -> Vec<MenuItem<State>> {
+pub fn menu_items(shortcuts: &Shortcuts) -> Vec<MenuItem<State>> {
     Action::ALL
         .iter()
         .filter(|action| !action.in_standard_menu())
@@ -480,10 +526,11 @@ pub fn menu_items() -> Vec<MenuItem<State>> {
             if !action.menu().is_empty() {
                 item = item.menu(action.menu());
             }
-            if let Some(primary) = action.keys().first() {
-                item = item.key_equivalent(
-                    primary.to_string().parse().expect("action shortcut parses"),
-                );
+            // A menu can't show every key a keyboard has (⌘Ç); the app still hears them.
+            if let Some(primary) = shortcuts.keys(action).first()
+                && let Ok(keys) = primary.to_string().parse()
+            {
+                item = item.key_equivalent(keys);
             }
             item
         })
@@ -521,6 +568,22 @@ mod tests {
         ));
         std::fs::create_dir_all(root.join("sub")).unwrap();
         root
+    }
+
+    #[test]
+    fn space_follows_selection_and_preserves_panel_preference() {
+        let root = temp_root("quick-look");
+        std::fs::write(root.join("note.txt"), "Hello").unwrap();
+        let mut rt = test_runtime(root.clone());
+        rt.state.select("sub");
+        press(&mut rt, Key::Text(" ".into()), Mods::default());
+        press(&mut rt, Key::Down, Mods::default());
+        let Overlay::QuickLook(view) = &rt.state.win.overlay else { panic!("no preview") };
+        assert_eq!(view.shown_path(), rt.state.pane().selected_item().as_deref());
+        press(&mut rt, Key::Text(" ".into()), Mods::default());
+        assert!(matches!(rt.state.win.overlay, Overlay::None));
+        assert!(!rt.state.prefs.preview);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -75,6 +75,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     root = root.child(body).children(ops::strip(s, t, dark));
     match &s.win.overlay {
+        Overlay::Batch(batch) => root.child(crate::batch::view(batch, t)),
+        Overlay::QuickLook(view) => root.child(quick_look(s, view, t)),
         Overlay::Palette(p) => root.child(palette::view(p, s, t, accent)),
         Overlay::Settings { .. } => {
             cx.web_focus();
@@ -82,6 +84,24 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         _ => root.children(ops::prompt(s, t, dark)),
     }
+}
+
+/// The selected item over the whole list, for as long as it takes to look.
+fn quick_look(s: &State, view: &crate::preview::QuickLook, t: Theme) -> El {
+    let name = s.pane().listing.selected().unwrap_or_default();
+    col()
+        .key("quick-look")
+        .role("dialog")
+        .label("Quick Look")
+        .pin(Some(12.0), Some(TITLEBAR_H), Some(12.0), Some(12.0))
+        .fill(t.card)
+        .radius(radius::LG)
+        .px(12.0)
+        .py(12.0)
+        .gap(8.0)
+        .modal_tx(false, |s: &mut State, tx: &mut Tx| s.close_overlay(tx))
+        .child(text(format!("{name}    ·    ↑ ↓ to browse    ·    Esc to close")).color(t.text))
+        .child(col().grow(1.0).min_h(0.0).w_full().child(view.el()))
 }
 
 /// Width of the Preview Panel in points.

@@ -4,8 +4,10 @@
 //! never asks which window it is in. Settings, the Operation Queue and the Undo History are the
 //! app's, in `State` itself.
 
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use rune::{AppHandle, SharedWindowSpec, TextEdit, Tx, Waker, WindowPlacement};
 
@@ -16,6 +18,7 @@ use crate::palette::Palette;
 use crate::pane::{Pane, PaneId};
 use crate::preview::Preview;
 use crate::settings::Saved;
+use crate::shortcuts::Recording;
 use crate::tabs::{Tab, Tabs};
 
 /// Rune's key for the window the app starts with. Closing it only hides it, so it is always
@@ -29,11 +32,13 @@ const CASCADE: f64 = 24.0;
 pub enum Overlay {
     None,
     Palette(Palette),
+    QuickLook(crate::preview::QuickLook),
+    Batch(crate::batch::Batch),
     /// The path bar is a text field (Go to Folder).
     GoTo(TextEdit),
     /// The Settings page, which covers the whole window. `back_to`: the search field that had
     /// the keyboard.
-    Settings { back_to: Option<String> },
+    Settings { back_to: Option<String>, recording: Option<Recording> },
 }
 
 pub struct Window {
@@ -59,7 +64,41 @@ pub struct Window {
     pub drop_over: Option<(PaneId, Option<String>)>,
 }
 
+/// The folders of its one or two Panes, an empty one for a folder that isn't there any more, and
+/// whether the right one has the focus.
+type SavedTab = (String, Option<String>, bool);
+pub(crate) type Layout = (Vec<SavedTab>, usize, bool);
+
 impl Window {
+    fn layout(&self) -> Layout {
+        let tabs = self.tabs.iter().map(|tab| {
+            let mut panes = tab.panes().map(|(_, p)| p.location().to_str().unwrap_or_default().to_owned());
+            (panes.next().unwrap(), panes.next(), tab.focus() == crate::tabs::Side::Right)
+        }).collect();
+        (tabs, self.tabs.active_index(), self.preview_shown)
+    }
+
+    fn restore(&mut self, (tabs, active, preview): Layout, prefs: &Saved, wake: &Waker) {
+        let fallback = self.tabs.active().focused().location().to_owned();
+        let mut missing = false;
+        let mut pane = |path: String| {
+            let gone = path.is_empty();
+            missing |= gone;
+            let path = if gone { fallback.clone() } else { PathBuf::from(path) };
+            Pane::new(path, prefs, wake.clone())
+        };
+        for (i, (left, right, focus_right)) in tabs.into_iter().enumerate() {
+            let mut tab = Tab::new(pane(left));
+            if let Some(path) = right {
+                tab.set_split(true, |_| pane(path));
+                if !focus_right { tab.set_focus(crate::tabs::Side::Left); }
+            }
+            if i == 0 { self.tabs = Tabs::new(tab); } else { self.tabs.open(tab); }
+        }
+        self.tabs.select(active);
+        self.preview_shown = preview;
+        if missing { self.notice = Some("A folder from last time isn’t there, so its tab opened elsewhere".into()); }
+    }
     /// The app's first window at `path`, not yet reading.
     pub fn main(path: PathBuf, prefs: &Saved, wake: &Waker) -> Window {
         Window::new(MAIN.to_string(), path, prefs, wake)
@@ -89,10 +128,35 @@ impl Window {
         matches!(self.overlay, Overlay::Settings { .. })
     }
 
-    /// The Settings page covers the Preview Panel, whose QuickLook view would draw over it.
+    /// What covers the Preview Panel hides it: its QuickLook view would draw over that.
     pub fn preview_drawn(&self) -> bool {
-        self.preview_shown && !self.in_settings()
+        self.preview_shown
+            && !matches!(
+                self.overlay,
+                Overlay::Settings { .. } | Overlay::QuickLook(_) | Overlay::Batch(_)
+            )
     }
+}
+
+/// Which of `paths` are folders that answer soon. A server that went away can hold a question
+/// for minutes, and the app has to open without it.
+fn folders_there(paths: Vec<PathBuf>) -> HashSet<PathBuf> {
+    const PATIENCE: Duration = Duration::from_millis(400);
+    let (tx, answers) = mpsc::channel();
+    for path in paths.into_iter().filter(|p| p.is_absolute()).collect::<HashSet<_>>() {
+        let tx = tx.clone();
+        std::thread::spawn(move || tx.send((path.is_dir(), path)));
+    }
+    drop(tx);
+    let deadline = Instant::now() + PATIENCE;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut there = HashSet::new();
+    while let Ok((is_dir, path)) = answers.recv_timeout(left()) {
+        if is_dir {
+            there.insert(path);
+        }
+    }
+    there
 }
 
 /// Something asked of the app that the frontmost window does, whichever window's turn it is:
@@ -165,6 +229,38 @@ pub fn on_close(s: &mut State, tx: &mut Tx) {
 }
 
 impl State {
+    pub fn save_session(&mut self) {
+        let mut layouts = Vec::new();
+        if self.prefs.restore {
+            let mut windows: Vec<_> = self.windows().filter(|w| w.open).collect();
+            windows.sort_by_key(|w| w.key == self.front);
+            layouts.extend(windows.into_iter().map(Window::layout));
+        }
+        if let Err(e) = self.settings.prefs.set("windows", &layouts) {
+            eprintln!("Could not save windows: {e:?}");
+        }
+    }
+
+    pub fn restore_session(&mut self) {
+        let Some(layouts) = self.settings.prefs.get::<Vec<Layout>>("windows") else { return };
+        let mut layouts: Vec<_> = layouts.into_iter().filter(|l| !l.0.is_empty()).collect();
+        let mut paths: Vec<&mut String> = layouts
+            .iter_mut()
+            .flat_map(|(tabs, ..)| tabs)
+            .flat_map(|(left, right, _)| std::iter::once(left).chain(right))
+            .collect();
+        let there = folders_there(paths.iter().map(PathBuf::from).collect());
+        for path in &mut paths {
+            if !there.contains(Path::new(path.as_str())) {
+                path.clear();
+            }
+        }
+        let mut layouts = layouts.into_iter();
+        if let Some(first) = layouts.next() {
+            self.win.restore(first, &self.prefs, &self.wakers.all());
+            self.restoring.extend(layouts);
+        }
+    }
     pub fn windows(&self) -> impl Iterator<Item = &Window> {
         std::iter::once(&self.win).chain(&self.others)
     }
@@ -201,12 +297,19 @@ impl State {
 
     /// ⌘N: a window where the app starts, a little below and right of this one.
     pub fn new_window(&mut self, tx: &mut Tx) {
+        self.open_window(None, tx);
+    }
+
+    pub fn open_window(&mut self, layout: Option<Layout>, tx: &mut Tx) {
         self.opened += 1;
         let key = format!("window-{}", self.opened);
         let path = self.start.clone();
-        let title = app::folder_title(&path);
         let mut window = Window::new(key.clone(), path, &self.prefs, &self.wakers.all());
-        window.tabs.active_mut().focused_mut().start_load();
+        if let Some(layout) = layout {
+            window.restore(layout, &self.prefs, &self.wakers.all());
+        }
+        let title = app::folder_title(window.tabs.active().focused().location());
+        for pane in window.tabs.panes_mut() { pane.start_load(); }
 
         let size = self
             .win
@@ -279,8 +382,6 @@ mod tests {
     use crate::app::{test_app, wait_loaded};
     use rune::{Key, KeyEvent, Mods, Runtime};
     use std::fs;
-    use std::path::Path;
-    use std::time::{Duration, Instant};
 
     const CMD: Mods = Mods {
         cmd: true,
@@ -339,6 +440,29 @@ mod tests {
         assert_eq!(rt.shared_window_keys(), [SECOND]);
         in_window(&mut rt, SECOND, wait_loaded);
         rt
+    }
+
+    #[test]
+    fn session_restores_windows_split_and_missing_paths() {
+        let dir = fixture("session");
+        let mut rt = two_windows(&dir);
+        rt.update(|s, tx| {
+            s.new_tab(tx);
+            s.toggle_split(tx);
+            s.navigate(dir.join("sub"), tx);
+            s.save_session();
+            s.others.clear();
+            s.win.tabs.select(0);
+            fs::remove_dir_all(dir.join("sub")).unwrap();
+            s.restore_session();
+            assert_eq!(s.win.tabs.active_index(), 1);
+            assert_eq!(s.win.tabs.active().focus(), crate::tabs::Side::Right);
+            assert_eq!(s.location(), dir);
+            assert!(s.win.notice.is_some());
+            assert_eq!(s.restoring.len(), 1);
+            s.restoring.clear();
+        });
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

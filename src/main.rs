@@ -1,8 +1,10 @@
 mod actions;
 mod app;
+mod batch;
 mod bench;
 mod blood_switch;
 mod blood_tools;
+mod dialog;
 mod file_ops;
 mod file_types;
 mod file_viewer;
@@ -19,6 +21,7 @@ mod search;
 mod search_bar;
 mod settings;
 mod settings_page;
+mod shortcuts;
 mod tabs;
 mod view;
 mod windows;
