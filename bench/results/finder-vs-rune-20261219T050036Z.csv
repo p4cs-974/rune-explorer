@@ -1,0 +1,9 @@
+case,app,fixture,cache,index,first,valid,window_ms,visible_ms,first_ms,loaded_ms,first_item_ms,done_ms,worst_poll_ms,polls,aborted,t_offset_s
+copy-files-10k-same,finder,copy,warm,0,True,True,,,,,44867.415708333334,72114.52595833332,,,,21.549
+copy-files-10k-same,rune,copy,warm,0,True,True,,,,,8721.819041666666,9982.879333333334,,,,97.977
+copy-files-10k-same,rune,copy,warm,1,False,True,,,,,7345.637625,8354.937916666668,,,,112.927
+copy-files-10k-same,finder,copy,warm,1,False,True,,,,,17346.294625,45958.029708333335,,,,125.726
+copy-files-10k-same,finder,copy,warm,2,False,True,,,,,43183.70354166666,71150.31508333333,,,,176.226
+copy-files-10k-same,rune,copy,warm,2,False,True,,,,,8749.622208333334,9763.775583333334,,,,251.951
+copy-files-10k-same,rune,copy,warm,3,False,True,,,,,8038.795666666667,8988.545208333335,,,,266.176
+copy-files-10k-same,finder,copy,warm,3,False,True,,,,,17568.0305,45823.631916666665,,,,279.575

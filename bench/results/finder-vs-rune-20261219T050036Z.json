@@ -1,0 +1,523 @@
+{
+  "schema_version": 1,
+  "benchmark": "finder-vs-rune",
+  "timestamp": "2026-12-19T05:00:36Z",
+  "command": [
+    "scripts/bench-finder.sh",
+    "--cases",
+    "copy-files-10k-same",
+    "--copy-runs",
+    "3",
+    "--rune-app",
+    "/private/tmp/bench/Rune Explorer.app",
+    "--rune-repo",
+    "~/.t3/worktrees/rune-explorer/feat-download"
+  ],
+  "git": {
+    "head": "61ec2e09489a2c7e638b8e1b36323b1b2311f1ff",
+    "branch": "main",
+    "dirty": false,
+    "porcelain_count": 0
+  },
+  "build": {
+    "cargo_profile": "release",
+    "cargo_features": null,
+    "cargo_features_inferred_from_path": false,
+    "cargo_toml_profile_release": {
+      "opt-level": 3,
+      "lto": "thin",
+      "codegen-units": 1,
+      "panic": "abort",
+      "build-override": {
+        "opt-level": 0
+      }
+    },
+    "cargo_toml_crate_features": {
+      "bench": [
+        "rune/frame-profile"
+      ]
+    },
+    "rune_dependency": {
+      "git": "https://github.com/anomalyco/rune",
+      "rev": "97bf84654829ef1f25c41700daa033b90bfc7c77",
+      "default_features": false,
+      "features": [
+        "full-runtime",
+        "metal-backend",
+        "virtual-list",
+        "desktop-shell",
+        "text-full",
+        "embedded-fonts",
+        "icons",
+        "uber-shaders",
+        "a11y-tree",
+        "accessibility",
+        "macos-standard-menus",
+        "retained-paint",
+        "partial-damage",
+        "cpu-boot",
+        "text-edit",
+        "json",
+        "png",
+        "jpeg",
+        "gif",
+        "webp",
+        "bmp",
+        "ico",
+        "pdf-preview",
+        "media",
+        "macos-media"
+      ]
+    },
+    "binary": "/private/tmp/bench/Rune Explorer.app/Contents/MacOS/rune-explorer",
+    "binary_bytes": 28154272,
+    "binary_sha256": "5315af7e3e8e688b18009d6378e383fe45141a5fa12e897d61c7eca0797e97ff",
+    "binary_mtime": "2026-12-19T05:00:34Z"
+  },
+  "machine": {
+    "model": "Mac16,8",
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 25769803776,
+    "memory_gib": 24.0,
+    "macos": {
+      "product_name": "macOS",
+      "version": "27.2.1",
+      "build": "26B131"
+    },
+    "displays": [
+      {
+        "name": "Color LCD",
+        "connection": "spdisplays_internal",
+        "resolution": "1800 x 1169",
+        "refresh_hz": 120.0,
+        "pixels": "3600 x 2338",
+        "main": true,
+        "online": true
+      },
+      {
+        "name": "LU28R55",
+        "connection": null,
+        "resolution": "2560 x 1440",
+        "refresh_hz": 60.0,
+        "pixels": "5120 x 2880",
+        "main": false,
+        "online": true
+      }
+    ]
+  },
+  "rune_explorer": {
+    "app": "/private/tmp/bench/Rune Explorer.app",
+    "bundle_id": "dev.rune-explorer.bench",
+    "source_git": {
+      "head": "97d25de3b3a7ceb01b1374bd0b8df255d0034a8f",
+      "branch": "release/v0.4.0",
+      "dirty": false,
+      "porcelain_count": 0
+    },
+    "binary_sha256": "5315af7e3e8e688b18009d6378e383fe45141a5fa12e897d61c7eca0797e97ff",
+    "launched_with": {
+      "RUNE_EXPLORER_BENCH": "1",
+      "RUNE_EXPLORER_WINDOW_AT": "100,100"
+    }
+  },
+  "settings": {
+    "window": {
+      "x": 100,
+      "y": 100,
+      "w": 960,
+      "h": 620
+    },
+    "finder_open_fresh_window": "440,200,920,492",
+    "apps": [
+      "finder",
+      "rune"
+    ],
+    "fixture_root": "/private/tmp/rvf-bench",
+    "fixtures": {
+      "100k": {
+        "expected_count": 101000
+      },
+      "typical": {
+        "expected_count": 134
+      }
+    },
+    "copy_sources": {
+      "folder-10k": "a folder of 10,000 files of 4 KB",
+      "files-10k": "10,000 selected files of 4 KB",
+      "large": "two files of 1 GB"
+    },
+    "cases": [
+      {
+        "case": "copy-files-10k-same",
+        "how": "copy",
+        "what": "files-10k",
+        "where": "same",
+        "fixture": "copy",
+        "cache": "warm",
+        "runs": 3
+      }
+    ],
+    "smoke": false,
+    "duration_s": 330.2
+  },
+  "summary": {
+    "copy-files-10k-same": {
+      "finder": {
+        "valid_runs": 3,
+        "invalid_runs": 0,
+        "first_run": {
+          "done_ms": 72114.52595833332
+        },
+        "first_item_ms": {
+          "n": 3,
+          "min": 17346.295,
+          "p50": 17568.031,
+          "p95": 43183.704,
+          "max": 43183.704
+        },
+        "done_ms": {
+          "n": 3,
+          "min": 45823.632,
+          "p50": 45958.03,
+          "p95": 71150.315,
+          "max": 71150.315
+        }
+      },
+      "rune": {
+        "valid_runs": 3,
+        "invalid_runs": 0,
+        "first_run": {
+          "done_ms": 9982.879333333334
+        },
+        "first_item_ms": {
+          "n": 3,
+          "min": 7345.638,
+          "p50": 8038.796,
+          "p95": 8749.622,
+          "max": 8749.622
+        },
+        "done_ms": {
+          "n": 3,
+          "min": 8354.938,
+          "p50": 8988.545,
+          "p95": 9763.776,
+          "max": 9763.776
+        }
+      }
+    }
+  },
+  "runs": [
+    {
+      "case": "copy-files-10k-same",
+      "app": "finder",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 0,
+      "first": true,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 21.549,
+      "rc": 0,
+      "done_ms": 72114.52595833332,
+      "first_item_ms": 44867.415708333334,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 3820,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 72114.52595833332,
+          "first_item_ms": 44867.415708333334,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 3820
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "rune",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 0,
+      "first": true,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 97.977,
+      "rc": 0,
+      "done_ms": 9982.879333333334,
+      "first_item_ms": 8721.819041666666,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 87297,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 9982.879333333334,
+          "first_item_ms": 8721.819041666666,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 87297
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "rune",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 1,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 112.927,
+      "rc": 0,
+      "done_ms": 8354.937916666668,
+      "first_item_ms": 7345.637625,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 87834,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 8354.937916666668,
+          "first_item_ms": 7345.637625,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 87834
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "finder",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 1,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 125.726,
+      "rc": 0,
+      "done_ms": 45958.029708333335,
+      "first_item_ms": 17346.294625,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 3820,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 45958.029708333335,
+          "first_item_ms": 17346.294625,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 3820
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "finder",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 2,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 176.226,
+      "rc": 0,
+      "done_ms": 71150.31508333333,
+      "first_item_ms": 43183.70354166666,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 3820,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 71150.31508333333,
+          "first_item_ms": 43183.70354166666,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 3820
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "rune",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 2,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 251.951,
+      "rc": 0,
+      "done_ms": 9763.775583333334,
+      "first_item_ms": 8749.622208333334,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 90513,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 9763.775583333334,
+          "first_item_ms": 8749.622208333334,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 90513
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "rune",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 3,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 266.176,
+      "rc": 0,
+      "done_ms": 8988.545208333335,
+      "first_item_ms": 8038.795666666667,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 90624,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 8988.545208333335,
+          "first_item_ms": 8038.795666666667,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 90624
+        }
+      ],
+      "valid": true
+    },
+    {
+      "case": "copy-files-10k-same",
+      "app": "finder",
+      "fixture": "copy",
+      "cache": "warm",
+      "index": 3,
+      "first": false,
+      "expected_count": 1,
+      "busy_at_start": [],
+      "tiler_running": false,
+      "t_offset_s": 279.575,
+      "rc": 0,
+      "done_ms": 45823.631916666665,
+      "first_item_ms": 17568.0305,
+      "frame": {
+        "h": 620,
+        "w": 960,
+        "x": 100,
+        "y": 100
+      },
+      "items": 10000,
+      "pid": 3820,
+      "attempts": [
+        {
+          "rc": 0,
+          "done_ms": 45823.631916666665,
+          "first_item_ms": 17568.0305,
+          "frame": {
+            "h": 620,
+            "w": 960,
+            "x": 100,
+            "y": 100
+          },
+          "items": 10000,
+          "pid": 3820
+        }
+      ],
+      "valid": true
+    }
+  ]
+}
