@@ -110,6 +110,12 @@ impl QuickLook {
             .native_view(slot)
     }
 
+    pub fn needs_attach(&self) -> bool {
+        let inner = self.inner.borrow();
+        inner.view.is_none() && inner.slot.as_ref().is_some_and(|slot| slot.is_backed())
+            && !inner.unavailable
+    }
+
     /// Whether this handle has created a `NativeView` or loaded QuickLookUI.
     #[cfg(test)]
     pub(crate) fn is_started(&self) -> bool {

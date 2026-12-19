@@ -336,6 +336,7 @@ impl State {
     pub fn close_overlay(&mut self, tx: &mut Tx) {
         match std::mem::replace(&mut self.win.overlay, Overlay::None) {
             Overlay::None => {}
+            Overlay::QuickLook(mut view) => view.clear(),
             // Back to the search field that had the keyboard.
             Overlay::Settings { back_to: Some(field) } => tx.focus(field, false),
             _ => tx.blur(),
@@ -430,6 +431,18 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     shared |= s.poll_blood(tx);
     shared |= s.poll_ops(tx);
     changed |= s.poll_names(tx);
+    if matches!(s.win.overlay, Overlay::QuickLook(_)) {
+        if s.prompting() {
+            s.close_overlay(tx);
+        } else if let Some(path) = s.pane().selected_item() {
+            if let Overlay::QuickLook(view) = &mut s.win.overlay {
+                view.show(&path);
+                changed |= view.needs_attach();
+            }
+        } else {
+            s.close_overlay(tx);
+        }
+    }
     let target = s.win.preview_drawn().then(|| s.pane().selected_item()).flatten();
     s.win.preview.follow(target.as_deref());
     changed |= s.win.preview.poll();
@@ -463,6 +476,15 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.win.in_settings() {
         return settings_page::on_key(s, k, tx);
+    }
+    if matches!(s.win.overlay, Overlay::QuickLook(_)) {
+        match k.key {
+            Key::Escape => s.close_overlay(tx),
+            Key::Up | Key::Down if k.mods.is_empty() => { s.pane_mut().key(k, tx); }
+            _ if Action::for_key(k) == Some(Action::QuickLook) => Action::QuickLook.run(s, tx),
+            _ => return !k.mods.cmd || Action::for_key(k).is_some(),
+        }
+        return true;
     }
     // With an overlay open, plain keys are its own, even once its field has lost focus: ⌫ and
     // Return must not reach the files behind it.

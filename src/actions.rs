@@ -19,6 +19,7 @@ pub enum Action {
     Settings,
     CommandPalette,
     Open,
+    QuickLook,
     NewWindow,
     NewFolder,
     SearchNames,
@@ -119,6 +120,7 @@ impl Action {
         Action::Settings,
         Action::CommandPalette,
         Action::Open,
+        Action::QuickLook,
         Action::NewWindow,
         Action::NewFolder,
         Action::SearchNames,
@@ -178,6 +180,7 @@ impl Action {
         use Action::*;
         match self {
             Settings => ("Settings…", "", const { &[cmd(',')] }),
+            QuickLook => ("Quick Look", "File", const { &[Chord::new(ChordKey::Char(' '))] }),
             CommandPalette => (
                 "Command Palette…",
                 "View",
@@ -315,7 +318,7 @@ impl Action {
             Action::ShowInFolder => {
                 s.pane().results_shown() && s.pane().listing.selected().is_some()
             }
-            Action::Open | Action::Rename => s.pane().listing.selected().is_some(),
+            Action::Open | Action::QuickLook | Action::Rename => s.pane().listing.selected().is_some(),
             Action::Duplicate
             | Action::MoveToTrash
             | Action::DeleteOutright
@@ -337,6 +340,10 @@ impl Action {
     /// Runs it, unless a dialog is waiting for an answer. A held key runs the file operations
     /// and New Window once: a repeating ⌫ must not empty a folder.
     pub fn run(self, s: &mut State, tx: &mut Tx) {
+        if matches!(s.win.overlay, Overlay::QuickLook(_)) {
+            if self == Action::QuickLook && !tx.key_repeat() { s.close_overlay(tx); }
+            return;
+        }
         if (s.win.in_settings() && !self.in_settings())
             || s.prompting()
             || (tx.key_repeat() && (self.changes_files() || self == Action::NewWindow)) {
@@ -354,6 +361,15 @@ impl Action {
                 }
             }
             Action::Open => s.open_selected(tx),
+            Action::QuickLook => {
+                if !tx.key_repeat() && let Some(path) = s.pane().selected_item() {
+                    let mut view = crate::preview::QuickLook::new();
+                    view.show(&path);
+                    s.win.overlay = Overlay::QuickLook(view);
+                    tx.blur();
+                    tx.wake_after(std::time::Duration::from_millis(16));
+                }
+            }
             Action::NewWindow => s.new_window(tx),
             Action::NewFolder => s.new_folder(tx),
             Action::SearchNames => s.open_search(What::Names, tx),
@@ -521,6 +537,22 @@ mod tests {
         ));
         std::fs::create_dir_all(root.join("sub")).unwrap();
         root
+    }
+
+    #[test]
+    fn space_follows_selection_and_preserves_panel_preference() {
+        let root = temp_root("quick-look");
+        std::fs::write(root.join("note.txt"), "Hello").unwrap();
+        let mut rt = test_runtime(root.clone());
+        rt.state.select("sub");
+        press(&mut rt, Key::Text(" ".into()), Mods::default());
+        press(&mut rt, Key::Down, Mods::default());
+        let Overlay::QuickLook(view) = &rt.state.win.overlay else { panic!("no preview") };
+        assert_eq!(view.shown_path(), rt.state.pane().selected_item().as_deref());
+        press(&mut rt, Key::Text(" ".into()), Mods::default());
+        assert!(matches!(rt.state.win.overlay, Overlay::None));
+        assert!(!rt.state.prefs.preview);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

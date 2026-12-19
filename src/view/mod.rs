@@ -75,6 +75,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     root = root.child(body).children(ops::strip(s, t, dark));
     match &s.win.overlay {
+        Overlay::QuickLook(view) => root.child(
+            col().key("quick-look").role("dialog").label("Quick Look")
+                .pin(Some(12.0), Some(TITLEBAR_H), Some(12.0), Some(12.0))
+                .fill(t.card).radius(radius::LG).px(12.0).py(12.0).gap(8.0)
+                .modal_tx(false, |s: &mut State, tx: &mut Tx| s.close_overlay(tx))
+                .child(text(format!("{}    ·    ↑ ↓ to browse    ·    Esc to close", s.pane().listing.selected().unwrap_or_default())).color(t.text))
+                .child(col().grow(1.0).min_h(0.0).w_full().child(view.el()))
+        ),
         Overlay::Palette(p) => root.child(palette::view(p, s, t, accent)),
         Overlay::Settings { .. } => {
             cx.web_focus();
