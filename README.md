@@ -127,3 +127,8 @@ RUNE_EXPLORER_BIN=target/bench/release/rune-explorer scripts/bench-frames.sh   #
 `scripts/bench-sortkey.sh` and `scripts/bench-headless.sh` are headless. The real-window scripts
 launch the app normally; see `bench/README.md` for the inactive/placed mode and the result
 format. Raw results go to `bench/results/`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The file icons (Apache 2.0) and the site's OpenMono font (OFL) keep their own licenses: see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [OFL.txt](site/public/explorer/OFL.txt).
