@@ -12,13 +12,15 @@ samples, not only summaries.
 | Startup | `scripts/bench-startup.sh [N=20] [PATH]` | Process start -> first presented frame and directory loaded (`rune::process_age`, `src/bench.rs`), wall-clock cross-check, and Rune launch marks (`bench marks {json}`) used for the AppKit-vs-ours split. First run is discarded as a warm-up. | Yes (real window) |
 | Frames | `RUNE_EXPLORER_BIN=target/bench/release/rune-explorer scripts/bench-frames.sh [PATH]` | Per-frame interval, CPU, total and stage times during a scripted 12 s arrow/scroll session on the 100k fixture (`RUNE_FRAME_LOG` + `--window-script`; needs Rune `frame-profile`, in this crate `--features bench`). | Yes (real window) |
 | Frames during a copy | `RUNE_EXPLORER_BIN=target/bench/release/rune-explorer scripts/bench-frames-copy.sh` | The same session in a fresh 100k folder while 200,000 small files are copied in from a disk image, dropped on the window with the window script's `drop_files`. Fails if the copy ended before the session did. | Yes (real window) |
+| Search | `scripts/bench-search.sh [--runs N=10] [--cancel-samples N=20]` | `search::run` for names and contents, with text found in 10 files, in 20,000 (the limit) and in none: time to the first results and to all of them, for the Built-in Search and, when the app has installed them, the Blood Tools; and how long a search takes to stop once cancelled. Backends alternate, the first repetition is dropped, and a wrong number of results fails the run. No window: the list's drawing isn't in it. | No |
 | Sort keys | `scripts/bench-sortkey.sh` | `Listing::push` of 101k shuffled fixture names in the reader's batch sizes, 20 repetitions, three orderings: case-insensitive without packed keys, with packed `u128` keys (v0.0.0), and natural order with packed keys (current). Crate in `bench/sortkey/`, every push recorded. | No |
-| Headless | `scripts/bench-headless.sh` | Runs `cargo test --release -- --ignored --nocapture`: headless 100k streaming/arrow-down/wheel CPU frame times in `src/app.rs` and the `Listing::push` microbench in `src/listing.rs`. No window, no GPU. | No |
+| Headless | `scripts/bench-headless.sh` | Runs `cargo test --release -- --ignored --nocapture`, without the search and Blood Tools tests: headless 100k streaming/arrow-down/wheel CPU frame times in `src/app.rs` and the `Listing::push` microbench in `src/listing.rs`. No window, no GPU. | No |
 | Frame summary | `python3 scripts/frames-summary.py [--json] <log.jsonl>` | Summarizes any Rune frame log (live-window JSONL, headless JSONL or `--trace` JSONL): n, p50, p95, p99, max and over-8.33/16.7 ms counts. `--json` prints the summary object. | No |
 
 Requirements: `cargo build --release` for startup and headless; `CARGO_TARGET_DIR=target/bench
 cargo build --release --features bench` for frames and tooling; the 100k fixture at `/tmp/rune-explorer-fixture-100k` (`scripts/make-fixture.sh`), created
-by `bench-frames.sh` when missing (headless fails early if it is missing).
+by `bench-frames.sh` when missing (headless fails early if it is missing). Search needs its own
+fixture: `scripts/make-search-fixture.py /tmp/rune-explorer-search-fixture`.
 
 `scripts/bench-startup.sh` is paired with `src/bench.rs`: with `RUNE_EXPLORER_BENCH=1` the app
 prints `bench first_frame_ms=.. rows=..`, `bench loaded_ms=.. rows=..` and, after the first
@@ -37,6 +39,7 @@ bench/results/
   frames-<timestamp>.jsonl        # raw RUNE_FRAME_LOG JSONL, one live-window frame per line
   frames-<timestamp>.json         # metadata + run settings + frames-summary.py summary
   headless-<timestamp>.json       # metadata + parsed headless frame times + push microbench
+  search-<timestamp>.json         # metadata + every run and cancellation + summary
   historical/                     # imported pre-infrastructure data (see below)
 ```
 
@@ -135,6 +138,18 @@ Numeric samples are unchanged; when copying to `bench/results/`, absolute home p
 - `samples: null` and `reason` (also on each test): the ignored tests print only summary lines,
   not per-frame/per-batch vectors, so raw samples are not available in this JSON.
 - `raw_benchmark_lines`: the exact benchmark lines parsed from the test output.
+
+### `search-<timestamp>.json`
+
+- `manifest`: what the fixture holds (files, folders, sizes, the planted texts and their counts)
+- `settings`: runs, queries with their expected results, and the sha256 of the Blood Tools used
+- `runs[]`: `what`, `needle` (`rare`, `common`, `none`), `backend`, `rep`, `warmup`, `first_ms`
+  (null with no results), `done_ms`, `results`
+- `cancel_samples[]`: `delay_ms` (when the search was cancelled, at random) and `cancel_ms` (until
+  it had stopped)
+- `summary` and `cancel_summary`: min/p50/p95/max of those; `definitions` says what each measures
+
+The page cache is warm: emptying it needs `sudo purge`.
 
 ## Rune Explorer vs Finder (`finder-vs-rune-<timestamp>.json` and `.csv`)
 
@@ -417,14 +432,77 @@ What it means:
   8.38 ms at p99, with 3 of 715 over 12.5 ms. The 15 ms frame is the window's first. Between 53,000
   and 58,000 of the 200,000 files had been copied when each session ended.
 - **A folder on the same volume** is cloned in one call, which is where the 10x comes from.
-- **A folder to another volume is 19 % slower than Finder.** Not looked into yet.
+- **A folder to another volume is 19 % slower than Finder.** Fixed in v0.4.
 - **Selected files.** About 8 s of ours passes before the first file is placed: macOS hands over the
   system clipboard one entry at a time, at about 0.8 ms each (sampled in
   `-[NSPasteboardItem stringForType:]` on Rune's clipboard thread). The main thread is idle
-  meanwhile, but nothing on screen says a paste has begun. Copying the files themselves takes 1–2 s.
+  meanwhile, but nothing on screen says a paste has begun (v0.4 does). Copying the files themselves takes 1–2 s.
   Dragging doesn't use this clipboard and wasn't measured.
 - `headless-20261218T224843Z` (base) and `headless-20261218T224935Z` (v0.3) are first runs right
   after a build.
+
+## v0.4 results (search, several windows, Settings page)
+
+Same machine as v0.3. "Base" is `main` at `1c3912c` (v0.3.0) built from a separate worktree and measured the same night, alternating with v0.4
+(`ab78fa0`). In the real-window frame runs both versions drew at 60 Hz, probably because the
+window opened on the external display, so their frame intervals can't be compared with v0.3's table.
+
+**Search**, 199,000 searchable files out of 200,000, in 2,505 folders, p50 / p95 of 15 runs (`search-20261219T041450Z`):
+
+| Search | Built-in Search: first, all | Blood Tools: first, all |
+|---|---|---|
+| Names, 10 found | 5.0 / 7.8, 55 / 69 ms | 98.9 / 100.2, 99 / 101 ms |
+| Names, 20,000 found | 0.6 / 0.7, 91 / 96 ms | 39.6 / 41.5, 101 / 104 ms |
+| Names, none found | —, 54 / 70 ms | —, 99 / 100 ms |
+| Contents, 10 found | 70 / 87, 1,283 / 1,483 ms | 868 / 1,294, 1,895 / 1,916 ms |
+| Contents, 20,000 found | 0.9 / 0.9, 1,646 / 1,737 ms | 4.6 / 6.0, 1,938 / 1,969 ms |
+| Contents, none found | —, 1,290 / 1,444 ms | —, 1,901 / 1,918 ms |
+| Stopping a search, names / contents | 0.15 / 0.11 ms | 3.8 / 1.7 ms |
+
+**Copying** to another volume, p50 of 5 runs in each round:
+
+| Case | Finder | v0.3 (base) | v0.4 | Raw |
+|---|---|---|---|---|
+| A folder of 10,000 files | 1,473 ms | 2,637, 1,754, 1,744 ms | 871, 871, 879 ms | Finder and v0.4 `finder-vs-rune-20261219T043313Z`; base `…043628Z`, `…043936Z`, `…044203Z`; v0.4 `…043826Z`, `…044052Z` |
+| Two 1 GB files | 1,864 ms | 1,529, 1,536, 1,493 ms | 1,882, 1,734, 1,499 ms | same |
+| A folder of 10,000 files, same volume | 2,581 ms | 231 ms | 242 ms | `…043313Z`, `…043628Z` |
+
+**Everything else:**
+
+| Measure | v0.3 (base) | v0.4 | Raw (base, v0.4) |
+|---|---|---|---|
+| Cold start, signed .app, normal launch, p50 (3 runs of 20 each) | 140.2, 141.1, 142.1 ms | 140.7, 142.4, 140.6 ms | base `startup-20261219T041825Z`, `…041845Z`, `…041904Z`; v0.4 `…041835Z`, `…041854Z`, `…041913Z` |
+| Open a folder in a new process, from outside (`open-warm-100k`, visible p50 / p95) | 212.2 / 243.7 ms | 221.2 / 237.9 ms | `finder-vs-rune-20261219T042134Z`, `…042723Z` |
+| Same, `open-warm-typical` | 217.1 / 234.3 ms | 218.3 / 237.9 ms | same |
+| Navigate into the 100k folder (visible / loaded p50) | 29.0 / 132.7 ms | 26.1 / 130.4 ms | same |
+| Arrow key to frame, p50 / p95, missed (600 presses) | 15.0 / 24.4 ms, 0 | 13.0 / 24.4 ms, 0 | same |
+| Trackpad flick, fps p50 | 126.8 | 131.7 | same |
+| Smooth-scroll mouse (phaseless continuous), fps p50 | 92.9 | 90.0 | same |
+| Headless arrow-down / wheel frame, p50 (2 runs) | 0.32, 0.33 / 0.21, 0.15 ms | 0.33, 0.33 / 0.16, 0.15 ms | base `headless-20261219T041816Z`, `…041821Z`; v0.4 `…041819Z`, `…041823Z` |
+| Real-window frame CPU, 100k, p50 / p99 / max (2 runs) | 1.49 / 4.53 / 16.06, 1.55 / 4.58 / 11.38 ms | 1.54 / 4.71 / 14.21, 1.40 / 4.64 / 12.00 ms | base `frames-20261219T041923Z`, `…041950Z`; v0.4 `…041936Z`, `…042003Z` |
+| Same, while 200,000 files are copied in (2 runs) | — | 0.59 / 5.66 / 17.40, 0.58 / 6.39 / 16.19 ms | `frames-20261219T042032Z`, `…042110Z` |
+
+What it means:
+
+- **The Built-in Search is faster than the Blood Tools in every case here**, both to the first
+  results and to all of them. This is one fixture on one machine: other trees may come out
+  differently.
+- **Threads.** The Built-in Search uses four. With eight, finding few or no names took 89 ms instead
+  of 54, 20,000 names took the same, and finding nothing in contents 1,417 ms instead of 1,292; only contents found in 20,000 files
+  was faster (1,399 ms instead of 1,635). Two runs of each; these files weren't kept.
+- **Finder's and Spotlight's search isn't in the table.** Spotlight indexes neither `/tmp` nor
+  `~/Library/Caches`, so it finds nothing in a fixture kept there, and it answers from an index
+  built earlier, not from the disk.
+- **A folder to another volume** now takes half of v0.3's time and 41 % less than Finder's: four
+  threads copy its files. The first base round (2,637 ms) was slower than the other two for no
+  reason found.
+- **Two 1 GB files** are copied as in v0.3. The slowest v0.4 round alternated with Finder on the
+  same disk image and the base rounds didn't; the later rounds alternated only versions. One
+  Finder run took 12.4 s.
+- **No meaningful regression.** `open-warm-100k` was 9 ms slower at p50 in its one round, and 6 ms
+  faster at p95; startup measured by the app itself is level.
+- **Pasting 10,000 selected files** still waits about 8 s for macOS to hand the clipboard over when
+  they come from Finder (v0.3's note above); the title bar now says "Pasting…" from the start.
 
 ## Historical data (imported from `artifacts/stage3/`)
 

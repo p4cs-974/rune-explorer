@@ -77,11 +77,6 @@ impl Queue {
         }
     }
 
-    /// Replaces the waker (the app gets the real one in `setup`, after `init`).
-    pub fn set_waker(&mut self, wake: Waker) {
-        self.wake = wake;
-    }
-
     /// Starts `request` on a new worker thread and returns its id. `direction` says what the
     /// Undo History does with its steps when it finishes; it doesn't change how it runs.
     pub fn submit(&mut self, request: Request, direction: Direction) -> JobId {
@@ -197,7 +192,8 @@ impl Queue {
         &self.jobs
     }
 
-    /// The oldest job waiting on a clash, if any: the one the clash prompt shows.
+    /// The oldest job waiting on a clash.
+    #[cfg(test)]
     pub fn pending_clash(&self) -> Option<(JobId, &Clash)> {
         self.jobs
             .iter()

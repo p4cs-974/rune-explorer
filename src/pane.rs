@@ -1,14 +1,17 @@
-//! A Pane: one folder listing with its own Location, back/forward history and reader.
+//! A Pane: one folder listing, or a search of it, with its own Location, back/forward history and
+//! reader.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rune::{Key, KeyEvent, Tx, Waker};
+use rune::{Key, KeyEvent, TextEdit, Tx, Waker};
 
 use crate::format::Today;
 use crate::fs_reader::{Reader, Update};
-use crate::history::History;
+use crate::history::{History, PastSearch};
 use crate::listing::{Listing, LoadState};
+use crate::search::{Query, Summary, What};
 use crate::settings::Saved;
 
 /// Names one Pane for the process's life; element keys and click handlers carry it, so a
@@ -23,14 +26,30 @@ impl PaneId {
     }
 }
 
+/// A search open in a Pane. While its text is blank the folder still shows.
+pub struct Search {
+    pub edit: TextEdit,
+    pub what: What,
+    /// The folder's own listing while results take its place, and how far it was scrolled.
+    folder: Option<Listing>,
+    scroll: f32,
+    /// What the finished search left out.
+    pub summary: Option<Summary>,
+}
+
 pub struct Pane {
     pub id: PaneId,
     pub history: History,
     pub listing: Listing,
     pub today: Today,
+    pub search: Option<Search>,
+    /// Searches use the Blood Tools (the user's setting).
+    blood: bool,
     reader: Reader,
-    /// Private listing filled by a refresh read; swapped in when the read finishes.
+    /// Private listing filled by a refresh read; swapped in when the read finishes, or, for the
+    /// results of a new search, with its first ones (`swap_early`).
     refresh: Option<Listing>,
+    swap_early: bool,
     /// Names to select (those that exist) on the next refresh swap.
     select_after_refresh: Option<Vec<Box<str>>>,
     typeahead: String,
@@ -51,8 +70,11 @@ impl Pane {
             history: History::new(path),
             listing: Listing::new(prefs.show_hidden, prefs.sort),
             today: Today::now(),
+            search: None,
+            blood: prefs.blood,
             reader: Reader::new(wake),
             refresh: None,
+            swap_early: false,
             select_after_refresh: None,
             typeahead: String::new(),
             typeahead_at: 0.0,
@@ -75,19 +97,165 @@ impl Pane {
     }
 
     pub fn navigate(&mut self, to: PathBuf, tx: &mut Tx) {
+        self.leave_search();
         self.history.go(to);
         self.load(tx);
     }
 
     pub fn back(&mut self, tx: &mut Tx) {
-        if self.history.back() {
-            self.load(tx);
+        if self.history.can_back() {
+            self.leave_search();
+            self.history.back();
+            self.arrive(tx);
         }
     }
 
     pub fn forward(&mut self, tx: &mut Tx) {
-        if self.history.forward() {
-            self.load(tx);
+        if self.history.can_forward() {
+            self.leave_search();
+            self.history.forward();
+            self.arrive(tx);
+        }
+    }
+
+    /// Closes the search on the way to another place, noting it for the way back.
+    fn leave_search(&mut self) {
+        let shown = self.results_shown();
+        let left = self.search.take().filter(|_| shown);
+        let past = left.map(|search| PastSearch {
+            text: search.edit.text.clone(),
+            what: search.what,
+            selected: self.listing.selected_names(),
+        });
+        self.history.keep_search(past);
+    }
+
+    /// Shows the place the history now points at, with the search it was left with.
+    fn arrive(&mut self, tx: &mut Tx) {
+        self.load(tx);
+        if let Some(past) = self.history.take_search() {
+            self.open_search(past.what);
+            if let Some(search) = &mut self.search {
+                search.edit = TextEdit::new(past.text);
+            }
+            self.run_search(tx);
+            self.select_after_refresh = Some(past.selected);
+        }
+    }
+
+    /// Whether the rows are a search's results rather than the folder's items.
+    pub fn results_shown(&self) -> bool {
+        self.search.as_ref().is_some_and(|s| s.folder.is_some())
+    }
+
+    /// Whether a search is still finding results.
+    pub fn is_searching(&self) -> bool {
+        let reading =
+            self.refresh.is_some() || matches!(self.listing.load_state(), LoadState::Loading);
+        self.results_shown() && reading
+    }
+
+    /// Opens the search bar, or switches an open one to `what`, keeping its text.
+    pub fn open_search(&mut self, what: What) {
+        match &mut self.search {
+            Some(search) => search.what = what,
+            None => {
+                self.search = Some(Search {
+                    edit: TextEdit::default(),
+                    what,
+                    folder: None,
+                    scroll: 0.0,
+                    summary: None,
+                });
+            }
+        }
+    }
+
+    /// Where the folder was scrolled to when the search opened.
+    pub fn set_folder_scroll(&mut self, y: f32) {
+        if let Some(search) = self.search.as_mut().filter(|s| s.folder.is_none()) {
+            search.scroll = y;
+        }
+    }
+
+    /// Searches for what the field says now, dropping the search under way. The rows on screen
+    /// stay until the first results arrive. A blank field shows the folder.
+    pub fn run_search(&mut self, tx: &mut Tx) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if search.edit.text.trim().is_empty() {
+            return self.show_folder(tx);
+        }
+        search.summary = None;
+        let (hidden, sort) = (self.listing.show_hidden(), self.listing.sort());
+        if search.folder.is_none() {
+            let mut results = Listing::new(hidden, sort);
+            results.succeed(&self.listing);
+            search.folder = Some(std::mem::replace(&mut self.listing, results));
+            self.refresh = None;
+        } else {
+            self.refresh = Some(Listing::new(hidden, sort));
+            self.swap_early = true;
+        }
+        self.select_after_refresh = None;
+        tx.scroll_to_y(self.list_key(), 0.0);
+        self.read();
+    }
+
+    /// Puts the folder's rows back where the results are, as they were, then re-reads them: a
+    /// result may have been renamed or deleted meanwhile.
+    fn show_folder(&mut self, tx: &mut Tx) {
+        let Some((mut folder, scroll)) = self
+            .search
+            .as_mut()
+            .and_then(|s| Some((s.folder.take()?, s.scroll)))
+        else {
+            return;
+        };
+        folder.apply_settings(self.listing.show_hidden(), self.listing.sort());
+        folder.succeed(&self.listing);
+        self.listing = folder;
+        self.refresh = None;
+        self.refresh();
+        tx.scroll_to_y(self.list_key(), scroll);
+    }
+
+    /// Closes the search: the folder is back as it was.
+    pub fn close_search(&mut self, tx: &mut Tx) {
+        self.show_folder(tx);
+        self.search = None;
+    }
+
+    /// Whether searches use the Blood Tools; results on screen are searched for again.
+    pub fn set_blood(&mut self, on: bool, tx: &mut Tx) {
+        self.blood = on;
+        if self.results_shown() {
+            self.run_search(tx);
+        }
+    }
+
+    pub fn set_show_hidden(&mut self, on: bool, tx: &mut Tx) {
+        self.listing.set_show_hidden(on);
+        if self.results_shown() {
+            self.run_search(tx);
+        }
+    }
+
+    /// Starts reading what the Pane shows: its folder or its search.
+    fn read(&mut self) {
+        let root = self.location().to_path_buf();
+        match &self.search {
+            Some(search) if search.folder.is_some() => {
+                let query = Query {
+                    root,
+                    text: search.edit.text.clone(),
+                    what: search.what,
+                    hidden: self.listing.show_hidden(),
+                };
+                self.reader.search(query, self.blood);
+            }
+            _ => self.reader.read(root),
         }
     }
 
@@ -118,7 +286,11 @@ impl Pane {
         }
     }
 
+    /// Opens the selected item; in a search's results with none selected, the first one.
     pub fn open_selected(&mut self, tx: &mut Tx) {
+        if self.results_shown() && self.listing.selected().is_none() {
+            self.listing.select_row(0);
+        }
         if let Some(name) = self.listing.selected().map(str::to_owned) {
             self.open(&name, tx);
         }
@@ -133,14 +305,19 @@ impl Pane {
         self.listing.selected().map(|name| self.location().join(name))
     }
 
-    /// Every selected item's path, in display order.
+    /// Every selected item's path, in display order. A result inside a folder that is selected
+    /// too goes with that folder.
     pub fn selected_items(&self) -> Vec<PathBuf> {
         let location = self.location();
-        self.listing
-            .selected_names()
-            .into_iter()
-            .map(|name| location.join(&*name))
-            .collect()
+        let mut names = self.listing.selected_names();
+        if self.results_shown() {
+            let all: HashSet<Box<str>> = names.iter().cloned().collect();
+            names.retain(|name| {
+                let mut folders = name.match_indices('/').map(|(at, _)| &name[..at]);
+                !folders.any(|folder| all.contains(folder))
+            });
+        }
+        names.iter().map(|name| location.join(&**name)).collect()
     }
 
     pub fn reveal_selection(&self, tx: &mut Tx) {
@@ -154,20 +331,23 @@ impl Pane {
     pub fn refresh(&mut self) {
         let show_hidden = self.listing.show_hidden();
         let sort = self.listing.sort();
-        let path = self.location().to_path_buf();
         if self.refresh.is_none() && matches!(self.listing.load_state(), LoadState::Loading) {
             // Restart a streaming first load into a fresh listing, carrying the
             // selection by name; the result must be read after this request.
             let mut fresh = Listing::new(show_hidden, sort);
             self.listing.transfer_selection(&mut fresh);
+            fresh.succeed(&self.listing);
             self.listing = fresh;
-            self.reader.read(path);
+            self.read();
             return;
         }
         // Start (or restart) a hidden refresh read. A fresh private listing and
         // a new reader generation discard everything read before this request.
+        if self.refresh.is_none() {
+            self.swap_early = false;
+        }
         self.refresh = Some(Listing::new(show_hidden, sort));
-        self.reader.read(path);
+        self.read();
     }
 
     /// Makes the next refresh swap select these names (those that exist) and
@@ -180,10 +360,12 @@ impl Pane {
     pub fn start_load(&mut self) {
         self.refresh = None;
         self.select_after_refresh = None;
-        self.listing = Listing::new(self.listing.show_hidden(), self.listing.sort());
+        let mut fresh = Listing::new(self.listing.show_hidden(), self.listing.sort());
+        fresh.succeed(&self.listing);
+        self.listing = fresh;
         self.today = Today::now();
         self.typeahead.clear();
-        self.reader.read(self.location().to_path_buf());
+        self.read();
     }
 
     pub fn load(&mut self, tx: &mut Tx) {
@@ -202,7 +384,14 @@ impl Pane {
             match update {
                 Update::Entries(batch) => {
                     drained += batch.len();
-                    if let Some(refresh) = self.refresh.as_mut() {
+                    if self.swap_early
+                        && let Some(mut results) = self.refresh.take()
+                    {
+                        results.push(batch);
+                        results.succeed(&self.listing);
+                        self.listing = results;
+                        changed = true;
+                    } else if let Some(refresh) = self.refresh.as_mut() {
                         refresh.push(batch);
                     } else {
                         self.listing.push(batch);
@@ -214,10 +403,18 @@ impl Pane {
                         break;
                     }
                 }
+                Update::Searched(summary) => {
+                    if let Some(search) = &mut self.search {
+                        search.summary = Some(summary);
+                    }
+                    changed = true;
+                }
                 Update::Done => {
                     if let Some(mut refresh) = self.refresh.take() {
                         refresh.finish();
                         let select = self.select_after_refresh.take();
+                        // A search that found nothing: nothing of the last one stays selected.
+                        let select = select.or(self.swap_early.then(Vec::new));
                         let reveal = select.is_some();
                         self.listing.swap_in(refresh, select);
                         changed = true;
@@ -227,11 +424,19 @@ impl Pane {
                     } else if matches!(self.listing.load_state(), LoadState::Loading) {
                         self.listing.finish();
                         changed = true;
+                        if let Some(names) = self.select_after_refresh.take()
+                            && self.listing.selected().is_none()
+                        {
+                            let there = |name: &Box<str>| self.listing.row_of(name).is_some();
+                            let names = names.into_iter().filter(there).collect();
+                            self.listing.select_names(names);
+                            self.reveal_selection(tx);
+                        }
                     }
                 }
                 Update::Failed(err) => {
                     if self.refresh.take().is_some() {
-                        if folder_gone(&err) {
+                        if self.swap_early || folder_gone(&err) {
                             let mut failed =
                                 Listing::new(self.listing.show_hidden(), self.listing.sort());
                             failed.fail(err);

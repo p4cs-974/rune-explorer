@@ -64,7 +64,7 @@ impl Window {
     fn frame_until(&mut self, what: &str, done: impl Fn(&State) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done(&self.rt.state) {
-            assert!(Instant::now() < deadline, "never: {what}; notice {:?}", self.rt.state.notice);
+            assert!(Instant::now() < deadline, "never: {what}; notice {:?}", self.rt.state.win.notice);
             std::thread::sleep(Duration::from_millis(1));
             self.rt.frame(1.0 / 60.0);
         }
@@ -224,6 +224,22 @@ fn cut_and_paste_moves_once() {
 }
 
 #[test]
+fn a_paste_says_at_once_that_it_began() {
+    let mut w = Window::new("pasting", &["a.txt", "to/"]);
+    w.select(&["a.txt"]);
+    w.cmd('c');
+    w.go("to");
+    // The clipboard here answers at the end of the turn, so look within it.
+    w.rt.update(|s, tx| {
+        s.paste(false, tx);
+        assert_eq!(s.win.notice.as_deref(), Some("Pasting…"));
+    });
+    w.settle();
+    assert!(w.exists("to/a.txt"));
+    assert_eq!(w.rt.state.win.notice, None, "the operation takes over from the notice");
+}
+
+#[test]
 fn move_here_moves_what_was_copied() {
     let mut w = Window::new("move-here", &["a.txt", "to/"]);
     w.select(&["a.txt"]);
@@ -261,7 +277,7 @@ fn backspace_trashes_the_selection_and_undo_brings_it_back() {
     w.settle();
     assert_eq!(w.read("a.txt"), "new");
     assert!(w.exists("b.txt") && w.exists("c.txt"));
-    let notice = w.rt.state.notice.clone().unwrap_or_default();
+    let notice = w.rt.state.win.notice.clone().unwrap_or_default();
     assert!(notice.contains("a.txt") && notice.contains("alone"), "{notice}");
 }
 
@@ -278,7 +294,7 @@ fn delete_outright_asks_until_told_not_to() {
     w.select(&["a.txt", "c"]);
     w.press(Key::Backspace, CMD);
     assert!(w.shows("Delete 2 items immediately?"));
-    w.rt.update(|s, _| s.ops.confirm.as_mut().unwrap().dont_ask_again = true);
+    w.rt.update(|s, _| s.win.confirm.as_mut().unwrap().dont_ask_again = true);
     w.press(Key::Enter, Mods::default());
     w.settle();
     assert_eq!(listed(&w.rt.state), ["b.txt", "d.txt"]);
@@ -311,14 +327,14 @@ fn rename_in_place_refuses_a_taken_name_and_stays_open() {
     w.type_text("b");
     w.press(Key::Enter, Mods::default());
     w.frame_until("refused", |s| {
-        s.ops.rename.as_ref().is_some_and(|r| r.refused.is_some())
+        s.win.rename.as_ref().is_some_and(|r| r.refused.is_some())
     });
     assert_eq!((w.read("a.txt"), w.read("b.txt")), ("a.txt".into(), "b.txt".into()));
 
     w.type_text("c");
     w.press(Key::Enter, Mods::default());
     w.settle();
-    assert!(w.rt.state.ops.rename.is_none());
+    assert!(w.rt.state.win.rename.is_none());
     assert_eq!(listed(&w.rt.state), ["b.txt", "bc.txt"]);
     assert_eq!(w.selected(), ["bc.txt"]);
     w.cmd('z');
@@ -341,12 +357,12 @@ fn return_renames_and_shift_return_opens() {
     w.select(&["docs"]);
     w.press(Key::Enter, SHIFT);
     w.settle();
-    assert!(w.rt.state.ops.rename.is_none());
+    assert!(w.rt.state.win.rename.is_none());
     assert_eq!(w.rt.state.location(), w.root.join("docs"));
 
     w.select(&["a.txt"]);
     w.press(Key::Enter, Mods::default());
-    assert!(w.rt.state.ops.rename.is_some());
+    assert!(w.rt.state.win.rename.is_some());
     w.press(Key::Escape, Mods::default());
 
     // Behind an open palette whose field lost focus, neither key reaches the files.
@@ -356,7 +372,7 @@ fn return_renames_and_shift_return_opens() {
     w.press(Key::Enter, Mods::default());
     w.press(Key::Backspace, Mods::default());
     w.settle();
-    assert!(w.rt.state.ops.rename.is_none());
+    assert!(w.rt.state.win.rename.is_none());
     assert!(w.exists("docs/a.txt"));
 }
 
@@ -364,7 +380,7 @@ fn return_renames_and_shift_return_opens() {
 fn a_new_folder_opens_its_name_field() {
     let mut w = Window::new("new-folder", &["a.txt"]);
     w.press(Key::Command('n'), SHIFT_CMD);
-    w.frame_until("the name field", |s| s.ops.rename.is_some());
+    w.frame_until("the name field", |s| s.win.rename.is_some());
     w.type_text("docs");
     w.press(Key::Enter, Mods::default());
     w.settle();

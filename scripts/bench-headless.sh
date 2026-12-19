@@ -31,7 +31,8 @@ if not fixture.is_dir():
     sys.exit(1)
 
 dt = bench_meta.utc_now()
-test_cmd = ["cargo", "test", "--release", "--", "--ignored", "--nocapture", "--skip", "another_volume"]
+test_cmd = ["cargo", "test", "--release", "--", "--ignored", "--nocapture", "--skip", "another_volume",
+            "--skip", "search::", "--skip", "blood_tools::"]
 proc = subprocess.run(
     test_cmd,
     cwd=root,

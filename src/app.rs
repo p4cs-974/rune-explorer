@@ -1,46 +1,46 @@
-//! Window state (Tabs of Panes, the Preview Panel, overlays), startup, polling and key routing.
+//! The app's state, startup, polling and key routing. What each window has of its own is in
+//! `windows`.
 //! Navigation commands act on the Focused Pane.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use rune::{AppSpec, Key, KeyEvent, QuitResponse, TextEdit, Tx, Waker};
 
 use crate::actions::Action;
+use crate::blood_switch::{Blood, Check};
 use crate::file_ops::FileOps;
-use crate::file_viewer::{self, Request};
+use crate::file_viewer::{self, Request, Viewer};
 use crate::listing::{Column, Sort};
 use crate::palette::Palette;
 use crate::pane::{Pane, PaneId};
 use crate::path_bar::{self, Target};
-use crate::preview::Preview;
+use crate::{search_bar, settings_page};
 use crate::settings::{Saved, Settings, Widths};
-use crate::tabs::{Side, Tab, Tabs};
-
-/// What floats over the list and takes the keyboard. Only one at a time.
-pub enum Overlay {
-    None,
-    Palette(Palette),
-    /// The path bar is a text field (Go to Folder).
-    GoTo(TextEdit),
-}
+use crate::tabs::{Side, Tab};
+use crate::windows::{self, Errand, MAIN, Overlay, Wakers, Window};
 
 pub struct State {
-    pub tabs: Tabs,
-    /// Hidden files, sort, column widths and whether the Preview Panel shows: global, one copy;
-    /// every Pane's listing follows it.
+    /// The window whose turn it is; `others` are the rest.
+    pub win: Window,
+    pub others: Vec<Window>,
+    /// Key of the window used last.
+    pub front: String,
+    /// Where the app started, and where every new window opens.
+    pub start: PathBuf,
+    /// Windows opened with ⌘N so far, which names the next one.
+    pub opened: usize,
+    /// What the frontmost window has to do, left by another one.
+    pub errands: Vec<Errand>,
+    /// Hidden files, sort, column widths and whether a new window shows the Preview Panel: one
+    /// copy; every Pane's listing follows it.
     pub prefs: Saved,
-    pub preview: Preview,
-    pub overlay: Overlay,
-    /// The Operation Queue, the Undo History and the dialogs and name field they use.
+    /// The Operation Queue and the Undo History.
     pub ops: FileOps,
-    /// A one-line status message in the titlebar ("Copied path"), cleared on navigation.
-    pub notice: Option<String>,
+    pub blood: Blood,
+    pub viewer: Viewer,
+    pub wakers: Wakers,
     settings: Settings,
-    wake: Waker,
-    notices: (Sender<String>, Receiver<String>),
 }
 
 /// `rune-explorer [PATH]`: PATH if given, else $HOME.
@@ -61,28 +61,32 @@ pub fn folder_title(path: &Path) -> String {
 
 fn state_at(path: PathBuf, settings: Settings) -> State {
     let prefs = settings.load();
-    let no_wake: Waker = Arc::new(|| {});
+    let wakers = Wakers::default();
+    let wake = wakers.all();
     State {
-        tabs: Tabs::new(Tab::new(Pane::new(path, &prefs, no_wake.clone()))),
-        preview: Preview::default(),
+        win: Window::main(path.clone(), &prefs, &wake),
+        others: Vec::new(),
+        front: MAIN.to_string(),
+        start: path,
+        opened: 1,
+        errands: Vec::new(),
         prefs,
-        overlay: Overlay::None,
-        ops: FileOps::new(no_wake.clone()),
-        notice: None,
+        ops: FileOps::new(wake),
+        blood: Blood::default(),
+        viewer: Viewer::default(),
+        wakers,
         settings,
-        wake: no_wake,
-        notices: mpsc::channel(),
     }
 }
 
 impl State {
     /// The Focused Pane: the active Tab's focused side.
     pub fn pane(&self) -> &Pane {
-        self.tabs.active().focused()
+        self.win.tabs.active().focused()
     }
 
     pub fn pane_mut(&mut self) -> &mut Pane {
-        self.tabs.active_mut().focused_mut()
+        self.win.tabs.active_mut().focused_mut()
     }
 
     /// The Focused Pane's Location.
@@ -91,22 +95,23 @@ impl State {
     }
 
     fn new_pane(&self, at: &Path) -> Pane {
-        Pane::new(at.to_path_buf(), &self.prefs, self.wake.clone())
+        Pane::new(at.to_path_buf(), &self.prefs, self.wakers.all())
     }
 
     /// Focuses the active Tab's Pane on `side` (Right only while split).
     pub fn focus_side(&mut self, side: Side, tx: &mut Tx) {
-        if self.tabs.active().focus() != side {
+        if self.win.tabs.active().focus() != side {
             self.close_overlay(tx);
-            self.tabs.active_mut().set_focus(side);
+            self.win.tabs.active_mut().set_focus(side);
             self.retitle(tx);
+            tx.blur();
             tx.instant();
         }
     }
 
     /// A click in Pane `id` (of the active Tab, the only one visible) focuses it.
     pub fn focus_pane(&mut self, id: PaneId, tx: &mut Tx) {
-        if let Some(side) = self.tabs.active().side_of(id) {
+        if let Some(side) = self.win.tabs.active().side_of(id) {
             self.focus_side(side, tx);
         }
     }
@@ -115,14 +120,14 @@ impl State {
     pub fn new_tab(&mut self, tx: &mut Tx) {
         let mut pane = self.new_pane(self.location());
         pane.start_load();
-        self.tabs.open(Tab::new(pane));
+        self.win.tabs.open(Tab::new(pane));
         self.after_switch(tx);
     }
 
     /// ⌘W: closes the active Tab; the last one closes the window, like Finder (the app keeps
     /// running and the Dock icon brings the window back).
     pub fn close_tab(&mut self, tx: &mut Tx) {
-        if self.tabs.close(self.tabs.active_index()) {
+        if self.win.tabs.close(self.win.tabs.active_index()) {
             self.after_switch(tx);
         } else {
             tx.close_window();
@@ -130,26 +135,26 @@ impl State {
     }
 
     pub fn select_tab(&mut self, index: usize, tx: &mut Tx) {
-        self.tabs.select(index);
+        self.win.tabs.select(index);
         self.after_switch(tx);
     }
 
     pub fn next_tab(&mut self, tx: &mut Tx) {
-        self.tabs.next();
+        self.win.tabs.next();
         self.after_switch(tx);
     }
 
     pub fn previous_tab(&mut self, tx: &mut Tx) {
-        self.tabs.previous();
+        self.win.tabs.previous();
         self.after_switch(tx);
     }
 
     /// Split on shows a second Pane at the same Location and focuses it; off keeps the Focused
     /// Pane.
     pub fn toggle_split(&mut self, tx: &mut Tx) {
-        let on = !self.tabs.active().is_split();
-        let (prefs, wake) = (self.prefs, self.wake.clone());
-        self.tabs.active_mut().set_split(on, |at| {
+        let on = !self.win.tabs.active().is_split();
+        let (prefs, wake) = (self.prefs, self.wakers.all());
+        self.win.tabs.active_mut().set_split(on, |at| {
             let mut pane = Pane::new(at.to_path_buf(), &prefs, wake);
             pane.start_load();
             pane
@@ -158,7 +163,17 @@ impl State {
     }
 
     pub fn toggle_preview(&mut self, tx: &mut Tx) {
+        self.win.preview_shown = !self.win.preview_shown;
+        self.prefs.preview = self.win.preview_shown;
+        self.save_settings();
+        tx.instant();
+    }
+
+    /// The Settings page's switch, which changes every window.
+    pub fn toggle_previews(&mut self, tx: &mut Tx) {
         self.prefs.preview = !self.prefs.preview;
+        let on = self.prefs.preview;
+        self.windows_mut().for_each(|w| w.preview_shown = on);
         self.save_settings();
         tx.instant();
     }
@@ -166,7 +181,8 @@ impl State {
     fn after_switch(&mut self, tx: &mut Tx) {
         self.commit_rename(tx);
         self.close_overlay(tx);
-        self.notice = None;
+        self.win.notice = None;
+        tx.blur();
         tx.instant();
         self.retitle(tx);
     }
@@ -178,7 +194,7 @@ impl State {
     /// Runs a navigation on the Focused Pane: clears the notice and retitles the window.
     fn in_pane(&mut self, tx: &mut Tx, go: impl FnOnce(&mut Pane, &mut Tx)) {
         self.commit_rename(tx);
-        self.notice = None;
+        self.win.notice = None;
         go(self.pane_mut(), tx);
         self.retitle(tx);
     }
@@ -239,7 +255,7 @@ impl State {
         if paths.is_empty() {
             paths.push(self.location().to_path_buf());
         }
-        self.notice = Some(match paths.as_slice() {
+        self.win.notice = Some(match paths.as_slice() {
             [path] => format!("Copied {}", path.display()),
             many => format!("Copied {} paths", many.len()),
         });
@@ -250,8 +266,8 @@ impl State {
     pub fn toggle_hidden(&mut self, tx: &mut Tx) {
         self.prefs.show_hidden = !self.prefs.show_hidden;
         let on = self.prefs.show_hidden;
-        for pane in self.tabs.panes_mut() {
-            pane.listing.set_show_hidden(on);
+        for pane in self.panes_mut() {
+            pane.set_show_hidden(on, tx);
         }
         self.save_settings();
         tx.instant();
@@ -270,11 +286,11 @@ impl State {
             },
         };
         let sort = self.prefs.sort;
-        for pane in self.tabs.panes_mut() {
+        for pane in self.panes_mut() {
             pane.listing.set_sort(sort);
         }
         self.save_settings();
-        for (_, pane) in self.tabs.active().panes() {
+        for (_, pane) in self.win.tabs.active().panes() {
             pane.reveal_selection(tx);
         }
         tx.instant();
@@ -290,8 +306,16 @@ impl State {
         self.settings.save(&self.prefs);
     }
 
+    pub fn blood_check(&self) -> Option<Check> {
+        self.settings.blood_check()
+    }
+
+    pub fn save_blood_check(&mut self, check: &Check) {
+        self.settings.save_blood_check(check);
+    }
+
     pub fn open_palette(&mut self, tx: &mut Tx) {
-        self.overlay = Overlay::Palette(Palette::new());
+        self.win.overlay = Overlay::Palette(Palette::new());
         tx.focus("palette-field", false);
     }
 
@@ -301,14 +325,16 @@ impl State {
         edit.text = self.location().to_string_lossy().into_owned();
         edit.anchor = 0;
         edit.focus = edit.text.len();
-        self.overlay = Overlay::GoTo(edit);
+        self.win.overlay = Overlay::GoTo(edit);
         tx.focus("path-field", false);
     }
 
     pub fn close_overlay(&mut self, tx: &mut Tx) {
-        if !matches!(self.overlay, Overlay::None) {
-            self.overlay = Overlay::None;
-            tx.blur();
+        match std::mem::replace(&mut self.win.overlay, Overlay::None) {
+            Overlay::None => {}
+            // Back to the search field that had the keyboard.
+            Overlay::Settings { back_to: Some(field) } => tx.focus(field, false),
+            _ => tx.blur(),
         }
     }
 
@@ -327,14 +353,13 @@ impl State {
                 self.select(&name);
             }
             Target::Missing(path) => {
-                self.notice = Some(format!("No such folder: {}", path.display()));
+                self.win.notice = Some(format!("No such folder: {}", path.display()));
             }
         }
     }
 
     /// A reveal request ("Show in Finder" in another app, "Reveal in Rune Explorer" in Finder):
-    /// opens the folder holding `path` in the Focused Pane with it selected, and brings the
-    /// window forward.
+    /// opens the folder holding `path` in the Focused Pane with it selected.
     pub fn reveal(&mut self, path: &Path, tx: &mut Tx) {
         let (folder, name) = file_viewer::reveal_target(path);
         self.close_overlay(tx);
@@ -345,7 +370,6 @@ impl State {
             self.select(&name);
             self.pane().reveal_selection(tx);
         }
-        tx.focus_window("main");
     }
 
     /// "Open in Rune Explorer" from Finder: shows folder `path` in the Focused Pane.
@@ -355,28 +379,6 @@ impl State {
         if self.location() != folder {
             self.navigate(folder, tx);
         }
-        tx.focus_window("main");
-    }
-
-    /// Takes the Default File Viewer role from Finder (`on`) or gives it back.
-    pub fn set_default_viewer(&mut self, on: bool) {
-        let notices = self.notices.0.clone();
-        let wake = self.wake.clone();
-        file_viewer::set_default(on, move |result| {
-            let text = match (result, on) {
-                (Ok(()), true) => {
-                    "Rune Explorer is the default file viewer. Apps pick it up when they restart."
-                        .to_string()
-                }
-                (Ok(()), false) => {
-                    "Finder is the default file viewer again. Apps pick it up when they restart."
-                        .to_string()
-                }
-                (Err(err), _) => format!("Could not change the default file viewer: {err}"),
-            };
-            let _ = notices.send(text);
-            wake();
-        });
     }
 
     #[cfg(test)]
@@ -389,40 +391,36 @@ fn init() -> State {
     state_at(start_dir(), Settings::open())
 }
 
-/// Runs before the first frame with the waker reader threads signal, so the first read of
+/// Runs before the first frame with the waker background threads signal, so the first read of
 /// $HOME starts before anything is drawn.
 fn setup(s: &mut State, wake: Waker) {
-    s.wake = wake.clone();
-    s.preview.set_waker(wake.clone());
-    s.ops.set_waker(wake.clone());
-    let path = s.location().to_path_buf();
-    let mut pane = Pane::new(path, &s.prefs, wake);
-    pane.start_load();
-    s.tabs = Tabs::new(Tab::new(pane));
+    s.wakers.add(MAIN, wake);
+    s.pane_mut().start_load();
 }
 
-/// Drains queued reader updates for every Pane, bounded so one frame never absorbs a whole
+/// Drains queued reader updates for every Pane of the window, bounded so one frame never absorbs a whole
 /// directory; true when anything visible changed. Work left over asks for the next frame.
 /// Then points the Preview Panel at the Focused Pane's selection (poll also runs after every
 /// handler, so this is the one place the panel follows the selection).
 pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     const MAX_ENTRIES_PER_POLL: usize = 131_072;
-    let mut changed = false;
+    // What only this window shows, and what others show too.
+    let mut changed = s.run_errands(tx);
+    let mut shared = false;
     let mut more = false;
-    for pane in s.tabs.panes_mut() {
+    for pane in s.win.tabs.panes_mut() {
         let polled = pane.poll(MAX_ENTRIES_PER_POLL, tx);
         changed |= polled.changed;
         more |= polled.more;
     }
-    while let Ok(notice) = s.notices.1.try_recv() {
-        s.notice = Some(notice);
-        changed = true;
-    }
-    changed |= s.poll_ops(tx);
-    let target = s.prefs.preview.then(|| s.pane().selected_item()).flatten();
-    s.preview.follow(target.as_deref());
-    changed |= s.preview.poll();
-    if s.preview.is_playing() {
+    shared |= s.poll_viewer();
+    shared |= s.poll_blood(tx);
+    shared |= s.poll_ops(tx);
+    changed |= s.poll_names(tx);
+    let target = s.win.preview_drawn().then(|| s.pane().selected_item()).flatten();
+    s.win.preview.follow(target.as_deref());
+    changed |= s.win.preview.poll();
+    if s.win.preview.is_playing() {
         // The position text ("0:12 / 3:45") moves while a preview plays: redraw 4 times a second.
         tx.wake_after(std::time::Duration::from_millis(250));
         changed = true;
@@ -433,10 +431,13 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     if tx.frame_id() <= 1 {
         s.retitle(tx);
     }
-    if changed {
+    if changed || shared {
         tx.instant();
     }
-    changed
+    if !shared {
+        tx.local_only();
+    }
+    changed || shared
 }
 
 pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
@@ -447,12 +448,24 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
         // A dialog takes its own keys; nothing behind it hears the rest (⌘Q still quits).
         return Action::for_key(k).is_some() || !k.mods.cmd;
     }
+    if s.win.in_settings() {
+        return settings_page::on_key(s, k, tx);
+    }
     // With an overlay open, plain keys are its own, even once its field has lost focus: ⌫ and
     // Return must not reach the files behind it.
     let plain = !k.mods.cmd && !k.mods.ctrl;
-    let for_overlay = plain && !matches!(s.overlay, Overlay::None);
-    if !for_overlay && let Some(action) = Action::for_key(k) {
-        if s.ops.rename.is_some() {
+    let for_overlay = plain && !matches!(s.win.overlay, Overlay::None);
+    // What a focused search field passes on, such as ⌘⌫ with nothing to delete, was meant for the
+    // text and never for the files.
+    let typing = search_bar::typing(tx);
+    if !for_overlay
+        && !(typing && plain)
+        && let Some(action) = Action::for_key(k)
+    {
+        if typing && action.changes_files() {
+            return true;
+        }
+        if s.win.rename.is_some() {
             if action.changes_files() {
                 return true;
             }
@@ -464,7 +477,7 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
         action.run(s, tx);
         return true;
     }
-    if !matches!(s.overlay, Overlay::None) {
+    if !matches!(s.win.overlay, Overlay::None) {
         // The overlay's field has its own keys; one that lost focus still closes on Escape.
         if k.key == Key::Escape {
             s.close_overlay(tx);
@@ -472,16 +485,25 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if s.ops.rename.is_some() {
+    if s.win.rename.is_some() {
         if k.key == Key::Escape {
             s.cancel_rename(tx);
             return true;
         }
         return false;
     }
-    if !plain {
+    if !plain || typing {
         return false;
     }
+    if k.key == Key::Escape && s.pane().search.is_some() {
+        s.close_search(tx);
+        return true;
+    }
+    if k.key == Key::Up && s.leave_results(tx) {
+        return true;
+    }
+    // Moving the selection concerns this window alone: the others needn't redraw.
+    tx.local_only();
     s.pane_mut().key(k, tx)
 }
 
@@ -489,31 +511,49 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
 /// Events; a batch reveals its last path.
 fn on_open_files(s: &mut State, paths: &[PathBuf], tx: &mut Tx) {
     if let Some(path) = paths.last() {
-        s.reveal(path, tx);
+        s.in_front(Errand::Reveal(path.clone()), tx);
     }
 }
 
 /// `runeexplorer://` links from the Finder Extension.
 fn on_open_url(s: &mut State, url: &str, tx: &mut Tx) {
     match file_viewer::parse_link(url) {
-        Some(Request::Open(path)) => s.open_folder(&path, tx),
-        Some(Request::Reveal(path)) => s.reveal(&path, tx),
+        Some(Request::Open(path)) => s.in_front(Errand::OpenFolder(path), tx),
+        Some(Request::Reveal(path)) => s.in_front(Errand::Reveal(path), tx),
         None => {}
     }
 }
 
-/// The app with its drawn titlebar: the window buttons sit centred in the view's titlebar band.
-/// Closing the window (⌘W on the last Tab) keeps the app running; the Dock icon reopens it.
-pub fn app() -> rune::App<State> {
+pub fn titlebar() -> rune::Titlebar {
+    rune::Titlebar::new(crate::view::TITLEBAR_H)
+}
+
+/// The window buttons sit centred in the view's titlebar band.
+pub fn chrome() -> rune::Chrome {
     let buttons_y = (crate::view::TITLEBAR_H - rune::Chrome::TRAFFIC_LIGHT) / 2.0;
-    let mut app = rune::App::new(spec())
-        .titlebar(rune::Titlebar::new(crate::view::TITLEBAR_H))
-        .chrome(rune::Chrome {
-            full_size_content: true,
-            traffic_lights: Some((buttons_y + 2.0, buttons_y)),
-            drag_regions: true,
-        })
+    rune::Chrome {
+        full_size_content: true,
+        traffic_lights: Some((buttons_y + 2.0, buttons_y)),
+        drag_regions: true,
+    }
+}
+
+/// The app with its first window. Closing the window (⌘W on the last Tab) keeps the app running; the Dock icon reopens it.
+pub fn app() -> rune::App<State> {
+    let app = app_of(spec());
+    let _ = windows::APP.set(app.handle());
+    app
+}
+
+fn app_of(spec: AppSpec<State>) -> rune::App<State> {
+    let mut app = rune::App::new(spec)
+        .titlebar(titlebar())
+        .chrome(chrome())
         .keep_running()
+        .turn_scope_with_key(windows::enter, |_, _| {})
+        .on_focus(windows::on_focus)
+        .on_placement(windows::on_placement)
+        .on_close(windows::on_close)
         .on_open_files(on_open_files)
         .on_quit_request(|s, _| {
             if s.may_quit() {
@@ -539,6 +579,9 @@ pub fn app() -> rune::App<State> {
 /// How long quitting waits for stopped operations to remove their half-made copies.
 const QUIT_CLEANUP: Duration = Duration::from_secs(5);
 
+/// A window's content size in points, until the user resizes one.
+pub const WINDOW_SIZE: (f32, f32) = (960.0, 620.0);
+
 fn spec() -> AppSpec<State> {
     AppSpec {
         setup: Some(setup),
@@ -546,7 +589,7 @@ fn spec() -> AppSpec<State> {
         on_key: Some(on_key),
         ..AppSpec::new(
             "Rune Explorer",
-            crate::bench::window_size().unwrap_or((960.0, 620.0)),
+            crate::bench::window_size().unwrap_or(WINDOW_SIZE),
             init,
             crate::view::view,
         )
@@ -569,12 +612,28 @@ pub fn test_runtime(dir: PathBuf) -> rune::Runtime<State> {
     rt
 }
 
+/// The whole app, headless, on `dir`: unlike `test_runtime` it can open more windows.
+#[cfg(test)]
+pub fn test_app(dir: PathBuf) -> rune::Runtime<State> {
+    let spec = AppSpec {
+        init: || state_at(PathBuf::from("/var/empty"), Settings::memory()),
+        setup: None,
+        ..spec()
+    };
+    let mut rt = app_of(spec).headless_runtime(WINDOW_SIZE, rune::Env::new(true, 1.0));
+    rt.state = state_at(dir, Settings::memory());
+    rt.use_clipboard(&rune::clipboard::memory());
+    rt.update(|s: &mut State, tx: &mut Tx| s.load(tx));
+    wait_loaded(&mut rt);
+    rt
+}
+
 /// Frames until every Pane has finished loading, then one more.
 #[cfg(test)]
 pub fn wait_loaded(rt: &mut rune::Runtime<State>) {
     use crate::listing::LoadState;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while rt.state.tabs.iter().any(|t| {
+    while rt.state.win.tabs.iter().any(|t| {
         t.panes()
             .any(|(_, p)| matches!(p.listing.load_state(), LoadState::Loading))
     }) {
@@ -939,8 +998,8 @@ mod tests {
         // ⌘\ splits: the new right Pane opens at the same Location and takes focus.
         press(&mut rt, Key::Command('\\'), cmd);
         wait_loaded(&mut rt);
-        assert!(rt.state.tabs.active().is_split());
-        assert_eq!(rt.state.tabs.active().focus(), Side::Right);
+        assert!(rt.state.win.tabs.active().is_split());
+        assert_eq!(rt.state.win.tabs.active().focus(), Side::Right);
         assert_eq!(rt.state.location(), root.join("left"));
         rt.update(|s: &mut State, tx: &mut Tx| s.navigate(root.join("right"), tx));
         wait_loaded(&mut rt);
@@ -952,13 +1011,14 @@ mod tests {
             ..Mods::default()
         };
         press(&mut rt, Key::Left, alt_cmd);
-        assert_eq!(rt.state.tabs.active().focus(), Side::Left);
+        assert_eq!(rt.state.win.tabs.active().focus(), Side::Left);
         press(&mut rt, Key::Down, Mods::default());
         press(&mut rt, Key::Enter, SHIFT);
         wait_loaded(&mut rt);
         assert_eq!(rt.state.location(), root.join("left/inner"));
         let locations: Vec<_> = rt
             .state
+            .win
             .tabs
             .active()
             .panes()
@@ -972,15 +1032,15 @@ mod tests {
 
         // Split off keeps the Focused Pane (left), on ⌘\ again.
         press(&mut rt, Key::Command('\\'), cmd);
-        assert!(!rt.state.tabs.active().is_split());
+        assert!(!rt.state.win.tabs.active().is_split());
         assert_eq!(rt.state.location(), root.join("left"));
         assert!(rt.state.pane().history.can_forward(), "its history came along");
 
         // ⌘T opens a Tab at the same Location; ⌘W closes it; ⌃Tab cycles.
         press(&mut rt, Key::Command('t'), cmd);
         wait_loaded(&mut rt);
-        assert_eq!(rt.state.tabs.len(), 2);
-        assert_eq!(rt.state.tabs.active_index(), 1);
+        assert_eq!(rt.state.win.tabs.len(), 2);
+        assert_eq!(rt.state.win.tabs.active_index(), 1);
         assert_eq!(rt.state.location(), root.join("left"));
         assert!(!rt.state.pane().history.can_back(), "a new Tab starts its own history");
         press(
@@ -991,11 +1051,11 @@ mod tests {
                 ..Mods::default()
             },
         );
-        assert_eq!(rt.state.tabs.active_index(), 0);
+        assert_eq!(rt.state.win.tabs.active_index(), 0);
         press(&mut rt, Key::Command('2'), cmd);
-        assert_eq!(rt.state.tabs.active_index(), 1);
+        assert_eq!(rt.state.win.tabs.active_index(), 1);
         press(&mut rt, Key::Command('w'), cmd);
-        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(rt.state.win.tabs.len(), 1);
 
         fs::remove_dir_all(&root).unwrap();
     }

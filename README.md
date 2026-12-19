@@ -41,7 +41,7 @@ everything else goes through an embedded QuickLook view. Size, dates and kind sh
 **File operations.** ⌘C, ⌘X and ⌘V copy, cut and paste files, to and from Finder too; ⌥⌘V moves
 what ⌘C copied. ⌘D duplicates, ⇧⌘N makes a folder and opens its name, Return renames. ⌫ moves the
 selection to the Trash. **⌘⌫ deletes outright**, unlike in Finder, after a confirmation; its
-*Don't ask again* is undone by *Toggle Confirmation Before Deleting Immediately* in the palette.
+*Don't ask again* can be undone in Settings.
 ⌘Z and ⇧⌘Z undo and redo every operation since the app opened, except outright deletes; an item something
 else has changed since is left alone, and the title bar says so.
 
@@ -53,6 +53,33 @@ folders, A applies the answer to the rest.
 ⇧↑/⇧↓, ⇧-click, ⌘-click and ⌘A select several items. Drag them out to other apps, including
 their Open and Save windows; files dropped on a Pane, or on a folder in it, are copied there.
 
+**Search.** ⌘F looks in the names of everything below the focused Pane's folder, ⇧⌘F inside the
+files; pressing the other one switches and keeps the text. Results appear as they are found. Return
+or ↓ goes into them, and every key works there as it does on files: Return renames, ⇧Return opens,
+⌫ moves to the Trash. ⌘R shows a result in its folder. Escape brings the folder back as it was.
+
+Letter case never matters, and the text is looked for exactly as typed, within one name or one
+line. Files that Git ignores are searched too. Hidden files are searched while ⇧⌘. shows them;
+otherwise the search bar says they were left out, along with anything that couldn't be read or that
+iCloud hasn't downloaded.
+
+**Settings.** ⌘, opens the Settings page in place of the window's files, and Escape, ⌘, or Done
+goes back to them as they were. Everything on it applies at once, in every window: the Default File
+Viewer, hidden files, the Preview Panel, the question before deleting immediately and the Blood
+Tools. Tab or ↑/↓ move between settings; Space or Return changes one.
+
+**Blood Tools.** Search runs inside the app. *Use the Blood Tools* in Settings, off by default, uses
+`bfd` and `bgrep` instead: closed source, for Apple silicon only. The
+app downloads them from the `anomalyco/tap` formulas into
+`~/Library/Application Support/Rune Explorer/bin`, checks their sha256 and tries them on a small
+folder before using them. They update only when you press *Update* in Settings; with the toggle on the
+app looks once a day whether there is something newer, and with it off it never connects for them.
+When they can't run, the built-in search takes over and the search bar says so.
+
+**Windows.** ⌘N opens another window where the app starts. Each has its own Tabs, Panes and Preview
+Panel; operations, undo and settings are shared. Closing a window leaves its operations running.
+Folders opened from other apps go to the window in front.
+
 **Path bar.** Click the path at the top (or press ⇧⌘G) to type a location: `~` and `..` work,
 Tab completes a folder name, Return goes there, Escape cancels. Clicking a folder in the path goes
 straight to it.
@@ -62,18 +89,19 @@ kind, date modified and size. Drag a header's edge to resize. Names sort folders
 naturally (`file9` before `file10`). Sort, column widths and hidden files are remembered in
 `~/Library/Application Support/br.com.p4cs.RuneExplorer/prefs.json`.
 
-**Default File Viewer.** From the app menu, *Make Rune Explorer the Default File Viewer* sets
+**Default File Viewer.** *Default File Viewer* in Settings sets
 `NSFileViewer`, so "Show in Finder" and "Reveal in Finder" in other apps open the item's folder
-here with the item selected; *Make Finder the Default File Viewer* gives the role back. Apps pick
+here with the item selected; picking Finder there gives the role back. Apps pick
 up the change when they restart. It needs the bundled app (`scripts/bundle.sh --install`), which
 declares the bundle id `br.com.p4cs.RuneExplorer`. Folder double-clicks in Finder are not taken
 over (see `docs/adr/0002-*`).
 
 **Finder Extension.** The bundled app embeds a Finder Sync extension (built and signed by
 `scripts/bundle.sh`) that adds *Open in Rune Explorer* for a single folder and *Reveal in Rune
-Explorer* for a file to Finder's right-click menu. `--install` turns it on; System Settings →
+Explorer* for a file to Finder's right-click menu. `--install` turns it on; its button in Settings
+opens the place where it is turned off and on again: System Settings →
 General → Login Items & Extensions → Extensions → By App → Rune Explorer (its category reads File
-Providers) turns it off and on again. Check it with
+Providers). Check it with
 `pluginkit -m -v -i br.com.p4cs.RuneExplorer.FinderExtension` (a leading `+` means enabled). It
 covers only the startup volume (`/`); external volumes under `/Volumes` are not covered.
 

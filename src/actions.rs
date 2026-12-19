@@ -6,17 +6,24 @@ use std::path::PathBuf;
 
 use rune::{Chord, ChordKey, ChordMod, KeyEvent, MenuItem, Tx};
 
-use crate::app::{Overlay, State};
+use crate::app::State;
+use crate::windows::{Errand, Overlay};
 use crate::listing::Column;
 use crate::ops::Direction;
 use crate::path_bar::home;
+use crate::search::What;
 use crate::tabs::Side;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Settings,
     CommandPalette,
     Open,
+    NewWindow,
     NewFolder,
+    SearchNames,
+    SearchContents,
+    ShowInFolder,
     Rename,
     Duplicate,
     MoveToTrash,
@@ -30,7 +37,6 @@ pub enum Action {
     SelectAll,
     CopyPath,
     StopOperations,
-    ToggleConfirmDelete,
     ToggleHidden,
     SortByName,
     SortByKind,
@@ -57,8 +63,6 @@ pub enum Action {
     FocusLeftPane,
     FocusRightPane,
     TogglePreview,
-    MakeDefaultViewer,
-    RestoreFinderViewer,
 }
 
 const fn key(key: ChordKey) -> Chord {
@@ -112,9 +116,14 @@ const fn ctrl_alt_cmd(c: char) -> Chord {
 impl Action {
     /// Every action in menu and palette order.
     pub const ALL: &'static [Action] = &[
+        Action::Settings,
         Action::CommandPalette,
         Action::Open,
+        Action::NewWindow,
         Action::NewFolder,
+        Action::SearchNames,
+        Action::SearchContents,
+        Action::ShowInFolder,
         Action::Rename,
         Action::Duplicate,
         Action::MoveToTrash,
@@ -161,9 +170,6 @@ impl Action {
         Action::FocusLeftPane,
         Action::FocusRightPane,
         Action::TogglePreview,
-        Action::ToggleConfirmDelete,
-        Action::MakeDefaultViewer,
-        Action::RestoreFinderViewer,
     ];
 
     /// The table: title, menu-bar menu ("" is the app menu) and shortcuts, the first of which
@@ -171,6 +177,7 @@ impl Action {
     fn row(self) -> (&'static str, &'static str, &'static [Chord]) {
         use Action::*;
         match self {
+            Settings => ("Settings…", "", const { &[cmd(',')] }),
             CommandPalette => (
                 "Command Palette…",
                 "View",
@@ -187,7 +194,11 @@ impl Action {
                     ]
                 },
             ),
+            NewWindow => ("New Window", "File", const { &[cmd('n')] }),
             NewFolder => ("New Folder", "File", const { &[shift_cmd('n')] }),
+            SearchNames => ("Search Names…", "File", const { &[cmd('f')] }),
+            SearchContents => ("Search Contents…", "File", const { &[shift_cmd('f')] }),
+            ShowInFolder => ("Show in Enclosing Folder", "File", const { &[cmd('r')] }),
             Rename => (
                 "Rename",
                 "File",
@@ -274,9 +285,6 @@ impl Action {
                 "View",
                 const { &[shift_cmd('p')] },
             ),
-            ToggleConfirmDelete => ("Toggle Confirmation Before Deleting Immediately", "", &[]),
-            MakeDefaultViewer => ("Make Rune Explorer the Default File Viewer", "", &[]),
-            RestoreFinderViewer => ("Make Finder the Default File Viewer", "", &[]),
         }
     }
 
@@ -297,10 +305,16 @@ impl Action {
 
     /// Whether it can run now (Back with no history can't).
     pub fn enabled(self, s: &State) -> bool {
+        if s.win.in_settings() && !self.in_settings() {
+            return false;
+        }
         match self {
             Action::Back => s.pane().history.can_back(),
             Action::Forward => s.pane().history.can_forward(),
             Action::EnclosingFolder => s.location().parent().is_some(),
+            Action::ShowInFolder => {
+                s.pane().results_shown() && s.pane().listing.selected().is_some()
+            }
             Action::Open | Action::Rename => s.pane().listing.selected().is_some(),
             Action::Duplicate
             | Action::MoveToTrash
@@ -310,32 +324,41 @@ impl Action {
             Action::StopOperations => s.ops.is_running(),
             Action::Undo => s.ops.can_undo(),
             Action::Redo => s.ops.can_redo(),
-            Action::NextTab | Action::PreviousTab => s.tabs.len() > 1,
-            Action::Tab(n) => (n as usize) <= s.tabs.len() || n == 9,
-            Action::FocusLeftPane => s.tabs.active().focus() == Side::Right,
+            Action::NextTab | Action::PreviousTab => s.win.tabs.len() > 1,
+            Action::Tab(n) => (n as usize) <= s.win.tabs.len() || n == 9,
+            Action::FocusLeftPane => s.win.tabs.active().focus() == Side::Right,
             Action::FocusRightPane => {
-                s.tabs.active().is_split() && s.tabs.active().focus() == Side::Left
+                s.win.tabs.active().is_split() && s.win.tabs.active().focus() == Side::Left
             }
             _ => true,
         }
     }
 
     /// Runs it, unless a dialog is waiting for an answer. A held key runs the file operations
-    /// once: a repeating ⌫ must not empty a folder.
+    /// and New Window once: a repeating ⌫ must not empty a folder.
     pub fn run(self, s: &mut State, tx: &mut Tx) {
-        if s.prompting() || (self.changes_files() && tx.key_repeat()) {
+        if (s.win.in_settings() && !self.in_settings())
+            || s.prompting()
+            || (tx.key_repeat() && (self.changes_files() || self == Action::NewWindow)) {
             return;
         }
         match self {
+            Action::Settings | Action::CloseTab if s.win.in_settings() => s.close_overlay(tx),
+            Action::Settings => s.open_settings(tx),
+            Action::TogglePreview if s.win.in_settings() => s.toggle_previews(tx),
             Action::CommandPalette => {
-                if matches!(s.overlay, Overlay::Palette(_)) {
+                if matches!(s.win.overlay, Overlay::Palette(_)) {
                     s.close_overlay(tx);
                 } else {
                     s.open_palette(tx);
                 }
             }
             Action::Open => s.open_selected(tx),
-            Action::NewFolder => s.new_folder(),
+            Action::NewWindow => s.new_window(tx),
+            Action::NewFolder => s.new_folder(tx),
+            Action::SearchNames => s.open_search(What::Names, tx),
+            Action::SearchContents => s.open_search(What::Contents, tx),
+            Action::ShowInFolder => s.show_in_folder(tx),
             Action::Rename => s.start_rename(tx),
             Action::Duplicate => s.duplicate(),
             Action::MoveToTrash => s.move_to_trash(),
@@ -349,7 +372,6 @@ impl Action {
             Action::MoveHere => s.paste(true, tx),
             Action::SelectAll => s.pane_mut().listing.select_all(),
             Action::CopyPath => s.copy_path(tx),
-            Action::ToggleConfirmDelete => s.toggle_confirm_delete(),
             Action::ToggleHidden => s.toggle_hidden(tx),
             Action::SortByName => s.sort_by(Column::Name, tx),
             Action::SortByKind => s.sort_by(Column::Kind, tx),
@@ -372,7 +394,7 @@ impl Action {
             Action::PreviousTab => s.previous_tab(tx),
             Action::Tab(9) => s.select_tab(usize::MAX, tx),
             Action::Tab(n) => {
-                if (n as usize) <= s.tabs.len() {
+                if (n as usize) <= s.win.tabs.len() {
                     s.select_tab(n as usize - 1, tx);
                 }
             }
@@ -380,9 +402,20 @@ impl Action {
             Action::FocusLeftPane => s.focus_side(Side::Left, tx),
             Action::FocusRightPane => s.focus_side(Side::Right, tx),
             Action::TogglePreview => s.toggle_preview(tx),
-            Action::MakeDefaultViewer => s.set_default_viewer(true),
-            Action::RestoreFinderViewer => s.set_default_viewer(false),
         }
+    }
+
+    /// Whether it works on the Settings page, which hides what the others act on.
+    fn in_settings(self) -> bool {
+        matches!(
+            self,
+            Action::Settings
+                | Action::CommandPalette
+                | Action::NewWindow
+                | Action::CloseTab
+                | Action::ToggleHidden
+                | Action::TogglePreview
+        )
     }
 
     /// Whether it starts an operation on files.
@@ -440,7 +473,7 @@ pub fn menu_items() -> Vec<MenuItem<State>> {
         .map(|&action| {
             let mut item =
                 MenuItem::with_action(action.title(), move |s: &mut State, tx: &mut Tx| {
-                    action.run(s, tx)
+                    s.in_front(Errand::Run(action), tx)
                 })
                 .id(format!("{action:?}"))
                 .keys_first();
@@ -573,7 +606,7 @@ mod tests {
 
         // ⌘K opens the palette; typing "enclosing" + Return goes to the parent.
         press(&mut rt, Key::Command('k'), mods(true, false));
-        assert!(matches!(rt.state.overlay, Overlay::Palette(_)));
+        assert!(matches!(rt.state.win.overlay, Overlay::Palette(_)));
         rt.frame(1.0 / 60.0);
         for ch in "enclosing".chars() {
             rt.key(KeyEvent {
@@ -582,7 +615,7 @@ mod tests {
             });
             rt.frame(1.0 / 60.0);
         }
-        match &rt.state.overlay {
+        match &rt.state.win.overlay {
             Overlay::Palette(p) => assert_eq!(p.query.text, "enclosing"),
             _ => panic!("palette closed while typing"),
         }
@@ -592,7 +625,7 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         wait_loaded(&mut rt);
-        assert!(matches!(rt.state.overlay, Overlay::None));
+        assert!(matches!(rt.state.win.overlay, Overlay::None));
         assert_eq!(rt.state.location(), root.as_path());
 
         std::fs::remove_dir_all(&root).unwrap();

@@ -14,8 +14,16 @@ _Avoid_: view, browser, column
 The folder path a Pane shows, spelled the way the user got there, through any symlinks (`/tmp`, not `/private/tmp`).
 _Avoid_: real path, canonical path, cwd
 
+**Window**:
+Its own Tabs, Focused Pane and Preview Panel. Settings, the Operation Queue and the Undo History are the app's, the same in every Window.
+_Avoid_: workspace, instance
+
+**Settings Page**:
+The page that takes the place of a Window's Tabs and Panes to show and change the app's settings. Closing it brings them back as they were.
+_Avoid_: preferences, settings window, options
+
 **Tab**:
-A unit of the window that holds one Pane, or two side by side when Split is on.
+A unit of the Window that holds one Pane, or two side by side when Split is on.
 _Avoid_: window, workspace
 
 **Split**:
@@ -57,6 +65,22 @@ Every Operation since the app opened, in order, with what each changed on disk. 
 _Avoid_: undo stack, journal
 
 ### Search
+
+**Search**:
+Looking for text in the Names or in the Contents of everything below a Location, in one Pane. It never skips anything the user can see there without saying so.
+_Avoid_: filter (it would cover only the folder shown), find, query
+
+**Result**:
+An item a Search found. It takes a row in the Pane and every key and Operation works on it as on the file it is.
+_Avoid_: match, hit
+
+**Search Bar**:
+The field at the top of a Pane while a Search is open, with what was found and what was left out. Closing it brings the folder back as it was.
+_Avoid_: search panel, search overlay
+
+**Built-in Search**:
+Search done by the app itself, with ripgrep's Rust crates. Always there, and what takes over when the Blood Tools can't run.
+_Avoid_: ripgrep search, default backend
 
 **Blood Tools**:
 Blood's `bfd` and `bgrep` binaries, installed and updated by the app, used for search only when the user turns them on.

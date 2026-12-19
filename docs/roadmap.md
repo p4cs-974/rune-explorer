@@ -49,7 +49,12 @@ Browse folders from the home directory, back and forward, parent folder, a path 
 ### v0.4: Search
 
 - Search runs inside the app on ripgrep's Rust crates.
+  - ⌘F finds names and ⇧⌘F contents, below the Focused Pane's Location. Results stream in, and a new keystroke cancels the old search.
+  - Results behave as files: Return renames, ⇧Return opens, ⌫ moves to the Trash. ⌘R shows one in its folder. Escape returns to the folder as it was.
+  - Git-ignored files are always searched. Hidden files follow Show Hidden Files, and the Search Bar says when they are left out, along with anything that couldn't be read or isn't downloaded from iCloud.
 - An opt-in Blood toggle uses the Blood Tools instead. The app installs and updates them itself ([ADR 0001](adr/0001-search-built-in-with-optional-blood-tools.md)).
+- A Settings page (⌘,) in place of the window's Tabs and Panes, with every setting as it is now: Default File Viewer, Finder Extension, hidden files, Preview Panel, the question before deleting immediately, Blood Tools. Escape goes back to the window as it was.
+- New Window (⌘N), opening where the app starts. The Operation Queue and the Undo History stay one per app; Tabs, Panes, focus and the Preview Panel are per window. ⌘W closes the current Tab first, and the window only when one Tab is left. Links and reveal requests go to the frontmost window.
 
 ### After v0.4
 

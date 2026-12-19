@@ -163,6 +163,10 @@ impl Tabs {
             .map(|(_, p)| p)
     }
 
+    pub fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+        self.panes_mut().find(|p| p.id == id)
+    }
+
     pub fn panes_mut(&mut self) -> impl Iterator<Item = &mut Pane> {
         self.tabs
             .iter_mut()

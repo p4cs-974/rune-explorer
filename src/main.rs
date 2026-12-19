@@ -1,6 +1,8 @@
 mod actions;
 mod app;
 mod bench;
+mod blood_switch;
+mod blood_tools;
 mod file_ops;
 mod file_types;
 mod file_viewer;
@@ -13,9 +15,13 @@ mod palette;
 mod pane;
 mod path_bar;
 mod preview;
+mod search;
+mod search_bar;
 mod settings;
+mod settings_page;
 mod tabs;
 mod view;
+mod windows;
 
 fn main() {
     // Without Rune's tooling, `--snap`/`--tree`/`--script` are ignored and the app would open a

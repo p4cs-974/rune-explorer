@@ -6,7 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use rune::tok::{Theme, radius, type_};
 use rune::{El, Key, KeyEvent, TextEdit, Tx, row, text, text_input};
 
-use crate::app::{Overlay, State};
+use crate::app::State;
+use crate::windows::Overlay;
 
 /// Typed text as a path: trims whitespace and one pair of surrounding quotes, accepts
 /// `file://` URLs (percent-decoded), expands `~` and `~/…` with `home`, joins a relative path
@@ -166,23 +167,23 @@ pub fn home() -> PathBuf {
 /// Applies `complete` to the Go to field; true when the text changed.
 fn complete_field(s: &mut State) -> bool {
     let Some(done) = ({
-        let Overlay::GoTo(edit) = &s.overlay else {
+        let Overlay::GoTo(edit) = &s.win.overlay else {
             return false;
         };
         complete(&edit.text, s.location(), &home())
     }) else {
         return false;
     };
-    if let Overlay::GoTo(edit) = &mut s.overlay {
+    if let Overlay::GoTo(edit) = &mut s.win.overlay {
         edit.replace_text_recorded(done);
     }
     true
 }
 
 /// The middle of the titlebar: clickable breadcrumbs for `s.location()`, or, while
-/// `s.overlay` is `Overlay::GoTo`, the focused single-line field keyed `"path-field"`.
+/// `s.win.overlay` is `Overlay::GoTo`, the focused single-line field keyed `"path-field"`.
 pub fn view(s: &State, t: Theme) -> El {
-    if let Overlay::GoTo(edit) = &s.overlay {
+    if let Overlay::GoTo(edit) = &s.win.overlay {
         return goto_field(edit, t);
     }
     let full = s.location().to_string_lossy().into_owned();
@@ -244,12 +245,12 @@ fn goto_field(edit: &TextEdit, t: Theme) -> El {
         .fill(t.control_off)
         .color(t.text)
         .placeholder("Go to Folder", t.text_secondary)
-        .on_edit_opt(|s: &mut State| match &mut s.overlay {
+        .on_edit_opt(|s: &mut State| match &mut s.win.overlay {
             Overlay::GoTo(edit) => Some(edit),
             _ => None,
         })
         .on_submit(|s: &mut State, tx: &mut Tx| {
-            let text = match &s.overlay {
+            let text = match &s.win.overlay {
                 Overlay::GoTo(edit) => edit.text.clone(),
                 _ => return,
             };
@@ -424,7 +425,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         wait_done(&mut rt);
         assert_eq!(rt.state.location(), root);
-        assert!(matches!(rt.state.overlay, Overlay::None));
+        assert!(matches!(rt.state.win.overlay, Overlay::None));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -439,18 +440,18 @@ mod tests {
         let mut rt = test_runtime(root.clone());
         rt.update(|s, tx| s.start_go_to(tx));
         rt.frame(1.0 / 60.0);
-        assert!(matches!(rt.state.overlay, Overlay::GoTo(_)));
+        assert!(matches!(rt.state.win.overlay, Overlay::GoTo(_)));
         assert!(rt.find("path-field").is_some());
 
         rt.update(|s, tx| s.go_to("sub", tx));
         wait_done(&mut rt);
         assert_eq!(rt.state.pane().history.current(), sub);
-        assert!(matches!(rt.state.overlay, Overlay::None));
+        assert!(matches!(rt.state.win.overlay, Overlay::None));
 
         rt.update(|s, tx| s.go_to(file.to_str().unwrap(), tx));
         wait_done(&mut rt);
         assert_eq!(rt.state.pane().history.current(), sub);
-        assert!(matches!(rt.state.overlay, Overlay::None));
+        assert!(matches!(rt.state.win.overlay, Overlay::None));
         assert_eq!(rt.state.pane().listing.selected(), Some("target.txt"));
         assert_eq!(rt.state.pane().listing.selected_row(), Some(0));
 
@@ -469,7 +470,7 @@ mod tests {
 
         let typed = root.join("Doc").to_string_lossy().into_owned();
         rt.update(|s, _| {
-            if let Overlay::GoTo(edit) = &mut s.overlay {
+            if let Overlay::GoTo(edit) = &mut s.win.overlay {
                 edit.replace_text(typed);
             }
         });
@@ -479,7 +480,7 @@ mod tests {
             mods: Mods::default(),
         });
         rt.frame(1.0 / 60.0);
-        let text = match &rt.state.overlay {
+        let text = match &rt.state.win.overlay {
             Overlay::GoTo(edit) => edit.text.clone(),
             Overlay::None => panic!("go-to field closed on Tab"),
             _ => panic!("unexpected overlay"),
@@ -491,13 +492,13 @@ mod tests {
             mods: Mods::default(),
         });
         rt.frame(1.0 / 60.0);
-        assert!(matches!(rt.state.overlay, Overlay::None));
+        assert!(matches!(rt.state.win.overlay, Overlay::None));
 
         rt.update(|s, tx| s.start_go_to(tx));
         rt.frame(1.0 / 60.0);
         let target = docs.to_string_lossy().into_owned();
         rt.update(|s, _| {
-            if let Overlay::GoTo(edit) = &mut s.overlay {
+            if let Overlay::GoTo(edit) = &mut s.win.overlay {
                 edit.replace_text(target);
             }
         });
@@ -508,7 +509,7 @@ mod tests {
         });
         wait_done(&mut rt);
         assert_eq!(rt.state.pane().history.current(), docs);
-        assert!(matches!(rt.state.overlay, Overlay::None));
+        assert!(matches!(rt.state.win.overlay, Overlay::None));
 
         fs::remove_dir_all(&root).unwrap();
     }
