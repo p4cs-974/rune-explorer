@@ -36,31 +36,40 @@
       color: #fff;
       font: 1rem/1.5 OpenMono, monospace;
     }
+    main {
+      box-sizing: border-box;
+      min-height: 100svh;
+      padding: max(24px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+    }
     .icon {
       position: relative;
-      width: 100%;
+      width: min(50vw, 29svh, 300px);
+      margin-bottom: clamp(24px, 4svh, 48px);
       padding: 0;
       border: 0;
       border-radius: 22%;
-      background: transparent;
+      background: none;
       cursor: pointer;
       -webkit-tap-highlight-color: transparent;
     }
-    .icon img { display: block; width: 100%; height: auto; }
-    .icon video {
-      position: absolute;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-      opacity: 0;
-      clip-path: inset(6.5% round 26%);
-      pointer-events: none;
-    }
+    .icon img, .icon video { display: block; width: 100%; height: auto; }
+    .icon video { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
     .icon video.playing { opacity: 1; }
     :focus-visible { outline: 2px solid white; outline-offset: 5px; }
-    @media (prefers-reduced-motion: no-preference) {
-      .icon, .download { transition: transform 140ms cubic-bezier(.23, 1, .32, 1); }
-      .icon:active, .download:active { transform: scale(.98); }
+    h1 {
+      margin: 0;
+      font: 500 min(14.5vw, 108px)/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
+      letter-spacing: -.065em;
+    }
+    p {
+      margin: clamp(12px, 2svh, 24px) 0;
+      color: #aaa;
+      font-size: clamp(15px, 1.4vw, 24px);
     }
     a {
       display: inline-flex;
@@ -76,117 +85,30 @@
       a:hover { text-decoration: underline; }
     }
     a:active { opacity: .65; }
-
-    main {
-      --sans: "Helvetica Neue", Helvetica, Arial, sans-serif;
-      box-sizing: border-box;
-      min-height: 100svh;
-      display: grid;
-      align-items: center;
-      grid-template-columns: 34% 32% 34%;
-      padding: 6vw;
-      background: linear-gradient(90deg, black 50%, white 50%);
-    }
-    main :focus-visible { outline-color: currentColor; }
-    h1 {
-      margin: 0;
-      font: 600 7.9vw/.89 var(--sans);
-      letter-spacing: -.065em;
-    }
-    main p {
-      margin: 28px 0 0;
-      max-width: 19ch;
-      font: 400 clamp(20px, 2vw, 34px)/1.15 var(--sans);
-      letter-spacing: -.04em;
-      text-wrap: balance;
-    }
-    .install {
-      color: black;
-      justify-self: end;
-      width: min(95%, 340px);
-    }
-    .download {
-      display: flex;
-      justify-content: space-between;
-      padding: 0 32px;
-      min-height: 76px;
-      background: linear-gradient(white 0 0) center / 84% 51% no-repeat, var(--brush);
-      filter: invert(1);
-      font: 600 24px/1 var(--sans);
-      letter-spacing: -.045em;
-    }
-    .download:focus-visible { outline-color: white; }
-    .download span { font: 24px/1 OpenMono, monospace; }
-    @media (hover: hover) and (pointer: fine) {
-      .download:hover { text-decoration: none; }
-    }
-    @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
-      .download span { transition: transform 180ms cubic-bezier(.23, 1, .32, 1); }
-      .download:hover span { transform: translateY(3px); }
-    }
-    small { display: block; margin-top: 8px; font-size: 13px; }
-    details { margin-top: 24px; font: 16px/1.35 var(--sans); letter-spacing: -.015em; }
-    summary { cursor: pointer; list-style: none; text-wrap: pretty; }
-    summary::-webkit-details-marker { display: none; }
-    summary span { display: block; margin-top: 6px; font-weight: 500; text-decoration: underline; text-underline-offset: .22em; }
-    summary span::after { content: " +"; }
-    details[open] summary span::after { content: " −"; }
-    ol { padding-left: 2ch; }
-    li + li { margin-top: 8px; }
     .highlights {
-      grid-column: 1 / -1;
       display: grid;
-      grid-template-columns: 2fr 1fr 1fr;
-      align-items: center;
+      grid-template-columns: repeat(2, 1fr);
+      width: min(100%, 640px);
+      margin: clamp(24px, 5svh, 64px) 0;
+      row-gap: 20px;
     }
     .highlights h2 {
-      font: 400 max(18px, 2vw)/1.12 var(--sans);
-      letter-spacing: -.04em;
-      max-width: 23ch;
+      grid-column: 1 / -1;
+      font: inherit;
+      letter-spacing: normal;
+      text-wrap: balance;
     }
     .highlights a {
-      color: black;
-      justify-self: end;
       flex-direction: column;
-      align-items: start;
-      padding: 0;
       gap: 10px;
-      font-size: 14px;
+      padding: 0;
+      color: #aaa;
     }
-    .highlights strong {
-      font: 500 clamp(48px, 5vw, 84px)/.95 var(--sans);
-      letter-spacing: -.055em;
-    }
-    @media (min-width: 761px) and (max-width: 1100px) {
-      main { padding-inline: 4vw; }
-      .download { font-size: 2vw; padding: 0 2.5vw; min-height: 64px; }
-      small { font-size: 11px; }
-      details { font-size: 15px; }
-      .highlights a { font-size: 12px; }
-    }
-    @media (max-width: 760px) {
-      main {
-        --cover: max(75vw, 280px);
-        background: linear-gradient(90deg, black 73%, white 73%) top / 100% var(--cover) no-repeat, white;
-        padding: 0 7vw 40px;
-        grid-template-columns: 65% 35%;
-        grid-template-rows: var(--cover) auto auto;
-        align-content: start;
-        row-gap: clamp(32px, 6svh, 64px);
-        color: black;
-      }
-      header { color: white; }
-      h1 { font-size: 12.5vw; }
-      main p { font-size: 5vw; margin-top: 18px; }
-      .icon { width: 41vw; justify-self: center; }
-      .install { width: min(100%, 420px); justify-self: start; grid-column: 1 / -1; }
-      .download { font-size: clamp(18px, 5.4vw, 23px); padding: 0 10%; min-height: 66px; }
-      small { font-size: clamp(11px, 3.25vw, 13px); }
-      details { font-size: 15px; margin-top: 18px; }
-      .highlights { grid-template-columns: 1fr 1fr; gap: 20px 4vw; }
-      .highlights h2 { grid-column: 1 / -1; font-size: 22px; }
-      .highlights a { justify-self: start; font-size: clamp(11px, 3.3vw, 14px); }
-      .highlights strong { font-size: min(13vw, 72px); }
+    .highlights .result {
+      margin: 0;
+      color: #fff;
+      font-size: clamp(42px, 13vw, 80px);
+      font-variant-numeric: tabular-nums;
     }
     .sources {
       display: flex;
@@ -230,7 +152,7 @@
       padding-top: 28px;
       border-top: 1px solid #333;
     }
-    #benchmarks p { color: #aaa; margin: 10px 0 0; font-size: inherit; }
+    #benchmarks p { margin: 10px 0 0; font-size: inherit; }
     .row { display: flex; justify-content: space-between; gap: 8px; }
     .track {
       display: flex;
@@ -306,32 +228,20 @@
 </head>
 <body>
   <main>
-    <header>
-      <h1>Rune Explorer</h1>
-      <p>A keyboard-first file manager for macOS.</p>
-    </header>
     <button class="icon" type="button" aria-label="Make Rune Explorer laugh">
-      <img src="/explorer/icon-512.png" alt="" width="512" height="512">
+      <img src="/explorer/icon-512.png" srcset="/explorer/icon-192.png 192w, /explorer/icon-512.png 512w"
+           sizes="min(50vw, 29svh, 300px)" alt="" width="512" height="512">
       <video src="/explorer/icon-laugh.mp4" preload="none" muted playsinline aria-hidden="true"
              disablepictureinpicture disableremoteplayback></video>
     </button>
-    <div class="install">
-      <a class="download" href="/explorer/download/Rune-Explorer-0.3.0.dmg" download>Download for Mac <span aria-hidden="true">↓</span></a>
-      <small>v0.3.0 · 12.6 MB · Apple silicon</small>
-      <details>
-        <summary>macOS blocks the first launch because Rune Explorer isn’t notarized. <span>How to open it</span></summary>
-        <ol>
-          <li>Open the disk image and drag Rune Explorer to Applications.</li>
-          <li>Open Rune Explorer. Close the message saying macOS can’t verify the app.</li>
-          <li>Go to System Settings → Privacy &amp; Security, scroll down and click Open Anyway.</li>
-        </ol>
-      </details>
-    </div>
+    <h1>Rune Explorer</h1>
+    <p>A file manager for macOS.</p>
     <section class="highlights" aria-labelledby="highlights-title">
       <h2 id="highlights-title">Speedup over Finder when entering a 101,000-item folder</h2>
-      <a href="#warm-folder"><strong>11.2×</strong>Warm folder ↘</a>
-      <a href="#fresh-folder"><strong>45.7×</strong>Freshly copied ↘</a>
+      <a href="#warm-folder"><strong class="result">11.2×</strong>Warm folder</a>
+      <a href="#fresh-folder"><strong class="result">45.7×</strong>Freshly copied</a>
     </section>
+    <a href="#benchmarks">Benchmarks ↓</a>
   </main>
   <section id="benchmarks" aria-labelledby="bench-title">
     <h2 id="bench-title">Benchmarks</h2>
