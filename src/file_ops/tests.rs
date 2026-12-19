@@ -224,6 +224,22 @@ fn cut_and_paste_moves_once() {
 }
 
 #[test]
+fn a_paste_says_at_once_that_it_began() {
+    let mut w = Window::new("pasting", &["a.txt", "to/"]);
+    w.select(&["a.txt"]);
+    w.cmd('c');
+    w.go("to");
+    // The clipboard here answers at the end of the turn, so look within it.
+    w.rt.update(|s, tx| {
+        s.paste(false, tx);
+        assert_eq!(s.win.notice.as_deref(), Some("Pasting…"));
+    });
+    w.settle();
+    assert!(w.exists("to/a.txt"));
+    assert_eq!(w.rt.state.win.notice, None, "the operation takes over from the notice");
+}
+
+#[test]
 fn move_here_moves_what_was_copied() {
     let mut w = Window::new("move-here", &["a.txt", "to/"]);
     w.select(&["a.txt"]);

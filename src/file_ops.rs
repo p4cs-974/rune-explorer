@@ -307,6 +307,8 @@ impl State {
     pub fn paste(&mut self, move_them: bool, tx: &mut Tx) {
         self.close_search(tx);
         let (pane, into) = (self.pane().id, self.location().to_path_buf());
+        // macOS takes about 8 s to hand over 10,000 files, and no operation runs until then.
+        self.win.notice = Some("Pasting…".to_string());
         tx.read_clipboard(move |s: &mut State, content, _| {
             let items = content.files().to_vec();
             if items.is_empty() {
