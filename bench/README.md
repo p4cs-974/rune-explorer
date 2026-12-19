@@ -466,6 +466,7 @@ window opened on the external display, so their frame intervals can't be compare
 | A folder of 10,000 files | 1,473 ms | 2,637, 1,754, 1,744 ms | 871, 871, 879 ms | Finder and v0.4 `finder-vs-rune-20261219T043313Z`; base `…043628Z`, `…043936Z`, `…044203Z`; v0.4 `…043826Z`, `…044052Z` |
 | Two 1 GB files | 1,864 ms | 1,529, 1,536, 1,493 ms | 1,882, 1,734, 1,499 ms | same |
 | A folder of 10,000 files, same volume | 2,581 ms | 231 ms | 242 ms | `…043313Z`, `…043628Z` |
+| 10,000 selected files, same volume (3 runs) | 46.0 s | — | 9.0 s | `finder-vs-rune-20261219T050036Z` |
 
 **Everything else:**
 
@@ -503,6 +504,9 @@ What it means:
   faster at p95; startup measured by the app itself is level.
 - **Pasting 10,000 selected files** still waits about 8 s for macOS to hand the clipboard over when
   they come from Finder (v0.3's note above); the title bar now says "Pasting…" from the start.
+  Same volume, the three v0.4 runs took 8.4, 9.0 and 9.8 s, and Finder's 45.8, 46.0 and 71.2 s. These
+  are the numbers in the launch video. The app was the v0.4.0 release binary in a bundle with its own
+  id, `dev.rune-explorer.bench`; its temporary path is shortened in the raw files.
 
 ## Historical data (imported from `artifacts/stage3/`)
 
