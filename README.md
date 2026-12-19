@@ -12,7 +12,11 @@ A macOS file explorer project built on [Rune](https://github.com/anomalyco/rune)
 cargo build --release
 ./target/release/rune-explorer [PATH]   # opens PATH, or your home folder
 scripts/bundle.sh [--install]           # target/Rune Explorer.app, signed; --install copies it to ~/Applications
+scripts/release.sh                      # the .dmg people download from the site
 ```
+
+To release a version: set it in `Cargo.toml`, run `scripts/release.sh`, and change the version in
+`site/public/explorer/index.html` in the same commit.
 
 **Keys** follow Finder. ⌘K opens the command palette: every command with its shortcut, fuzzy
 matched as you type, ↑/↓ and Return to run, Escape to close. In the list: ↑/↓, Home/End select;
