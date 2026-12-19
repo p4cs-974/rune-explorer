@@ -96,6 +96,7 @@ pub(super) fn title(request: &Request) -> String {
         Request::Move { items, into } => format!("Moving {} to “{}”", what(items), leaf(into)),
         Request::Duplicate { items } => format!("Duplicating {}", what(items)),
         Request::Rename { item, to } => format!("Renaming “{}” to “{to}”", leaf(item)),
+        Request::BatchRename(items) => format!("Renaming {} items", items.len()),
         Request::NewFolder { into } => format!("Creating a folder in “{}”", leaf(into)),
         Request::Trash { items } => format!("Moving {} to the Trash", what(items)),
         Request::Delete { items } => format!("Deleting {}", what(items)),
@@ -109,6 +110,7 @@ fn label(request: &Request) -> String {
         Request::Move { .. } => "Move",
         Request::Duplicate { .. } => "Duplicate",
         Request::Rename { .. } => "Rename",
+        Request::BatchRename(_) => "Batch Rename",
         Request::NewFolder { .. } => "New Folder",
         Request::Trash { .. } => "Move to Trash",
         Request::Delete { .. } => "Delete",
@@ -146,6 +148,11 @@ pub(super) fn run(request: Request, ctx: &Ctx) -> Outcome {
             }
         }
         Request::Rename { item, to } => job.rename(&item, &to),
+        Request::BatchRename(items) => {
+            if let Err(error) = job.batch_rename(items) {
+                job.out.errors.push(error);
+            }
+        }
         Request::NewFolder { into } => job.new_folder(&into),
         Request::Trash { items } => job.each(&items, |job, item| {
             if let Err(err) = job.trash(item) {
@@ -521,6 +528,34 @@ impl Job<'_> {
             in_trash: in_trash.clone(),
         });
         Ok(in_trash)
+    }
+
+    fn batch_rename(&mut self, items: Vec<(PathBuf, String)>) -> Result<(), String> {
+        use unicode_normalization::UnicodeNormalization;
+        let mut targets = std::collections::HashSet::new();
+        let mut plan = Vec::new();
+        for (from, name) in items {
+            if self.stopped() { return Ok(()); }
+            names::check_leaf(&name)?;
+            let to = from.with_file_name(&name);
+            if from == to { continue; }
+            let folded = name.nfc().collect::<String>().to_lowercase();
+            if !targets.insert(from.with_file_name(folded)) || fs::exists(&to) {
+                return Err(format!("“{name}” is taken or repeated. Nothing renamed."));
+            }
+            let id = fs::identity(&from).map_err(|e| reason(&e))?;
+            plan.push((from, to, id));
+        }
+        for (from, to, id) in plan {
+            if self.stopped() { break; }
+            if fs::identity(&from).ok() != Some(id) {
+                return Err(format!("“{}” changed. Batch stopped.", leaf(&from)));
+            }
+            fs::rename_new(&from, &to).map_err(|e| format!("Stopped at “{}”: {}", leaf(&from), reason(&e)))?;
+            self.out.placed.push(to.clone());
+            self.out.steps.push(Step::Moved { from, to, id });
+        }
+        Ok(())
     }
 
     fn rename(&mut self, item: &Path, to: &str) {

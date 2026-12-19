@@ -477,6 +477,10 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
     if s.win.in_settings() {
         return settings_page::on_key(s, k, tx);
     }
+    if matches!(s.win.overlay, Overlay::Batch(_)) {
+        if k.key == Key::Escape { s.close_overlay(tx); }
+        return !k.mods.cmd || Action::for_key(k).is_some();
+    }
     if matches!(s.win.overlay, Overlay::QuickLook(_)) {
         match k.key {
             Key::Escape => s.close_overlay(tx),

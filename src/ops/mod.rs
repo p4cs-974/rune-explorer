@@ -37,6 +37,7 @@ pub enum Request {
     /// Renames `item` to the leaf name `to` in the same folder. A taken name is refused
     /// (`Outcome::refused`), never asked about and never overwritten.
     Rename { item: PathBuf, to: String },
+    BatchRename(Vec<(PathBuf, String)>),
     /// Creates `untitled folder` (then `untitled folder 2`, …) in `into`.
     NewFolder { into: PathBuf },
     /// Moves `items` to the Trash, keeping the URL the Trash gives back so undo can restore it.

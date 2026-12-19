@@ -75,6 +75,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     root = root.child(body).children(ops::strip(s, t, dark));
     match &s.win.overlay {
+        Overlay::Batch(batch) => root.child(crate::batch::view(batch, t)),
         Overlay::QuickLook(view) => root.child(
             col().key("quick-look").role("dialog").label("Quick Look")
                 .pin(Some(12.0), Some(TITLEBAR_H), Some(12.0), Some(12.0))

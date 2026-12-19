@@ -1,5 +1,6 @@
 mod actions;
 mod app;
+mod batch;
 mod bench;
 mod blood_switch;
 mod blood_tools;

@@ -25,6 +25,33 @@ const fn mods(cmd: bool, shift: bool, alt: bool) -> Mods {
     Mods { cmd, shift, alt, ctrl: false, logo: false }
 }
 
+#[test]
+fn batch_preview_refuses_conflicts_and_undo_restores_both_names() {
+    const PLAIN: Mods = mods(false, false, false);
+    let mut w = Window::new("batch", &["a.txt", "b.txt", "2-b.txt"]);
+    w.select(&["a.txt", "b.txt"]);
+    w.press(Key::Enter, PLAIN);
+    assert!(w.shows("a.txt  →  1-a.txt"));
+    w.press(Key::Enter, PLAIN);
+    w.settle();
+    assert!(w.root.join("a.txt").exists());
+    assert_eq!(fs::read_to_string(w.root.join("2-b.txt")).unwrap(), "2-b.txt");
+    w.select(&["a.txt", "b.txt"]);
+    w.press(Key::Enter, PLAIN);
+    w.type_text("new-{name}");
+    assert!(w.shows("b.txt  →  new-b.txt"));
+    w.press(Key::Enter, PLAIN);
+    w.settle();
+    for name in ["a.txt", "b.txt"] {
+        assert_eq!(fs::read_to_string(w.root.join(format!("new-{name}"))).unwrap(), name);
+    }
+    w.cmd('z');
+    w.settle();
+    for name in ["a.txt", "b.txt"] {
+        assert_eq!(fs::read_to_string(w.root.join(name)).unwrap(), name);
+    }
+}
+
 impl Window {
     /// A window on a fresh folder holding `files` ("sub/" makes a folder).
     fn new(name: &str, files: &[&str]) -> Window {

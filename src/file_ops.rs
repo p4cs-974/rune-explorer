@@ -224,7 +224,7 @@ impl State {
         id
     }
 
-    fn ask(&mut self, request: Request) -> JobId {
+    pub(crate) fn ask(&mut self, request: Request) -> JobId {
         let pane = self.pane().id;
         self.submit(request, Direction::Forward, pane)
     }
@@ -470,6 +470,11 @@ impl State {
 
     /// Opens the name field on the selected item, its name selected up to the extension.
     pub fn start_rename(&mut self, tx: &mut Tx) {
+        if self.pane().listing.selection_len() > 1 {
+            self.win.overlay = Overlay::Batch(crate::batch::Batch::new(self.pane().selected_items()));
+            tx.focus("batch-pattern", false);
+            return;
+        }
         let pane = self.pane();
         let Some(row) = pane.listing.selected_row() else {
             return;

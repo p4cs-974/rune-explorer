@@ -344,7 +344,8 @@ impl Action {
             if self == Action::QuickLook && !tx.key_repeat() { s.close_overlay(tx); }
             return;
         }
-        if (s.win.in_settings() && !self.in_settings())
+        if matches!(s.win.overlay, Overlay::Batch(_))
+            || (s.win.in_settings() && !self.in_settings())
             || s.prompting()
             || (tx.key_repeat() && (self.changes_files() || self == Action::NewWindow)) {
             return;

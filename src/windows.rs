@@ -30,6 +30,7 @@ pub enum Overlay {
     None,
     Palette(Palette),
     QuickLook(crate::preview::QuickLook),
+    Batch(crate::batch::Batch),
     /// The path bar is a text field (Go to Folder).
     GoTo(TextEdit),
     /// The Settings page, which covers the whole window. `back_to`: the search field that had
