@@ -85,6 +85,49 @@
       a:hover { text-decoration: underline; }
     }
     a:active { opacity: .65; }
+    .release {
+      max-width: 100%;
+      color: #aaa;
+      font-size: 12px;
+    }
+    .download {
+      display: flex;
+      justify-content: center;
+      width: min(240px, 100%);
+      height: 60px;
+      padding: 0;
+      margin: 0 auto 6px;
+      background: url(/explorer/download.svg) center / contain no-repeat;
+      color: #000;
+      font: 600 19px/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
+      letter-spacing: -.035em;
+    }
+    .release summary {
+      cursor: pointer;
+      padding-block: 13px;
+      text-wrap: balance;
+    }
+    .release summary:focus-visible { outline-offset: 0; }
+    .release ol {
+      max-width: 50ch;
+      margin: 0 auto;
+      padding-left: 2em;
+      text-align: left;
+      font-size: 14px;
+      color: white;
+    }
+    .release li + li { margin-top: 8px; }
+    @media (hover: hover) and (pointer: fine) {
+      .download:hover { text-decoration: none; }
+      .release summary:hover { color: white; }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .download { transition: transform 150ms ease-out; }
+      @media (hover: hover) and (pointer: fine) {
+        .download:hover { transform: scale(1.02); }
+      }
+      .download:active { transform: scale(.97); }
+    }
     .highlights {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
@@ -236,6 +279,18 @@
     </button>
     <h1>Rune Explorer</h1>
     <p>A file manager for macOS.</p>
+    <div class="release">
+      <a class="download" href="/explorer/download/Rune-Explorer-0.3.0.dmg" download>Download for Mac</a>
+      v0.3.0 · 12.6 MB · Apple silicon
+      <details>
+        <summary>macOS blocks the first launch because the app isn’t notarized.</summary>
+        <ol>
+          <li>Open the disk image and drag Rune Explorer to Applications.</li>
+          <li>Open Rune Explorer and close the message saying macOS can’t verify it.</li>
+          <li>Go to System Settings → Privacy &amp; Security, scroll down and click Open Anyway.</li>
+        </ol>
+      </details>
+    </div>
     <section class="highlights" aria-labelledby="highlights-title">
       <h2 id="highlights-title">Speedup over Finder when entering a 101,000-item folder</h2>
       <a href="#warm-folder"><strong class="result">11.2×</strong>Warm folder</a>
