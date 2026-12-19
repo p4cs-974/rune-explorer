@@ -4,8 +4,10 @@
 //! never asks which window it is in. Settings, the Operation Queue and the Undo History are the
 //! app's, in `State` itself.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use rune::{AppHandle, SharedWindowSpec, TextEdit, Tx, Waker, WindowPlacement};
 
@@ -76,10 +78,14 @@ impl Window {
 
     fn restore(&mut self, (tabs, active, preview): Layout, prefs: &Saved, wake: &Waker) {
         let fallback = self.tabs.active().focused().location().to_owned();
+        let paths = tabs.iter().flat_map(|(left, right, _)| std::iter::once(left).chain(right));
+        let there = folders_there(paths.map(PathBuf::from).collect());
         let mut missing = false;
         let mut pane = |path: String| {
             let path = PathBuf::from(path);
-            let path = if path.is_absolute() && path.is_dir() { path } else {
+            let path = if there.contains(&path) {
+                path
+            } else {
                 missing = true;
                 fallback.clone()
             };
@@ -95,7 +101,7 @@ impl Window {
         }
         self.tabs.select(active);
         self.preview_shown = preview;
-        if missing { self.notice = Some("Unavailable folders reopened at Home".into()); }
+        if missing { self.notice = Some("A folder from last time isn’t there, so its tab opened elsewhere".into()); }
     }
     /// The app's first window at `path`, not yet reading.
     pub fn main(path: PathBuf, prefs: &Saved, wake: &Waker) -> Window {
@@ -126,10 +132,35 @@ impl Window {
         matches!(self.overlay, Overlay::Settings { .. })
     }
 
-    /// The Settings page covers the Preview Panel, whose QuickLook view would draw over it.
+    /// What covers the Preview Panel hides it: its QuickLook view would draw over that.
     pub fn preview_drawn(&self) -> bool {
-        self.preview_shown && matches!(self.overlay, Overlay::None | Overlay::GoTo(_))
+        self.preview_shown
+            && !matches!(
+                self.overlay,
+                Overlay::Settings { .. } | Overlay::QuickLook(_) | Overlay::Batch(_)
+            )
     }
+}
+
+/// Which of `paths` are folders that answer soon. A server that went away can hold a question
+/// for minutes, and the app has to open without it.
+fn folders_there(paths: Vec<PathBuf>) -> HashSet<PathBuf> {
+    const PATIENCE: Duration = Duration::from_millis(400);
+    let (tx, answers) = mpsc::channel();
+    for path in paths.into_iter().filter(|p| p.is_absolute()).collect::<HashSet<_>>() {
+        let tx = tx.clone();
+        std::thread::spawn(move || tx.send((path.is_dir(), path)));
+    }
+    drop(tx);
+    let deadline = Instant::now() + PATIENCE;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut there = HashSet::new();
+    while let Ok((is_dir, path)) = answers.recv_timeout(left()) {
+        if is_dir {
+            there.insert(path);
+        }
+    }
+    there
 }
 
 /// Something asked of the app that the frontmost window does, whichever window's turn it is:
@@ -344,7 +375,6 @@ mod tests {
     use rune::{Key, KeyEvent, Mods, Runtime};
     use std::fs;
     use std::path::Path;
-    use std::time::{Duration, Instant};
 
     const CMD: Mods = Mods {
         cmd: true,
