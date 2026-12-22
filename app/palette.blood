@@ -1,0 +1,131 @@
+/// The command palette: every action with its shortcut, filtered by a fuzzy query.
+namespace app.palette
+
+const PREFIX_BONUS: i32 = 20
+const WORD_BONUS: i32 = 10
+const CONSECUTIVE_BONUS: i32 = 6
+const MAX_GAP_PENALTY: u64 = 6
+
+priv fn ascii_lower(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+}
+
+priv fn word_start(t: Vec<u32>, i: u64) -> bool {
+    if i == 0u64 { return true }
+    let prev = std.text.Char(t[i - 1u64])
+    let cur = std.text.Char(t[i])
+    // A word starts after a non-alphanumeric char or at a lowercase-to-uppercase step.
+    if !std.text.is_alphanumeric(prev) { return true }
+    let cur_upper = std.text.upper_char(cur) == cur && std.text.lower_char(cur) != cur
+    let prev_lower = std.text.lower_char(prev) == prev && std.text.upper_char(prev) != prev
+    cur_upper && prev_lower
+}
+
+/// How well `query` fuzzy-matches `text`: `.None` unless every query char appears in `text`
+/// in order (case-insensitive); higher is better (contiguous runs, word starts, prefix).
+pub fn score(query: str, text: str) -> Option<i32> {
+    let q: Vec<u32> = []
+    for c in std.text.lower(query).chars() { let n: u32 = c; q.push(n) }
+    let t: Vec<u32> = []
+    for c in text.chars() { let n: u32 = c; t.push(n) }
+    if q.is_empty() { return .Some(0) }
+    let q0 = q[0]
+    let best: Option<i32> = .None
+    for start in 0..t.len() {
+        if ascii_lower(t[start]) != q0 { continue }
+        let total: i32 = 1
+        if start == 0u64 {
+            total += PREFIX_BONUS
+        } else if word_start(t, start) {
+            total += WORD_BONUS
+        }
+        let prev = start
+        let matched = true
+        let qi: u64 = 1
+        while qi < q.len() {
+            let qc = q[qi]
+            let found: Option<u64> = .None
+            let j = prev + 1u64
+            while j < t.len() {
+                if ascii_lower(t[j]) == qc {
+                    found = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if found is .Some(i) {
+                total += 1
+                if word_start(t, i) { total += WORD_BONUS }
+                if i == prev + 1u64 {
+                    total += CONSECUTIVE_BONUS
+                } else {
+                    let gap = i - prev - 1u64
+                    let cap = if gap > MAX_GAP_PENALTY { MAX_GAP_PENALTY } else { gap }
+                    total -= cap.to_i32()
+                }
+                prev = i
+                qi += 1u64
+            } else {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            match best {
+                .None => { best = .Some(total) }
+                .Some(score_so_far) => { if total > score_so_far { best = .Some(total) } }
+            }
+        }
+    }
+    best
+}
+
+/// Actions matching `query` by title, best first; every action in `ALL` order when the
+/// query is blank. Ties keep `ALL` order.
+pub fn matches(query: str) -> Vec<app.actions.Action> {
+    let out: Vec<app.actions.Action> = []
+    if query.trim().is_empty() {
+        for a in app.actions.ALL { out.push(a) }
+        return out
+    }
+    let scored: Vec<(app.actions.Action, i32)> = []
+    for a in app.actions.ALL {
+        if score(query, app.actions.title(a)) is .Some(s) {
+            scored.push((a, s))
+        }
+    }
+    scored.sort_by { a, b => std.Ord.cmp(b.1, a.1) }
+    for (a, _s) in scored { out.push(a) }
+    out
+}
+
+test "score rejects non subsequences and accepts empty" {
+    assert score("", "Back") is .Some(0)
+    assert score("xyz", "Back") is .None
+    assert score("kb", "Back") is .None
+    assert score("baack", "Back") is .None
+    assert score("bk", "Back").is_some()
+}
+
+test "score prefers prefix and word starts" {
+    assert (score("back", "Back") ?? 0) > (score("back", "Go Back") ?? 0)
+    assert (score("gtf", "Go to Folder…") ?? 0) > (score("gtf", "Against the flow") ?? 0)
+    assert (score("hid", "Show or Hide Hidden Files") ?? 0) > (score("hid", "Archived") ?? 0)
+}
+
+test "matches ranks expected top actions and blank lists all" {
+    let empty = matches("")
+    assert empty.len() == app.actions.ALL.len()
+    for i in 0..app.actions.ALL.len() { assert empty[i] == app.actions.ALL[i] }
+    let blank = matches("   ")
+    assert blank.len() == app.actions.ALL.len()
+    for i in 0..app.actions.ALL.len() { assert blank[i] == app.actions.ALL[i] }
+    let gtf = matches("gtf")
+    assert gtf.len() > 0u64 && gtf[0] == app.actions.Action.GoToFolder
+    let hid = matches("hid")
+    assert hid.len() > 0u64 && hid[0] == app.actions.Action.ToggleHidden
+    let back = matches("back")
+    assert back.len() > 0u64 && back[0] == app.actions.Action.Back
+    let enc = matches("enclosing")
+    assert enc.len() > 0u64 && enc[0] == app.actions.Action.EnclosingFolder
+}

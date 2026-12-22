@@ -1,0 +1,525 @@
+/// Every command the app has, in one table: its title, menu, shortcuts and what it does.
+/// Plain list keys (arrows, Home/End, type-to-select) are not actions.
+namespace app.actions
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Settings
+    CommandPalette
+    Open
+    QuickLook
+    NewWindow
+    NewFolder
+    SearchNames
+    SearchContents
+    ShowInFolder
+    Rename
+    Duplicate
+    Compress
+    Extract
+    MoveToTrash
+    DeleteOutright
+    Undo
+    Redo
+    Cut
+    Copy
+    Paste
+    MoveHere
+    SelectAll
+    CopyPath
+    StopOperations
+    ToggleHidden
+    SortByName
+    SortByKind
+    SortBySize
+    SortByModified
+    Back
+    Forward
+    EnclosingFolder
+    Computer
+    Home
+    Desktop
+    Documents
+    Downloads
+    Applications
+    Utilities
+    GoToFolder
+    SteerDialog
+    NewTab
+    CloseTab
+    NextTab
+    PreviousTab
+    /// Tab 1…8 (Ctrl/⌘ 1…8); `Tab(9)` is the last Tab (Ctrl/⌘ 9).
+    Tab(u8)
+    ToggleSplit
+    FocusLeftPane
+    FocusRightPane
+    TogglePreview
+}
+
+priv const TAB_TITLES: [str; 9] = [
+    "Show Tab 1",
+    "Show Tab 2",
+    "Show Tab 3",
+    "Show Tab 4",
+    "Show Tab 5",
+    "Show Tab 6",
+    "Show Tab 7",
+    "Show Tab 8",
+    "Show Last Tab",
+]
+
+/// Every action in menu and palette order.
+pub const ALL: [app.actions.Action; 58] = [
+    .Settings,
+    .CommandPalette,
+    .Open,
+    .QuickLook,
+    .NewWindow,
+    .NewFolder,
+    .SearchNames,
+    .SearchContents,
+    .ShowInFolder,
+    .Rename,
+    .Duplicate,
+    .Compress,
+    .Extract,
+    .MoveToTrash,
+    .DeleteOutright,
+    .StopOperations,
+    .Undo,
+    .Redo,
+    .Cut,
+    .Copy,
+    .Paste,
+    .MoveHere,
+    .SelectAll,
+    .CopyPath,
+    .ToggleHidden,
+    .SortByName,
+    .SortByKind,
+    .SortBySize,
+    .SortByModified,
+    .Back,
+    .Forward,
+    .EnclosingFolder,
+    .Computer,
+    .Home,
+    .Desktop,
+    .Documents,
+    .Downloads,
+    .Applications,
+    .Utilities,
+    .GoToFolder,
+    .SteerDialog,
+    .NewTab,
+    .CloseTab,
+    .NextTab,
+    .PreviousTab,
+    .Tab(1),
+    .Tab(2),
+    .Tab(3),
+    .Tab(4),
+    .Tab(5),
+    .Tab(6),
+    .Tab(7),
+    .Tab(8),
+    .Tab(9),
+    .ToggleSplit,
+    .FocusLeftPane,
+    .FocusRightPane,
+    .TogglePreview,
+]
+
+priv fn chord(key: app.keys.Key, cmd: bool, shift: bool, alt: bool, ctrl: bool) -> app.keys.Chord {
+    app.keys.Chord {
+        key: key
+        mods: app.keys.Mods { cmd: cmd, shift: shift, alt: alt, ctrl: ctrl }
+    }
+}
+
+priv fn plain(key: app.keys.Key) -> app.keys.Chord { chord(key, false, false, false, false) }
+priv fn key(key: app.keys.Key) -> app.keys.Chord { chord(key, true, false, false, false) }
+priv fn cmd(c: u32) -> app.keys.Chord { key(app.keys.Key.Char(c)) }
+priv fn shift_key(key: app.keys.Key) -> app.keys.Chord { chord(key, false, true, false, false) }
+priv fn shift_cmd(c: u32) -> app.keys.Chord { chord(app.keys.Key.Char(c), true, true, false, false) }
+priv fn alt_cmd(c: u32) -> app.keys.Chord { chord(app.keys.Key.Char(c), true, false, true, false) }
+priv fn alt_key(key: app.keys.Key) -> app.keys.Chord { chord(key, false, false, true, false) }
+priv fn ctrl_key(key: app.keys.Key) -> app.keys.Chord { chord(key, false, false, false, true) }
+priv fn ctrl_shift_key(key: app.keys.Key) -> app.keys.Chord { chord(key, false, true, false, true) }
+priv fn ctrl_alt_cmd(c: u32) -> app.keys.Chord { chord(app.keys.Key.Char(c), true, false, true, true) }
+priv fn final_key(key: app.keys.Key) -> app.keys.Chord { chord(key, true, false, true, false) }
+priv fn final_char(c: u32) -> app.keys.Chord { chord(app.keys.Key.Char(c), true, false, true, false) }
+
+/// The tab's title.
+pub fn title(a: app.actions.Action) -> str {
+    match a {
+        .Settings => "Settings…"
+        .QuickLook => "Quick Look"
+        .CommandPalette => "Command Palette…"
+        .Open => "Open"
+        .NewWindow => "New Window"
+        .NewFolder => "New Folder"
+        .SearchNames => "Search Names…"
+        .SearchContents => "Search Contents…"
+        .ShowInFolder => "Show in Enclosing Folder"
+        .Rename => "Rename"
+        .Duplicate => "Duplicate"
+        .Compress => "Compress"
+        .Extract => "Extract"
+        .MoveToTrash => "Move to Trash"
+        .DeleteOutright => "Delete Immediately…"
+        .StopOperations => "Stop All Operations"
+        .Undo => "Undo"
+        .Redo => "Redo"
+        .Cut => "Cut"
+        .Copy => "Copy"
+        .Paste => "Paste"
+        .MoveHere => "Move Items Here"
+        .SelectAll => "Select All"
+        .CopyPath => "Copy Path"
+        .ToggleHidden => "Show or Hide Hidden Files"
+        .SortByName => "Sort by Name"
+        .SortByKind => "Sort by Kind"
+        .SortBySize => "Sort by Size"
+        .SortByModified => "Sort by Date Modified"
+        .Back => "Back"
+        .Forward => "Forward"
+        .EnclosingFolder => "Enclosing Folder"
+        .Computer => "Computer"
+        .Home => "Home"
+        .Desktop => "Desktop"
+        .Documents => "Documents"
+        .Downloads => "Downloads"
+        .Applications => "Applications"
+        .Utilities => "Utilities"
+        .GoToFolder => "Go to Folder…"
+        .SteerDialog => "Send Folder to Open or Save Window"
+        .NewTab => "New Tab"
+        .CloseTab => "Close Tab"
+        .NextTab => "Show Next Tab"
+        .PreviousTab => "Show Previous Tab"
+        .Tab(n) => {
+            let idx = if n >= 1u8 && n <= 9u8 { n.to_u64() - 1u64 } else { 0u64 }
+            TAB_TITLES[idx].clone()
+        }
+        .ToggleSplit => "Split or Unsplit Tab"
+        .FocusLeftPane => "Focus Left Pane"
+        .FocusRightPane => "Focus Right Pane"
+        .TogglePreview => "Show or Hide Preview"
+    }
+}
+
+/// The menu-bar menu it sits in: "File", "Edit", "View", "Go", "Window", or "" for the app
+/// menu.
+pub fn menu(a: app.actions.Action) -> str {
+    match a {
+        .Settings => ""
+        .CommandPalette => "View"
+        .Open | .QuickLook | .NewWindow | .NewFolder | .SearchNames | .SearchContents
+            | .ShowInFolder | .Rename | .Duplicate | .Compress | .Extract | .MoveToTrash
+            | .DeleteOutright | .StopOperations | .NewTab | .CloseTab => "File"
+        .Undo | .Redo | .Cut | .Copy | .Paste | .MoveHere | .SelectAll | .CopyPath => "Edit"
+        .ToggleHidden | .SortByName | .SortByKind | .SortBySize | .SortByModified
+            | .ToggleSplit | .FocusLeftPane | .FocusRightPane | .TogglePreview => "View"
+        .Back | .Forward | .EnclosingFolder | .Computer | .Home | .Desktop | .Documents
+            | .Downloads | .Applications | .Utilities | .GoToFolder | .SteerDialog => "Go"
+        .NextTab | .PreviousTab | .Tab(_) => "Window"
+    }
+}
+
+/// Its built-in shortcuts; the first is the one menus and the palette show. Empty: none.
+pub fn keys(a: app.actions.Action) -> Vec<app.keys.Chord> {
+    if std.os.macos() { mac_keys(a) } else { linux_keys(a) }
+}
+
+priv fn mac_keys(a: app.actions.Action) -> Vec<app.keys.Chord> {
+    match a {
+        .Settings => [cmd(',')]
+        .QuickLook => [plain(app.keys.Key.Char(' '))]
+        .CommandPalette => [cmd('k')]
+        .Open => [shift_key(.Enter), key(.Down), cmd('o')]
+        .NewWindow => [cmd('n')]
+        .NewFolder => [shift_cmd('n')]
+        .SearchNames => [cmd('f')]
+        .SearchContents => [shift_cmd('f')]
+        .ShowInFolder => [cmd('r')]
+        .Rename => [plain(.Enter)]
+        .Duplicate => [cmd('d')]
+        .Compress => []
+        .Extract => []
+        .MoveToTrash => [plain(.Backspace)]
+        .DeleteOutright => [key(.Backspace)]
+        .StopOperations => [cmd('.')]
+        .Undo => [cmd('z')]
+        .Redo => [shift_cmd('z')]
+        .Cut => [cmd('x')]
+        .Copy => [cmd('c')]
+        .Paste => [cmd('v')]
+        .MoveHere => [alt_cmd('v')]
+        .SelectAll => [cmd('a')]
+        .CopyPath => [alt_cmd('c')]
+        .ToggleHidden => [shift_cmd('.')]
+        .SortByName => [ctrl_alt_cmd('1')]
+        .SortByKind => [ctrl_alt_cmd('2')]
+        .SortBySize => [ctrl_alt_cmd('6')]
+        .SortByModified => [ctrl_alt_cmd('5')]
+        .Back => [cmd('['), key(.Left)]
+        .Forward => [cmd(']'), key(.Right)]
+        .EnclosingFolder => [key(.Up)]
+        .Computer => [shift_cmd('c')]
+        .Home => [shift_cmd('h')]
+        .Desktop => [shift_cmd('d')]
+        .Documents => [shift_cmd('o')]
+        .Downloads => [alt_cmd('l')]
+        .Applications => [shift_cmd('a')]
+        .Utilities => [shift_cmd('u')]
+        .GoToFolder => [shift_cmd('g')]
+        .SteerDialog => [alt_cmd('o')]
+        .NewTab => [cmd('t')]
+        .CloseTab => [cmd('w')]
+        .NextTab => [ctrl_key(.Tab), shift_cmd(']')]
+        .PreviousTab => [ctrl_shift_key(.Tab), shift_cmd('[')]
+        .Tab(n) => [cmd(48u32 + n.to_u32())]
+        .ToggleSplit => [cmd('\\')]
+        .FocusLeftPane => [final_key(.Left)]
+        .FocusRightPane => [final_key(.Right)]
+        .TogglePreview => [shift_cmd('p')]
+    }
+}
+
+priv fn linux_keys(a: app.actions.Action) -> Vec<app.keys.Chord> {
+    match a {
+        .Settings => [cmd(',')]
+        .QuickLook => [plain(app.keys.Key.Char(' '))]
+        .CommandPalette => [cmd('k')]
+        .Open => [plain(.Enter), shift_key(.Enter), key(.Down), cmd('o')]
+        .NewWindow => [cmd('n')]
+        .NewFolder => [shift_cmd('n')]
+        .SearchNames => [cmd('f')]
+        .SearchContents => [shift_cmd('f')]
+        .ShowInFolder => [cmd('r')]
+        .Rename => [plain(.Function(2))]
+        .Duplicate => [cmd('d')]
+        .Compress => []
+        .Extract => []
+        .MoveToTrash => [plain(.Delete)]
+        .DeleteOutright => [shift_key(.Delete)]
+        .StopOperations => [cmd('.')]
+        .Undo => [cmd('z')]
+        .Redo => [shift_cmd('z')]
+        .Cut => [cmd('x')]
+        .Copy => [cmd('c')]
+        .Paste => [cmd('v')]
+        .MoveHere => [alt_cmd('v')]
+        .SelectAll => [cmd('a')]
+        .CopyPath => [alt_cmd('c')]
+        .ToggleHidden => [shift_cmd('.')]
+        .SortByName => []
+        .SortByKind => []
+        .SortBySize => []
+        .SortByModified => []
+        .Back => [alt_key(.Left), cmd('['), key(.Left)]
+        .Forward => [alt_key(.Right), cmd(']'), key(.Right)]
+        .EnclosingFolder => [alt_key(.Up), key(.Up)]
+        .Computer => [shift_cmd('c')]
+        .Home => [shift_cmd('h')]
+        .Desktop => [shift_cmd('d')]
+        .Documents => [shift_cmd('o')]
+        .Downloads => [alt_cmd('l')]
+        .Applications => [shift_cmd('a')]
+        .Utilities => [shift_cmd('u')]
+        .GoToFolder => [shift_cmd('g')]
+        .SteerDialog => [alt_cmd('o')]
+        .NewTab => [cmd('t')]
+        .CloseTab => [cmd('w')]
+        .NextTab => [shift_cmd(']')]
+        .PreviousTab => [shift_cmd('[')]
+        .Tab(n) => [cmd(48u32 + n.to_u32())]
+        .ToggleSplit => [cmd('\\')]
+        .FocusLeftPane => [final_key(.Left)]
+        .FocusRightPane => [final_key(.Right)]
+        .TogglePreview => [shift_cmd('p')]
+    }
+}
+
+/// Whether it works on the Settings page, which hides what the others act on.
+pub fn in_settings(a: app.actions.Action) -> bool {
+    a is .Settings | .CommandPalette | .NewWindow | .CloseTab | .ToggleHidden | .TogglePreview
+}
+
+/// Whether it starts an operation on files.
+pub fn changes_files(a: app.actions.Action) -> bool {
+    a is .NewFolder | .Rename | .Duplicate | .Compress | .Extract | .MoveToTrash
+        | .DeleteOutright | .Undo | .Redo | .Cut | .Paste | .MoveHere
+}
+
+/// macOS puts these in the Edit menu itself; picking one sends its shortcut to the window,
+/// which runs the action there (or the text field's own, when one is focused).
+pub fn in_standard_menu(a: app.actions.Action) -> bool {
+    a is .Undo | .Redo | .Cut | .Copy | .Paste | .SelectAll
+}
+
+/// Whether Settings offers it. Text fields rely on the Edit menu's own, and Ctrl/⌘1…9 are a set.
+pub fn rebindable(a: app.actions.Action) -> bool {
+    !in_standard_menu(a) && !(a is .Tab(_))
+}
+
+/// The action's stable identifier: its debug-style name, such as `Tab(3)`.
+pub fn id(a: app.actions.Action) -> str {
+    match a {
+        .Settings => "Settings"
+        .CommandPalette => "CommandPalette"
+        .Open => "Open"
+        .QuickLook => "QuickLook"
+        .NewWindow => "NewWindow"
+        .NewFolder => "NewFolder"
+        .SearchNames => "SearchNames"
+        .SearchContents => "SearchContents"
+        .ShowInFolder => "ShowInFolder"
+        .Rename => "Rename"
+        .Duplicate => "Duplicate"
+        .Compress => "Compress"
+        .Extract => "Extract"
+        .MoveToTrash => "MoveToTrash"
+        .DeleteOutright => "DeleteOutright"
+        .StopOperations => "StopOperations"
+        .Undo => "Undo"
+        .Redo => "Redo"
+        .Cut => "Cut"
+        .Copy => "Copy"
+        .Paste => "Paste"
+        .MoveHere => "MoveHere"
+        .SelectAll => "SelectAll"
+        .CopyPath => "CopyPath"
+        .ToggleHidden => "ToggleHidden"
+        .SortByName => "SortByName"
+        .SortByKind => "SortByKind"
+        .SortBySize => "SortBySize"
+        .SortByModified => "SortByModified"
+        .Back => "Back"
+        .Forward => "Forward"
+        .EnclosingFolder => "EnclosingFolder"
+        .Computer => "Computer"
+        .Home => "Home"
+        .Desktop => "Desktop"
+        .Documents => "Documents"
+        .Downloads => "Downloads"
+        .Applications => "Applications"
+        .Utilities => "Utilities"
+        .GoToFolder => "GoToFolder"
+        .SteerDialog => "SteerDialog"
+        .NewTab => "NewTab"
+        .CloseTab => "CloseTab"
+        .NextTab => "NextTab"
+        .PreviousTab => "PreviousTab"
+        .Tab(n) => "Tab(${n})"
+        .ToggleSplit => "ToggleSplit"
+        .FocusLeftPane => "FocusLeftPane"
+        .FocusRightPane => "FocusRightPane"
+        .TogglePreview => "TogglePreview"
+    }
+}
+
+/// The action whose built-in shortcut `press` is.
+pub fn for_key(press: app.keys.Press) -> Option<app.actions.Action> {
+    let shifted = press.mods.shift
+    if find_for_key(press, shifted) is .Some(a) { return .Some(a) }
+    find_for_key(press, !shifted)
+}
+
+priv fn find_for_key(press: app.keys.Press, shifted: bool) -> Option<app.actions.Action> {
+    for a in ALL {
+        for k in keys(a) {
+            if k.mods.shift == shifted && app.keys.Chord.matches(k, press) {
+                return .Some(a)
+            }
+        }
+    }
+    .None
+}
+
+test "shortcuts are unique and labels and round trips are valid" {
+    let seen: Vec<app.keys.Chord> = []
+    for a in ALL {
+        for k in keys(a) {
+            assert !seen.contains(k)
+            seen.push(k)
+            assert !app.keys.Chord.label(k).is_empty()
+            let saved = app.keys.Chord.save(k)
+            let parsed = app.keys.Chord.parse(saved) catch { app.Fault { .. } => {
+                assert false
+                app.keys.Chord { key: app.keys.Key.Enter, mods: app.keys.Mods {} }
+            } }
+            assert parsed == k
+        }
+    }
+    if std.os.macos() {
+        assert app.keys.Chord.label(keys(.CommandPalette)[0]) == "⌘K"
+        assert app.keys.Chord.label(keys(.ToggleHidden)[0]) == "⇧⌘."
+        assert app.keys.Chord.label(keys(.SortByName)[0]) == "⌃⌥⌘1"
+        assert app.keys.Chord.label(keys(.EnclosingFolder)[0]) == "⌘↑"
+        assert app.keys.Chord.label(keys(.Back)[0]) == "⌘["
+    } else {
+        assert app.keys.Chord.label(keys(.CommandPalette)[0]) == "Ctrl+K"
+        assert app.keys.Chord.label(keys(.ToggleHidden)[0]) == "Ctrl+Shift+."
+        assert keys(.SortByName).is_empty()
+        assert app.keys.Chord.label(keys(.EnclosingFolder)[0]) == "Alt+↑"
+        assert app.keys.Chord.label(keys(.Back)[0]) == "Alt+←"
+        assert app.keys.Chord.label(keys(.Rename)[0]) == "F2"
+        assert app.keys.Chord.label(keys(.MoveToTrash)[0]) == "Delete"
+        assert app.keys.Chord.label(keys(.DeleteOutright)[0]) == "Shift+Delete"
+    }
+}
+
+test "toggle hidden matches both encodings and requires shift" {
+    let k = keys(.ToggleHidden)[0]
+    let with_shift = app.keys.Mods { cmd: true, shift: true }
+    assert app.keys.Chord.matches(k, app.keys.Press { key: .Char('.'), mods: with_shift })
+    assert app.keys.Chord.matches(k, app.keys.Press { key: .Char('>'), mods: with_shift })
+    let cmd_only = app.keys.Mods { cmd: true }
+    assert !app.keys.Chord.matches(k, app.keys.Press { key: .Char('.'), mods: cmd_only })
+    assert !app.keys.Chord.matches(k, app.keys.Press { key: .Char('>'), mods: cmd_only })
+
+    if std.os.macos() {
+        let sort = keys(.SortByName)[0]
+        let chord = app.keys.Mods { ctrl: true, alt: true, cmd: true }
+        assert app.keys.Chord.matches(sort, app.keys.Press { key: .Char('1'), mods: chord })
+    }
+    assert for_key(app.keys.Press { key: .Char('>'), mods: with_shift }) == .Some(.ToggleHidden)
+}
+
+test "action ids are the settings names" {
+    assert id(.Tab(3)) == "Tab(3)"
+    assert id(.Settings) == "Settings"
+    assert id(.TogglePreview) == "TogglePreview"
+    let seen: Vec<str> = []
+    for a in ALL {
+        let name = id(a)
+        assert !seen.contains(name)
+        seen.push(name)
+    }
+}
+
+test "platform key table maps to the expected actions" {
+    let none = app.keys.Mods {}
+    let cmd = app.keys.Mods { cmd: true }
+    if std.os.macos() {
+        assert for_key(app.keys.Press { key: .Enter, mods: none }) == .Some(.Rename)
+        assert for_key(app.keys.Press { key: .Backspace, mods: none }) == .Some(.MoveToTrash)
+        assert for_key(app.keys.Press { key: .Backspace, mods: cmd }) == .Some(.DeleteOutright)
+        assert for_key(app.keys.Press { key: .Function(2), mods: none }) == .None
+    } else {
+        let alt = app.keys.Mods { alt: true }
+        let shift = app.keys.Mods { shift: true }
+        assert for_key(app.keys.Press { key: .Enter, mods: none }) == .Some(.Open)
+        assert for_key(app.keys.Press { key: .Function(2), mods: none }) == .Some(.Rename)
+        assert for_key(app.keys.Press { key: .Delete, mods: none }) == .Some(.MoveToTrash)
+        assert for_key(app.keys.Press { key: .Delete, mods: shift }) == .Some(.DeleteOutright)
+        assert for_key(app.keys.Press { key: .Left, mods: alt }) == .Some(.Back)
+        assert for_key(app.keys.Press { key: .Right, mods: alt }) == .Some(.Forward)
+        assert for_key(app.keys.Press { key: .Up, mods: alt }) == .Some(.EnclosingFolder)
+        assert for_key(app.keys.Press { key: .Tab, mods: cmd }) == .None
+        assert keys(.SortByName).is_empty()
+    }
+}

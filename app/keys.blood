@@ -36,3 +36,301 @@ pub struct Chord {
     pub key: app.keys.Key
     pub mods: app.keys.Mods = Mods {}
 }
+
+priv fn ascii_lower_scalar(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn ascii_upper_scalar(c: u32) -> u32 {
+    if c >= 'a' && c <= 'z' { c - 32 } else { c }
+}
+
+priv fn mods_bits(m: app.keys.Mods) -> u8 {
+    (if m.cmd { 1u8 } else { 0u8 }) | (if m.ctrl { 2u8 } else { 0u8 })
+        | (if m.alt { 4u8 } else { 0u8 }) | (if m.shift { 8u8 } else { 0u8 })
+}
+
+priv fn key_lower(k: app.keys.Key) -> app.keys.Key {
+    match k {
+        .Char(c) => .Char(ascii_lower_scalar(c))
+        _ => k
+    }
+}
+
+priv fn capital_keycap(c: u32) -> str {
+    let s = std.text.from_scalar(c)
+    if c < 128u32 { return std.text.from_scalar(ascii_upper_scalar(c)) }
+    let u = std.text.upper(s)
+    if std.text.char_count(u) == 1 && std.text.lower(u) == s { u } else { s }
+}
+
+priv fn key_label(k: app.keys.Key, mac: bool) -> str {
+    match k {
+        .Char(c) => {
+            if c == ' ' { "Space" } else { capital_keycap(c) }
+        }
+        .Function(n) => "F${n}"
+        .Enter => if mac { "↩" } else { "Enter" }
+        .Tab => if mac { "⇥" } else { "Tab" }
+        .Escape => if mac { "⎋" } else { "Esc" }
+        .Backspace => if mac { "⌫" } else { "Backspace" }
+        .Delete => if mac { "⌦" } else { "Delete" }
+        .Home => if mac { "↖" } else { "Home" }
+        .End => if mac { "↘" } else { "End" }
+        .PageUp => if mac { "⇞" } else { "Page Up" }
+        .PageDown => if mac { "⇟" } else { "Page Down" }
+        .Left => "←"
+        .Right => "→"
+        .Up => "↑"
+        .Down => "↓"
+    }
+}
+
+/// How the chord reads here: "⇧⌘T" on macOS, "Ctrl+Shift+T" elsewhere.
+pub fn Chord.label(c: app.keys.Chord) -> str {
+    let mac = std.os.macos()
+    let out: str = ""
+    if mac {
+        if c.mods.ctrl { out.push("⌃") }
+        if c.mods.alt { out.push("⌥") }
+        if c.mods.shift { out.push("⇧") }
+        if c.mods.cmd { out.push("⌘") }
+    } else {
+        let first = true
+        if c.mods.cmd { out.push("Ctrl"); first = false }
+        if c.mods.alt {
+            if !first { out.push("+") }
+            out.push("Alt")
+            first = false
+        }
+        if c.mods.shift {
+            if !first { out.push("+") }
+            out.push("Shift")
+            first = false
+        }
+        if c.mods.ctrl {
+            if !first { out.push("+") }
+            out.push("Super")
+            first = false
+        }
+    }
+    if !mac && (c.mods.cmd || c.mods.alt || c.mods.shift || c.mods.ctrl) { out.push("+") }
+    out.push(key_label(c.key, mac))
+    out
+}
+
+priv fn key_save(k: app.keys.Key) -> str {
+    match k {
+        .Char(c) => {
+            if c == ' ' { "space" }
+            else if c == '+' { "plus" }
+            else if c == ',' { "comma" }
+            else { std.text.from_scalar(ascii_lower_scalar(c)) }
+        }
+        .Function(n) => "f${n}"
+        .Enter => "enter"
+        .Tab => "tab"
+        .Escape => "escape"
+        .Backspace => "backspace"
+        .Delete => "delete"
+        .Left => "left"
+        .Right => "right"
+        .Up => "up"
+        .Down => "down"
+        .Home => "home"
+        .End => "end"
+        .PageUp => "pageup"
+        .PageDown => "pagedown"
+    }
+}
+
+/// The canonical form `parse` reads back: modifiers then key ("mod+shift+t").
+pub fn Chord.save(c: app.keys.Chord) -> str {
+    let out: str = ""
+    if std.os.macos() {
+        if c.mods.cmd { out.push("mod+") }
+        if c.mods.ctrl { out.push("ctrl+") }
+        if c.mods.alt { out.push("alt+") }
+        if c.mods.shift { out.push("shift+") }
+    } else {
+        if c.mods.cmd { out.push("mod+") }
+        if c.mods.alt { out.push("alt+") }
+        if c.mods.shift { out.push("shift+") }
+        if c.mods.ctrl { out.push("super+") }
+    }
+    out.push(key_save(c.key))
+    out
+}
+
+priv fn modifier_kind(part: str) -> u8 {
+    match part {
+        "mod" | "primary" => 1u8
+        "ctrl" | "control" => 2u8
+        "alt" | "option" | "opt" => 4u8
+        "shift" => 8u8
+        "super" | "cmd" | "command" | "meta" | "win" | "logo" => 16u8
+        _ => 0u8
+    }
+}
+
+priv fn parse_key(part: str) -> Option<app.keys.Key> {
+    match part {
+        "enter" | "return" => .Some(.Enter)
+        "tab" => .Some(.Tab)
+        "escape" | "esc" => .Some(.Escape)
+        "backspace" => .Some(.Backspace)
+        "delete" | "del" => .Some(.Delete)
+        "left" | "arrowleft" => .Some(.Left)
+        "right" | "arrowright" => .Some(.Right)
+        "up" | "arrowup" => .Some(.Up)
+        "down" | "arrowdown" => .Some(.Down)
+        "home" => .Some(.Home)
+        "end" => .Some(.End)
+        "pageup" | "pgup" => .Some(.PageUp)
+        "pagedown" | "pgdn" => .Some(.PageDown)
+        "space" => .Some(.Char(' '))
+        "plus" => .Some(.Char('+'))
+        "minus" => .Some(.Char('-'))
+        "equal" => .Some(.Char('='))
+        "comma" => .Some(.Char(','))
+        "period" => .Some(.Char('.'))
+        "slash" => .Some(.Char('/'))
+        "semicolon" => .Some(.Char(';'))
+        "quote" => .Some(.Char('\''))
+        "bracketleft" => .Some(.Char('['))
+        "bracketright" => .Some(.Char(']'))
+        "backslash" => .Some(.Char('\\'))
+        "backquote" => .Some(.Char('`'))
+        _ => {
+            let n = part.len()
+            if n >= 2 && part.byte(0) == 'f' {
+                let d1 = part.byte(1)
+                if n == 2 && d1 >= '1' && d1 <= '9' {
+                    return .Some(.Function(d1 - '0'))
+                }
+                if n == 3 {
+                    let d2 = part.byte(2)
+                    if d1 >= '1' && d1 <= '2' && d2 >= '0' && d2 <= '9' {
+                        let v = (d1 - '0') * 10u8 + (d2 - '0')
+                        if v <= 24u8 { return .Some(.Function(v)) }
+                    }
+                }
+            }
+            if std.text.char_count(part) == 1 {
+                for c in part.chars() {
+                    return .Some(.Char(c))
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Parses a chord string ("mod+shift+t") into a chord.
+pub fn Chord.parse(s: str) -> app.keys.Chord fails { app.Fault } {
+    let invalid = app.Fault.other("invalid key chord: ${s}")
+    let trimmed_end = s.trim_end()
+    let plus = false
+    let rest: Option<str> = .None
+    if trimmed_end.ends_with("+") {
+        let before_last = trimmed_end[0..trimmed_end.len() - 1].trim_end()
+        if before_last.is_empty() {
+            plus = true
+        } else if before_last.ends_with("+") {
+            let before_two = before_last[0..before_last.len() - 1]
+            if !before_two.contains("+") && before_two.trim().is_empty() {
+                plus = true
+            } else {
+                plus = true
+                rest = .Some(before_two.clone())
+            }
+        } else {
+            rest = .Some(s.clone())
+        }
+    } else {
+        rest = .Some(s.clone())
+    }
+    let mods = app.keys.Mods {}
+    let seen = 0u8
+    let key: Option<app.keys.Key> = .None
+    if rest is .Some(parts) {
+        for raw in parts.split("+") {
+            let part = std.text.lower(raw.trim())
+            let kind = modifier_kind(part)
+            if kind != 0u8 {
+                if key is .Some(_) || (seen & kind) != 0u8 { fail invalid }
+                seen |= kind
+                if part == "mod" || part == "primary" {
+                    mods.cmd = true
+                } else if part == "ctrl" || part == "control" {
+                    if std.os.macos() { mods.ctrl = true } else { mods.cmd = true }
+                } else if part == "alt" || part == "option" || part == "opt" {
+                    mods.alt = true
+                } else if part == "shift" {
+                    mods.shift = true
+                } else {
+                    if std.os.macos() { mods.cmd = true } else { mods.ctrl = true }
+                }
+                continue
+            }
+            if key is .Some(_) || plus { fail invalid }
+            if part.is_empty() { fail invalid }
+            match parse_key(part) {
+                .Some(k) => { key = .Some(k) }
+                .None => fail invalid
+            }
+        }
+    }
+    let out_key = if plus { app.keys.Key.Char('+') } else {
+        match key {
+            .Some(k) => k,
+            .None => fail invalid
+        }
+    }
+    app.keys.Chord { key: out_key, mods: mods }
+}
+
+priv fn us_unshifted(c: u32) -> Option<u32> {
+    if c >= 128u32 { return .None }
+    let shifted = "~!@#$%^&*()_+{}|:\"<>?"
+    let plain = "`1234567890-=[]\\;',./"
+    let i: u64 = 0
+    while i < shifted.len() {
+        if shifted.byte(i).to_u32() == c {
+            return .Some(plain.byte(i).to_u32())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whether `press` is this chord: the same key and modifiers, no more and no fewer.
+/// A shifted punctuation character also matches the key that types it unshifted on a US layout.
+pub fn Chord.matches(c: app.keys.Chord, press: app.keys.Press) -> bool {
+    let want = mods_bits(c.mods)
+    let held = mods_bits(press.mods)
+    let wanted = key_lower(c.key)
+    match wanted {
+        .Char(target) => {
+            match press.key {
+                .Char(t) => {
+                    let typed = ascii_lower_scalar(t)
+                    if want == held {
+                        if typed == target { return true }
+                        if press.mods.shift && us_unshifted(typed) == .Some(target) { return true }
+                        return false
+                    }
+                    if !std.text.is_alphanumeric(std.text.Char(target)) && typed == target
+                        && (want | 8u8) == held && want != held {
+                        return true
+                    }
+                    false
+                }
+                _ => false
+            }
+        }
+        other => {
+            want == held && press.key == other
+        }
+    }
+}

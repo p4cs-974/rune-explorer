@@ -1,0 +1,330 @@
+/// The user's own shortcuts. One chosen in Settings takes the place of the action's built-in
+/// ones; every other action keeps the system's. Keys, the palette and the menu bar all ask here.
+namespace app.shortcuts
+
+/// What macOS or the desktop answers before the app does.
+priv const MAC_RESERVED: [str; 10] = [
+    "mod+q", "mod+h", "mod+m", "mod+alt+h", "mod+alt+m", "mod+shift+q", "mod+ctrl+q",
+    "mod+ctrl+f", "mod+space", "mod+tab",
+]
+
+/// The desktop shortcuts that are taken before the app sees them: Ctrl+Q quits, Ctrl+Space
+/// switches input methods, and F11, Alt+F4 and Alt+Tab belong to the window manager.
+priv const LINUX_RESERVED: [str; 5] = [
+    "mod+q", "mod+space", "f11", "alt+f4", "alt+tab",
+]
+
+/// The action a shortcut is being recorded for, and what the row says meanwhile.
+pub struct Recording {
+    pub action: app.actions.Action
+    pub message: str
+}
+
+/// The user's shortcuts: one chord per action that differs from its built-in ones.
+@derive(Default)
+pub struct Shortcuts {
+    entries: Vec<(app.actions.Action, app.keys.Chord)> = []
+}
+
+pub fn Shortcuts.new() -> Shortcuts { Shortcuts {} }
+
+pub fn Shortcuts.is_empty(s: Shortcuts) -> bool { s.entries.is_empty() }
+
+pub fn Shortcuts.len(s: Shortcuts) -> u64 { s.entries.len() }
+
+priv fn same(a: app.keys.Chord, b: app.keys.Chord) -> bool {
+    a.key == b.key && a.mods == b.mods
+}
+
+priv fn reserved_chords() -> Vec<app.keys.Chord> {
+    let out: Vec<app.keys.Chord> = []
+    if std.os.macos() {
+        for r in MAC_RESERVED {
+            if (try app.keys.Chord.parse(r)).ok() is .Some(c) { out.push(c) }
+        }
+    } else {
+        for r in LINUX_RESERVED {
+            if (try app.keys.Chord.parse(r)).ok() is .Some(c) { out.push(c) }
+        }
+    }
+    out
+}
+
+priv fn find_action(id: str) -> Option<app.actions.Action> {
+    for a in app.actions.ALL {
+        if app.actions.id(a) == id { return .Some(a) }
+    }
+    .None
+}
+
+/// Loads the saved `(action id, chord)` pairs, dropping what names no action, does not parse,
+/// is not rebindable, clashes with another shortcut, or lost its place to a default.
+pub fn Shortcuts.load(saved: Vec<(str, str)>) -> Shortcuts {
+    let keys = Shortcuts { entries: [] }
+    for (id, chord_text) in saved {
+        if find_action(id) is .Some(action) && app.actions.rebindable(action) {
+            if (try app.keys.Chord.parse(chord_text)).ok() is .Some(chord) {
+                keys.entries.push((action, chord))
+            }
+        }
+    }
+    // A file edited by hand, or a default a newer version gave away: the defaults win.
+    loop {
+        let bad: Option<u64> = .None
+        for i in 0..keys.entries.len() {
+            let action = keys.entries[i].0
+            let chord = keys.entries[i].1
+            let duplicate = for j in 0..i {
+                if keys.entries[j].0 == action { break true }
+            } else { false }
+            if duplicate || Shortcuts.refuse(keys, action, chord) is .Some(_) {
+                bad = .Some(i)
+                break
+            }
+        }
+        if bad is .Some(at) {
+            let kept: Vec<(app.actions.Action, app.keys.Chord)> = []
+            for j in 0..keys.entries.len() {
+                if j != at {
+                    let action = keys.entries[j].0
+                    let chord = keys.entries[j].1
+                    kept.push((action, chord))
+                }
+            }
+            keys.entries = kept
+        } else {
+            break
+        }
+    }
+    keys
+}
+
+/// The `(action id, chord)` pairs to store in the settings file.
+pub fn Shortcuts.saved(s: Shortcuts) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..s.entries.len() {
+        let action = s.entries[i].0
+        let chord = s.entries[i].1
+        out.push((app.actions.id(action), app.keys.Chord.save(chord)))
+    }
+    out
+}
+
+/// The chord this action was given in Settings, if any.
+pub fn Shortcuts.custom(s: Shortcuts, action: app.actions.Action) -> Option<app.keys.Chord> {
+    for i in 0..s.entries.len() {
+        if s.entries[i].0 == action { return .Some(s.entries[i].1) }
+    }
+    .None
+}
+
+/// What `action` answers to now; the first is the one menus and the palette show.
+pub fn Shortcuts.keys(s: Shortcuts, action: app.actions.Action) -> Vec<app.keys.Chord> {
+    let out: Vec<app.keys.Chord> = []
+    if Shortcuts.custom(s, action) is .Some(chord) {
+        out.push(chord)
+        return out
+    }
+    for k in app.actions.keys(action) { out.push(k) }
+    out
+}
+
+/// The action `press` runs now.
+pub fn Shortcuts.action(s: Shortcuts, press: app.keys.Press) -> Option<app.actions.Action> {
+    for i in 0..s.entries.len() {
+        if app.keys.Chord.matches(s.entries[i].1, press) { return .Some(s.entries[i].0) }
+    }
+    match app.actions.for_key(press) {
+        .Some(a) if Shortcuts.custom(s, a) is .None => .Some(a)
+        _ => .None
+    }
+}
+
+/// Why `action` can't have `chord`.
+pub fn Shortcuts.refuse(s: Shortcuts, action: app.actions.Action, chord: app.keys.Chord) -> Option<str> {
+    let function = chord.key is .Function(_)
+    if !chord.mods.cmd && !function {
+        if std.os.macos() {
+            return .Some("Use ⌘ with another key, or a function key.")
+        }
+        return .Some("Use Ctrl with another key, or a function key.")
+    }
+    for r in reserved_chords() {
+        if same(r, chord) {
+            let label = app.keys.Chord.label(chord)
+            if std.os.macos() {
+                return .Some("${label} belongs to macOS.")
+            }
+            return .Some("${label} belongs to the system.")
+        }
+    }
+    if Shortcuts.holder(s, action, chord) is .Some(other) {
+        return .Some("${app.keys.Chord.label(chord)} is used by ${app.actions.title(other)}.")
+    }
+    .None
+}
+
+/// The other action that answers to `chord` now.
+pub fn Shortcuts.holder(s: Shortcuts, action: app.actions.Action, chord: app.keys.Chord) -> Option<app.actions.Action> {
+    for a in app.actions.ALL {
+        if a == action { continue }
+        for k in Shortcuts.keys(s, a) {
+            if same(k, chord) { return .Some(a) }
+        }
+    }
+    .None
+}
+
+/// Gives `action` the chord, replacing its custom one if any.
+pub fn Shortcuts.assign(mut s: Shortcuts, action: app.actions.Action, chord: app.keys.Chord) -> () fails { app.Fault } {
+    if Shortcuts.refuse(s, action, chord) is .Some(why) { fail app.Fault.other(why) }
+    let kept: Vec<(app.actions.Action, app.keys.Chord)> = []
+    for i in 0..s.entries.len() {
+        if s.entries[i].0 != action {
+            let a = s.entries[i].0
+            let c = s.entries[i].1
+            kept.push((a, c))
+        }
+    }
+    s.entries = kept
+    let defaults = app.actions.keys(action)
+    let is_default = defaults.get_cloned(0) is .Some(first) && same(first, chord)
+    if !is_default { s.entries.push((action, chord)) }
+}
+
+/// Back to the built-in shortcuts, unless another action has been given one of them since.
+pub fn Shortcuts.reset(mut s: Shortcuts, action: app.actions.Action) -> () fails { app.Fault } {
+    for chord in app.actions.keys(action) {
+        if Shortcuts.holder(s, action, chord) is .Some(other) {
+            let key = app.keys.Chord.label(chord)
+            let title = app.actions.title(other)
+            fail app.Fault.other("${key} is used by ${title}. Change that one first.")
+        }
+    }
+    let kept: Vec<(app.actions.Action, app.keys.Chord)> = []
+    for i in 0..s.entries.len() {
+        if s.entries[i].0 != action {
+            let a = s.entries[i].0
+            let c = s.entries[i].1
+            kept.push((a, c))
+        }
+    }
+    s.entries = kept
+}
+
+priv fn cmd_chord(c: u32) -> app.keys.Chord {
+    app.keys.Chord { key: app.keys.Key.Char(c), mods: app.keys.Mods { cmd: true } }
+}
+
+priv fn plain_chord(c: u32) -> app.keys.Chord {
+    app.keys.Chord { key: app.keys.Key.Char(c), mods: app.keys.Mods {} }
+}
+
+priv fn press_cmd(c: u32) -> app.keys.Press {
+    app.keys.Press { key: app.keys.Key.Char(c), mods: app.keys.Mods { cmd: true } }
+}
+
+priv fn assign_ok(mut s: Shortcuts, action: app.actions.Action, chord: app.keys.Chord) {
+    let result = try app.shortcuts.Shortcuts.assign(mut s, action, chord)
+    assert result is .Ok(_)
+}
+
+priv fn assign_refused(mut s: Shortcuts, action: app.actions.Action, chord: app.keys.Chord) -> str {
+    let result = try app.shortcuts.Shortcuts.assign(mut s, action, chord)
+    match result {
+        .Ok(_) => ""
+        .Err(fault) => fault.message.clone()
+    }
+}
+
+priv fn reset_refused(mut s: Shortcuts, action: app.actions.Action) -> str {
+    let result = try app.shortcuts.Shortcuts.reset(mut s, action)
+    match result {
+        .Ok(_) => ""
+        .Err(fault) => fault.message.clone()
+    }
+}
+
+test "a recorded shortcut replaces the default until it is reset" {
+    let shortcuts = Shortcuts.new()
+    assign_ok(mut shortcuts, .NewTab, cmd_chord('j'))
+    assert Shortcuts.action(shortcuts, press_cmd('t')) == .None
+    assert Shortcuts.action(shortcuts, press_cmd('j')) == .Some(.NewTab)
+
+    let loaded = Shortcuts.load(Shortcuts.saved(shortcuts))
+    assert Shortcuts.saved(loaded) == Shortcuts.saved(shortcuts)
+    if std.os.macos() {
+        assert app.keys.Chord.label(Shortcuts.keys(loaded, .NewTab)[0]) == "⌘J"
+    } else {
+        assert app.keys.Chord.label(Shortcuts.keys(loaded, .NewTab)[0]) == "Ctrl+J"
+    }
+
+    let result = try app.shortcuts.Shortcuts.reset(mut shortcuts, .NewTab)
+    assert result is .Ok(_)
+    assert Shortcuts.action(shortcuts, press_cmd('t')) == .Some(.NewTab)
+    assert Shortcuts.load(Shortcuts.saved(shortcuts)).is_empty()
+}
+
+test "taken and reserved keys are refused with the reason" {
+    let shortcuts = Shortcuts.new()
+    let why = assign_refused(mut shortcuts, .NewTab, cmd_chord('d'))
+    if std.os.macos() {
+        assert why == "⌘D is used by Duplicate."
+    } else {
+        assert why == "Ctrl+D is used by Duplicate."
+    }
+    let why = assign_refused(mut shortcuts, .NewTab, cmd_chord('q'))
+    if std.os.macos() {
+        assert why.contains("macOS")
+    } else {
+        assert why.contains("system")
+        assert why.contains("Ctrl+Q")
+    }
+    let why = assign_refused(mut shortcuts, .NewTab, plain_chord('j'))
+    if std.os.macos() {
+        assert why.contains("⌘")
+    } else {
+        assert why.contains("Ctrl")
+    }
+    // The Edit menu's own.
+    assert assign_refused(mut shortcuts, .NewTab, cmd_chord('v')).contains("Paste")
+
+    // A freed default can be given away, and then can't be taken back by a reset.
+    let swap = app.keys.Chord {
+        key: app.keys.Key.Char('j')
+        mods: app.keys.Mods { cmd: true, shift: true }
+    }
+    assign_ok(mut shortcuts, .Duplicate, swap)
+    assign_ok(mut shortcuts, .NewTab, cmd_chord('d'))
+    let why = reset_refused(mut shortcuts, .Duplicate)
+    if std.os.macos() {
+        assert why == "⌘D is used by New Tab. Change that one first."
+    } else {
+        assert why == "Ctrl+D is used by New Tab. Change that one first."
+    }
+    assert Shortcuts.load(Shortcuts.saved(shortcuts)).len() == 2
+}
+
+test "saved shortcuts that clash or make no sense are dropped" {
+    let saved: Vec<(str, str)> = [
+        ("NewTab", "mod+j"),
+        ("Duplicate", "mod+j"),
+        ("NewFolder", "mod+w"),
+        ("Paste", "mod+b"),
+        ("Open", "x"),
+        ("Nothing", "mod+e"),
+        ("Rename", "not keys"),
+    ]
+    let keys = Shortcuts.load(saved)
+    assert keys.len() == 1
+}
+
+test "a key menus cannot show still works and the app opens again" {
+    let shortcuts = Shortcuts.new()
+    let key = app.keys.Chord { key: app.keys.Key.Char(231u32), mods: app.keys.Mods { cmd: true } }
+    assign_ok(mut shortcuts, .NewTab, key)
+    let loaded = Shortcuts.load(Shortcuts.saved(shortcuts))
+    assert app.keys.Chord.save(Shortcuts.keys(loaded, .NewTab)[0]) == "mod+ç"
+    let press = app.keys.Press { key: app.keys.Key.Char(231u32), mods: app.keys.Mods { cmd: true } }
+    assert Shortcuts.action(loaded, press) == .Some(.NewTab)
+}
