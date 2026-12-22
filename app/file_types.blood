@@ -8,9 +8,26 @@ pub struct FileType { pub row: u16 = 0 }
 /// The type of an item named `name`: folders and symlinks to folders are folders, files and
 /// symlinks to files map by name.
 pub fn classify(name: str, kind: app.reader.Kind) -> FileType {
-    let _ = name.len() + (if kind.is_folder() { 1u64 } else { 0 })
+    if kind.is_folder() { return FileType { row: 1 } }
+    if kind is .Other { return FileType { row: 2 } }
+    let lower: str = std.text.ascii_lower_str(name)
+    if lower == "package.json" { return FileType { row: 3 } }
+    if lower.ends_with(".pdf") { return FileType { row: 4 } }
+    if lower.ends_with(".txt") { return FileType { row: 5 } }
+    if lower.ends_with(".rs") { return FileType { row: 6 } }
     FileType {}
 }
 
 /// The Kind column's text.
-pub fn FileType.kind_text(t: FileType) -> str { let _ = t; "Document" }
+pub fn FileType.kind_text(t: FileType) -> str {
+    match t.row {
+        0u16 => "Document",
+        1u16 => "Folder",
+        2u16 => "Item",
+        3u16 => "npm Package",
+        4u16 => "PDF Document",
+        5u16 => "Plain Text",
+        6u16 => "Rust",
+        _ => "Document",
+    }
+}

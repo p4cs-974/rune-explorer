@@ -1,0 +1,119 @@
+/// Back/forward stacks of visited places: folders, and searches of them that were left with
+/// results on screen, so going back brings the results back.
+namespace app.history
+
+/// A search as it was left.
+pub struct PastSearch {
+    pub text: str
+    pub what: app.search.What
+    /// Names of the selected results.
+    pub selected: Vec<str>
+}
+
+priv struct Place {
+    path: str
+    search: Option<PastSearch>
+}
+
+pub struct History {
+    priv back: Vec<Place>
+    priv current: Place
+    priv forward: Vec<Place>
+}
+
+pub fn History.new(start: str) -> History {
+    History {
+        back: Vec.new<Place>()
+        current: Place { path: start.clone(), search: .None }
+        forward: Vec.new<Place>()
+    }
+}
+
+pub fn History.current(h: History) -> str { h.current.path.clone() }
+
+/// Records the search the current place is left with.
+pub fn History.keep_search(mut h: History, move search: Option<PastSearch>) {
+    h.current.search = move search
+}
+
+/// The search the current place was left with, to run again.
+pub fn History.take_search(mut h: History) -> Option<PastSearch> {
+    std.mem.replace(mut h.current.search, .None)
+}
+
+pub fn History.go(mut h: History, to: str) {
+    if to == h.current.path {
+        h.current.search = .None
+        return
+    }
+    let next: Place = Place { path: to.clone(), search: .None }
+    let prev: Place = move h.current
+    h.current = move next
+    h.back.push(move prev)
+    h.forward.clear()
+}
+
+pub fn History.back(mut h: History) -> bool {
+    if h.back.len() == 0u64 { return false }
+    let prev: Place = h.back.pop() ?? Place { path: "", search: .None }
+    let cur: Place = move h.current
+    h.current = move prev
+    h.forward.push(move cur)
+    true
+}
+
+pub fn History.forward(mut h: History) -> bool {
+    if h.forward.len() == 0u64 { return false }
+    let next: Place = h.forward.pop() ?? Place { path: "", search: .None }
+    let cur: Place = move h.current
+    h.current = move next
+    h.back.push(move cur)
+    true
+}
+
+pub fn History.can_back(h: History) -> bool { h.back.len() > 0u64 }
+
+pub fn History.can_forward(h: History) -> bool { h.forward.len() > 0u64 }
+
+test "go_back_forward_and_forward_cleared_on_go" {
+    let h = History.new("/a")
+    assert h.current() == "/a"
+    assert !h.can_back()
+    assert !h.can_forward()
+    assert !h.back()
+    assert !h.forward()
+    assert h.current() == "/a"
+
+    h.go("/b")
+    h.go("/c")
+    assert h.current() == "/c"
+    assert h.can_back()
+    assert !h.can_forward()
+
+    // Going to the current path is a no-op.
+    h.go("/c")
+    assert h.current() == "/c"
+    assert h.back()
+    assert h.current() == "/b"
+    assert h.can_back() && h.can_forward()
+
+    assert h.back()
+    assert h.current() == "/a"
+    assert !h.can_back()
+    assert h.can_forward()
+    assert !h.back()
+    assert h.current() == "/a"
+
+    assert h.forward()
+    assert h.current() == "/b"
+    assert h.can_back() && h.can_forward()
+
+    // A new go clears the forward stack.
+    h.go("/d")
+    assert h.current() == "/d"
+    assert !h.can_forward()
+    assert !h.forward()
+    assert h.back()
+    assert h.current() == "/b"
+    assert h.can_forward()
+}
