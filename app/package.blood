@@ -2,8 +2,8 @@ Package {
     name: "app"
     version: "0.5.0"
     entry: "app.main"
-    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler]
-    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler, .Net, .Tty]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler, .Net, .Tty]
     ffi: Ffi { symbols: [
         "blood_ui_*", "rex_*"
         // POSIX

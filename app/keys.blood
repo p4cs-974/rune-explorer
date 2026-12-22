@@ -9,6 +9,8 @@ pub struct Mods {
     pub alt: bool = false
     /// Ctrl on macOS; Super elsewhere.
     pub ctrl: bool = false
+    /// The Super key where it is distinct from `ctrl` (chord `super`).
+    pub super: bool = false
 }
 
 pub fn Mods.none(m: Mods) -> bool { m == Mods {} }
@@ -35,4 +37,641 @@ pub struct Press {
 pub struct Chord {
     pub key: app.keys.Key
     pub mods: app.keys.Mods = Mods {}
+}
+
+priv const B_PRIMARY: u8 = 1u8
+priv const B_CTRL: u8 = 2u8
+priv const B_ALT: u8 = 4u8
+priv const B_SHIFT: u8 = 8u8
+priv const B_SUPER: u8 = 16u8
+
+priv fn is_mac() -> bool { std.os.target() is .MacOs }
+
+priv fn is_scalar(cp: u32) -> bool {
+    cp < 0x110000u32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
+}
+
+/// One-scalar lower case, keeping the scalar when full casing would expand it.
+priv fn lower_scalar(cp: u32) -> u32 {
+    if cp < 128u32 { return std.text.ascii_lower(cp.to_u8()).to_u32() }
+    // U+0130 lowercases to two scalars in full casing, so Rune keeps it unchanged.
+    if cp == 0x130u32 { return cp }
+    let c: std.text.Char = std.text.Char(cp)
+    let lower: u32 = std.text.lower_char(c)
+    lower
+}
+
+priv fn upper_scalar(cp: u32) -> u32 {
+    if cp < 128u32 { return std.text.ascii_upper(cp.to_u8()).to_u32() }
+    let c: std.text.Char = std.text.Char(cp)
+    let upper: u32 = std.text.upper_char(c)
+    upper
+}
+
+/// Capitalizes a single character for a keycap, leaving characters whose uppercase is not one
+/// reversible scalar untouched.
+priv fn cap_scalar(cp: u32) -> u32 {
+    if cp < 128u32 { return upper_scalar(cp) }
+    let upper: u32 = upper_scalar(cp)
+    let lower: u32 = lower_scalar(upper)
+    if lower == cp { upper } else { cp }
+}
+
+priv fn clamp_function(n: u8) -> u8 {
+    if n < 1u8 { 1u8 } else if n > 24u8 { 24u8 } else { n }
+}
+
+/// A key and its modifiers in the canonical form a chord stores them.
+priv fn normalize_chord(c: Chord) -> Chord {
+    let mods: Mods = c.mods
+    let shift: bool = mods.shift
+    let key: Key = match c.key {
+        .Char(cp) => {
+            if cp == 123u32 {
+                shift = true
+                .Char(91u32)
+            } else if cp == 125u32 {
+                shift = true
+                .Char(93u32)
+            } else if cp == 9u32 {
+                .Tab
+            } else if cp == 10u32 || cp == 13u32 {
+                .Enter
+            } else if cp == 27u32 {
+                .Escape
+            } else if cp == 8u32 {
+                .Backspace
+            } else if cp == 127u32 {
+                .Delete
+            } else {
+                .Char(lower_scalar(cp))
+            }
+        }
+        .Function(n) => .Function(clamp_function(n)),
+        other => other,
+    }
+    Chord {
+        key: key
+        mods: Mods { cmd: mods.cmd, shift: shift, alt: mods.alt, ctrl: mods.ctrl, super: mods.super }
+    }
+}
+
+priv fn canonical_key(key: Key) -> Key {
+    match key {
+        .Char(cp) => {
+            if cp == 123u32 || cp == 125u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 27u32
+                || cp == 8u32 || cp == 127u32 {
+                normalize_chord(Chord { key: key, mods: Mods {} }).key
+            } else {
+                .Char(lower_scalar(cp))
+            }
+        }
+        .Function(n) => .Function(clamp_function(n)),
+        other => other,
+    }
+}
+
+priv fn chord_bits(c: Chord) -> u8 {
+    let bits: u8 = 0u8
+    if c.mods.cmd { bits |= B_PRIMARY }
+    if c.mods.ctrl { bits |= B_CTRL }
+    if c.mods.alt { bits |= B_ALT }
+    if c.mods.shift { bits |= B_SHIFT }
+    if c.mods.super { bits |= B_SUPER }
+    bits
+}
+
+priv fn mods_from_bits(bits: u8) -> Mods {
+    Mods {
+        cmd: (bits & B_PRIMARY) != 0u8
+        ctrl: (bits & B_CTRL) != 0u8
+        alt: (bits & B_ALT) != 0u8
+        shift: (bits & B_SHIFT) != 0u8
+        super: (bits & B_SUPER) != 0u8
+    }
+}
+
+/// Modifier bits with the key that is the same as the primary one on `mac` folded into it.
+priv fn fold_bits(bits: u8, mac: bool) -> u8 {
+    let same: u8 = if mac { B_SUPER } else { B_CTRL }
+    if (bits & same) != 0u8 { (bits ^ same) | B_PRIMARY } else { bits }
+}
+
+/// The keys a press holds, as chord bits for the platform.
+priv fn press_bits(press: Press, mac: bool) -> u8 {
+    let m: Mods = press.mods
+    let bits: u8 = 0u8
+    if m.cmd { bits |= B_PRIMARY }
+    if m.alt { bits |= B_ALT }
+    if m.shift { bits |= B_SHIFT }
+    if mac {
+        if m.ctrl { bits |= B_CTRL }
+        if m.super { bits |= B_PRIMARY }
+    } else if m.ctrl || m.super {
+        bits |= B_SUPER
+    }
+    bits
+}
+
+/// The key that types `c` with Shift on a US layout.
+priv fn us_unshifted(cp: u32) -> Option<u32> {
+    if cp >= 128u32 { return .None }
+    let b: u8 = cp.to_u8()
+    let shifted: str = "~!@#$%^&*()_+{}|:\"<>?"
+    let plain: str = "`1234567890-=[]\\;',./"
+    let i: u64 = 0u64
+    while i < shifted.len() {
+        if shifted.byte(i) == b { return .Some(plain.byte(i).to_u32()) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn first_scalar(s: str) -> u32 {
+    for c: u32 in s.chars() { return c }
+    0u32
+}
+
+priv fn all_non_ascii_multi(s: str) -> bool {
+    let count: u64 = 0u64
+    for c: u32 in s.chars() {
+        if c < 128u32 { return false }
+        count += 1u64
+    }
+    count >= 2u64
+}
+
+pub fn Chord.new(key: Key) -> Chord {
+    normalize_chord(Chord { key: key, mods: Mods {} })
+}
+
+/// How the chord reads here: "⇧⌘T" on macOS, "Ctrl+Shift+T" on Linux.
+pub fn Chord.label(c: Chord) -> str { label_on(c, is_mac()) }
+
+priv fn label_on(c: Chord, mac: bool) -> str {
+    let n: Chord = normalize_chord(c)
+    let bits: u8 = fold_bits(chord_bits(n), mac)
+    let sep: str = if mac { "" } else { "+" }
+    let out: str = ""
+    let has: bool = false
+    if mac {
+        if (bits & B_CTRL) != 0u8 {
+            if has { out.push(sep) }
+            out.push("⌃")
+            has = true
+        }
+        if (bits & B_ALT) != 0u8 {
+            if has { out.push(sep) }
+            out.push("⌥")
+            has = true
+        }
+        if (bits & B_SHIFT) != 0u8 {
+            if has { out.push(sep) }
+            out.push("⇧")
+            has = true
+        }
+        if (bits & B_PRIMARY) != 0u8 {
+            if has { out.push(sep) }
+            out.push("⌘")
+            has = true
+        }
+    } else {
+        if (bits & B_PRIMARY) != 0u8 {
+            if has { out.push(sep) }
+            out.push("Ctrl")
+            has = true
+        }
+        if (bits & B_ALT) != 0u8 {
+            if has { out.push(sep) }
+            out.push("Alt")
+            has = true
+        }
+        if (bits & B_SHIFT) != 0u8 {
+            if has { out.push(sep) }
+            out.push("Shift")
+            has = true
+        }
+        if (bits & B_SUPER) != 0u8 {
+            if has { out.push(sep) }
+            out.push("Super")
+            has = true
+        }
+    }
+    if has { out.push(sep) }
+    out.push(key_label(n.key, mac))
+    out
+}
+
+priv fn key_label(key: Key, mac: bool) -> str {
+    let k: Key = canonical_key(key)
+    match k {
+        .Char(cp) => {
+            if cp == 32u32 { return "Space" }
+            if cp < 128u32 { return std.text.from_scalar(cap_scalar(cp)) }
+            std.text.from_scalar(cap_scalar(cp))
+        }
+        .Function(n) => "F${n}",
+        .Enter => if mac { "↩" } else { "Enter" },
+        .Tab => if mac { "⇥" } else { "Tab" },
+        .Escape => if mac { "⎋" } else { "Esc" },
+        .Backspace => if mac { "⌫" } else { "Backspace" },
+        .Delete => if mac { "⌦" } else { "Delete" },
+        .Home => if mac { "↖" } else { "Home" },
+        .End => if mac { "↘" } else { "End" },
+        .PageUp => if mac { "⇞" } else { "Page Up" },
+        .PageDown => if mac { "⇟" } else { "Page Down" },
+        .Left => "←",
+        .Right => "→",
+        .Up => "↑",
+        .Down => "↓",
+    }
+}
+
+/// The canonical text `parse` reads back: modifiers in mod, ctrl, alt, shift, super order, then
+/// the key ("mod+shift+t", "ctrl+tab", "mod+comma").
+pub fn Chord.save(c: Chord) -> str {
+    let n: Chord = normalize_chord(c)
+    let bits: u8 = chord_bits(n)
+    let out: str = ""
+    if (bits & B_PRIMARY) != 0u8 { out.push("mod+") }
+    if (bits & B_CTRL) != 0u8 { out.push("ctrl+") }
+    if (bits & B_ALT) != 0u8 { out.push("alt+") }
+    if (bits & B_SHIFT) != 0u8 { out.push("shift+") }
+    if (bits & B_SUPER) != 0u8 { out.push("super+") }
+    match n.key {
+        .Char(cp) => {
+            if cp == 32u32 {
+                out.push("space")
+            } else if cp == 43u32 {
+                out.push("plus")
+            } else if cp == 44u32 {
+                out.push("comma")
+            } else {
+                out.push(std.text.from_scalar(cp))
+            }
+        }
+        .Function(k) => {
+            out.push("f")
+            std.text.push_u64(mut out, k.to_u64())
+        }
+        .Enter => out.push("enter"),
+        .Tab => out.push("tab"),
+        .Escape => out.push("escape"),
+        .Backspace => out.push("backspace"),
+        .Delete => out.push("delete"),
+        .Home => out.push("home"),
+        .End => out.push("end"),
+        .PageUp => out.push("pageup"),
+        .PageDown => out.push("pagedown"),
+        .Left => out.push("left"),
+        .Right => out.push("right"),
+        .Up => out.push("up"),
+        .Down => out.push("down"),
+    }
+    out
+}
+
+priv fn modifier_bit(part: str) -> Option<u8> {
+    if part == "mod" || part == "primary" { return .Some(B_PRIMARY) }
+    if part == "ctrl" || part == "control" { return .Some(B_CTRL) }
+    if part == "alt" || part == "option" || part == "opt" { return .Some(B_ALT) }
+    if part == "shift" { return .Some(B_SHIFT) }
+    if part == "super" || part == "cmd" || part == "command" || part == "meta" || part == "win" || part == "logo" {
+        return .Some(B_SUPER)
+    }
+    .None
+}
+
+priv fn key_from_name(part: str) -> Option<Key> {
+    if part == "enter" || part == "return" { return .Some(.Enter) }
+    if part == "tab" { return .Some(.Tab) }
+    if part == "escape" || part == "esc" { return .Some(.Escape) }
+    if part == "backspace" { return .Some(.Backspace) }
+    if part == "delete" || part == "del" { return .Some(.Delete) }
+    if part == "home" { return .Some(.Home) }
+    if part == "end" { return .Some(.End) }
+    if part == "pageup" || part == "pgup" { return .Some(.PageUp) }
+    if part == "pagedown" || part == "pgdn" { return .Some(.PageDown) }
+    if part == "left" || part == "arrowleft" { return .Some(.Left) }
+    if part == "right" || part == "arrowright" { return .Some(.Right) }
+    if part == "up" || part == "arrowup" { return .Some(.Up) }
+    if part == "down" || part == "arrowdown" { return .Some(.Down) }
+    if part == "space" { return .Some(.Char(32u32)) }
+    if part == "plus" { return .Some(.Char(43u32)) }
+    if part == "minus" { return .Some(.Char(45u32)) }
+    if part == "equal" { return .Some(.Char(61u32)) }
+    if part == "comma" { return .Some(.Char(44u32)) }
+    if part == "period" { return .Some(.Char(46u32)) }
+    if part == "slash" { return .Some(.Char(47u32)) }
+    if part == "semicolon" { return .Some(.Char(59u32)) }
+    if part == "quote" { return .Some(.Char(39u32)) }
+    if part == "bracketleft" { return .Some(.Char(91u32)) }
+    if part == "bracketright" { return .Some(.Char(93u32)) }
+    if part == "backslash" { return .Some(.Char(92u32)) }
+    if part == "backquote" { return .Some(.Char(96u32)) }
+    if part.len() == 2u64 && part.byte(0) == 102u8 {
+        let d: u8 = part.byte(1)
+        if d >= 49u8 && d <= 57u8 { return .Some(.Function(d - 48u8)) }
+    }
+    if part.len() == 3u64 && part.byte(0) == 102u8 {
+        let d1: u8 = part.byte(1)
+        let d2: u8 = part.byte(2)
+        if d1 >= 49u8 && d1 <= 50u8 && d2 >= 48u8 && d2 <= 57u8 {
+            let n: u8 = (d1 - 48u8) * 10u8 + (d2 - 48u8)
+            if n <= 24u8 { return .Some(.Function(n)) }
+        }
+    }
+    if part.len() == 1u64 {
+        let b: u8 = part.byte(0)
+        if b < 128u8 { return .Some(.Char(std.text.ascii_lower(b).to_u32())) }
+    }
+    if part.is_empty() || part.len() > 4u64 || part.byte(0) < 128u8 { return .None }
+    if std.text.char_count(part) != 1u64 { return .None }
+    .Some(.Char(lower_scalar(first_scalar(part))))
+}
+
+pub fn Chord.parse(text: str) -> Option<Chord> {
+    let trimmed_end: str = std.text.trim_end(text)
+    let plus: bool = false
+    let rest: Option<str> = .Some(text.clone())
+    if trimmed_end.ends_with("+") {
+        let cut: str = trimmed_end[0u64..trimmed_end.len() - 1u64].clone()
+        let before_last: str = std.text.trim_end(cut)
+        if before_last.is_empty() {
+            plus = true
+            rest = .None
+        } else if before_last.ends_with("+") {
+            let before_two: str = before_last[0u64..before_last.len() - 1u64].clone()
+            if !before_two.contains("+") && std.text.trim(before_two).is_empty() {
+                plus = true
+                rest = .None
+            } else {
+                plus = true
+                rest = .Some(before_two)
+            }
+        } else {
+            plus = false
+            rest = .Some(text.clone())
+        }
+    }
+    let bits: u8 = 0u8
+    let key: Option<Key> = .None
+    if rest is .Some(rs) {
+        let parts: Vec<str> = std.text.split(rs, "+")
+        for raw in parts {
+            let part: str = std.text.lower(std.text.trim(raw))
+            match modifier_bit(part) {
+                .Some(mb) => {
+                    if key.is_some() || (bits & mb) != 0u8 { return .None }
+                    bits |= mb
+                }
+                .None => {
+                    if key.is_some() || plus { return .None }
+                    match key_from_name(part) {
+                        .Some(kv) => key = .Some(kv),
+                        .None => return .None,
+                    }
+                }
+            }
+        }
+    }
+    let final_key: Option<Key> = if plus { .Some(.Char(43u32)) } else { key }
+    if final_key is .Some(kv) {
+        return .Some(normalize_chord(Chord { key: kv, mods: mods_from_bits(bits) }))
+    }
+    .None
+}
+
+pub fn Chord.of(press: Press) -> Option<Chord> { of_on(press, is_mac()) }
+
+priv fn of_on(press: Press, mac: bool) -> Option<Chord> {
+    let key: Key = match press.key {
+        .Char(cp) => {
+            if !is_scalar(cp) { return .None }
+            .Char(cp)
+        }
+        other => other,
+    }
+    let m: Mods = press.mods
+    let mods: Mods = if mac {
+        Mods { cmd: m.cmd, shift: m.shift, alt: m.alt, ctrl: m.ctrl, super: m.super }
+    } else {
+        Mods { cmd: m.cmd, shift: m.shift, alt: m.alt, ctrl: false, super: m.ctrl || m.super }
+    }
+    .Some(normalize_chord(Chord { key: key, mods: mods }))
+}
+
+pub fn Chord.matches(c: Chord, press: Press) -> bool { matches_on(c, press, is_mac()) }
+
+priv fn matches_on(c: Chord, press: Press, mac: bool) -> bool {
+    let n: Chord = normalize_chord(c)
+    let want: u8 = fold_bits(chord_bits(n), mac)
+    let held: u8 = press_bits(press, mac)
+    match n.key {
+        .Char(target) => {
+            let kc: u32 = match press.key { .Char(cp) => cp, _ => return false }
+            let base_cp: u32 = lower_scalar(kc)
+            let typed_cp: u32 = base_cp
+            let has_base: bool = false
+            let multi: bool = false
+            if press.text.len() == 0u64 {
+                typed_cp = base_cp
+            } else if press.text.len() == 1u64 {
+                typed_cp = std.text.ascii_lower(press.text.byte(0)).to_u32()
+                has_base = typed_cp != base_cp
+            } else {
+                let count: u64 = std.text.char_count(press.text)
+                if count == 1u64 {
+                    typed_cp = lower_scalar(first_scalar(press.text))
+                    has_base = typed_cp != base_cp
+                } else if count >= 2u64 && all_non_ascii_multi(press.text) {
+                    multi = true
+                } else {
+                    return false
+                }
+            }
+            if multi { return want == held && base_cp == target }
+            let ctrl_held: bool = if mac { press.mods.ctrl } else { (held & B_PRIMARY) != 0u8 }
+            if ctrl_held && typed_cp >= 1u32 && typed_cp <= 26u32 {
+                typed_cp = typed_cp + 96u32
+            }
+            if want == held {
+                if typed_cp == target { return true }
+                if has_base {
+                    return base_cp == target
+                }
+                if press.mods.shift {
+                    if us_unshifted(typed_cp) is .Some(u) && u == target { return true }
+                }
+                false
+            } else {
+                if held == (want | B_SHIFT)
+                    && !std.text.is_alphanumeric(std.text.Char(target))
+                    && typed_cp == target
+                    && !(has_base && base_cp == target) {
+                    return true
+                }
+                false
+            }
+        }
+        other => want == held && canonical_key(press.key) == other,
+    }
+}
+
+/// Whether `a` and `b` are the same keys on this platform: "mod+b" and "ctrl+b" are on Linux,
+/// not on macOS.
+pub fn Chord.same_keys(a: Chord, b: Chord) -> bool { same_keys_on(a, b, is_mac()) }
+
+priv fn same_keys_on(a: Chord, b: Chord, mac: bool) -> bool {
+    let na: Chord = normalize_chord(a)
+    let nb: Chord = normalize_chord(b)
+    na.key == nb.key && fold_bits(chord_bits(na), mac) == fold_bits(chord_bits(nb), mac)
+}
+
+priv fn mods(cmd: bool, shift: bool, alt: bool, ctrl: bool, super: bool) -> Mods {
+    Mods { cmd: cmd, shift: shift, alt: alt, ctrl: ctrl, super: super }
+}
+
+priv fn chord(key: Key, cmd: bool, shift: bool, alt: bool, ctrl: bool, super: bool) -> Chord {
+    normalize_chord(Chord { key: key, mods: mods(cmd, shift, alt, ctrl, super) })
+}
+
+test "chord labels on macOS and Linux" {
+    assert label_on(chord(.Char(107u32), true, false, false, false, false), true) == "⌘K";
+    assert label_on(chord(.Char(107u32), true, false, false, false, false), false) == "Ctrl+K";
+    assert label_on(chord(.Char(107u32), true, true, false, false, false), false) == "Ctrl+Shift+K";
+    assert label_on(chord(.Char(46u32), true, true, false, false, false), true) == "⇧⌘.";
+    assert label_on(chord(.Char(49u32), true, false, true, true, false), true) == "⌃⌥⌘1";
+    assert label_on(chord(.Char(49u32), true, false, true, true, false), false) == "Ctrl+Alt+1";
+    assert label_on(chord(.Up, true, false, false, false, false), true) == "⌘↑";
+    assert label_on(chord(.Up, true, false, false, false, false), false) == "Ctrl+↑";
+    assert label_on(chord(.Char(91u32), true, false, false, false, false), true) == "⌘[";
+    assert label_on(chord(.Tab, false, false, false, true, false), true) == "⌃⇥";
+    assert label_on(chord(.Tab, false, false, false, true, false), false) == "Ctrl+Tab";
+    assert label_on(chord(.Char(32u32), false, false, false, false, false), true) == "Space";
+    assert label_on(chord(.Enter, false, false, false, false, false), true) == "↩";
+    assert label_on(chord(.Enter, false, false, false, false, false), false) == "Enter";
+    assert label_on(chord(.PageUp, false, false, false, false, false), true) == "⇞";
+    assert label_on(chord(.PageUp, false, false, false, false, false), false) == "Page Up";
+    assert label_on(chord(.Function(5u8), true, false, false, false, false), false) == "Ctrl+F5";
+    assert label_on(chord(.Char(107u32), false, false, false, false, true), false) == "Super+K";
+    assert label_on(chord(.Char(107u32), false, false, false, false, true), true) == "⌘K";
+    assert label_on(chord(.Char(231u32), true, false, false, false, false), false) == "Ctrl+Ç"
+}
+
+test "chord save and parse round-trip canonical text" {
+    assert chord(.Char(107u32), true, true, false, false, false).save() == "mod+shift+k";
+    assert chord(.Tab, false, false, false, true, false).save() == "ctrl+tab";
+    assert chord(.Enter, true, false, false, false, false).save() == "mod+enter";
+    assert chord(.Char(32u32), true, false, false, false, false).save() == "mod+space";
+    assert chord(.Char(43u32), true, false, false, false, false).save() == "mod+plus";
+    assert chord(.Char(44u32), true, false, false, false, false).save() == "mod+comma";
+    assert chord(.Char(91u32), true, false, false, false, false).save() == "mod+[";
+    assert chord(.Function(5u8), true, false, false, false, false).save() == "mod+f5";
+    assert chord(.Char(231u32), true, false, false, false, false).save() == "mod+ç";
+    assert chord(.Char(107u32), false, true, true, true, true).save() == "ctrl+alt+shift+super+k";
+
+    let parsed: Option<Chord> = Chord.parse("mod+shift+k")
+    assert parsed is .Some(p) && p.save() == "mod+shift+k";
+    let spaced: Option<Chord> = Chord.parse(" Mod + Shift + K ")
+    assert spaced is .Some(s) && s.save() == "mod+shift+k";
+    let aliases: Option<Chord> = Chord.parse("primary+option+control+return")
+    assert aliases is .Some(a) && a.key == .Enter && a.mods.cmd && a.mods.alt && a.mods.ctrl && !a.mods.shift;
+    let plus: Option<Chord> = Chord.parse("mod++")
+    assert plus is .Some(p) && p.key == .Char(43u32) && p.save() == "mod+plus";
+    let brace: Option<Chord> = Chord.parse("mod+{")
+    assert brace is .Some(b) && b.key == .Char(91u32) && b.mods.shift && b.save() == "mod+shift+[";
+    assert Chord.parse("mod+ç") is .Some(c) && c.save() == "mod+ç";
+    assert Chord.parse("mod+Ç") is .Some(c) && c.save() == "mod+ç";
+    assert Chord.parse("ctrl+tab") is .Some(t) && t.save() == "ctrl+tab";
+    assert Chord.parse("mod+space") is .Some(sp) && sp.key == .Char(32u32);
+    assert Chord.parse("mod+f5") is .Some(f) && f.key == .Function(5u8);
+    assert Chord.parse("f25") is .None;
+    assert Chord.parse("mod+mod+k") is .None;
+    assert Chord.parse("mod+k+j") is .None;
+    assert Chord.parse("k+mod") is .None;
+    assert Chord.parse("mod+") is .None;
+    assert Chord.parse("") is .None;
+    assert Chord.parse("x+y") is .None;
+    assert Chord.parse("f0") is .None;
+    assert Chord.parse("f01") is .None;
+    assert Chord.parse("mod+nope") is .None
+}
+
+test "chord matching on both platforms" {
+    let toggle = chord(.Char(46u32), true, true, false, false, false)
+    let with_shift = Press { key: .Char(46u32), mods: mods(true, true, false, false, false), text: ">" }
+    assert matches_on(toggle, with_shift, true);
+    assert matches_on(toggle,
+        Press { key: .Char(62u32), mods: mods(true, true, false, false, false) }, true);
+    assert !matches_on(toggle,
+        Press { key: .Char(46u32), mods: mods(true, false, false, false, false) }, true);
+    assert !matches_on(toggle,
+        Press { key: .Char(62u32), mods: mods(true, false, false, false, false) }, true);
+
+    let sort = chord(.Char(49u32), true, false, true, true, false)
+    assert matches_on(sort,
+        Press { key: .Char(49u32), mods: mods(true, false, true, true, false) }, true);
+    assert matches_on(sort,
+        Press { key: .Char(49u32), mods: mods(true, false, true, false, false) }, false);
+    assert !matches_on(sort,
+        Press { key: .Char(49u32), mods: mods(true, false, true, true, false) }, false);
+
+    let back = chord(.Char(91u32), true, false, false, false, false)
+    assert matches_on(back,
+        Press { key: .Char(91u32), mods: mods(true, false, false, false, false) }, false);
+    assert matches_on(back,
+        Press { key: .Char(91u32), mods: mods(true, false, false, false, false) }, true);
+    let open_shift = chord(.Char(91u32), true, true, false, false, false)
+    assert matches_on(open_shift,
+        Press { key: .Char(91u32), mods: mods(true, true, false, false, false), text: "{" }, true);
+    assert matches_on(open_shift,
+        Press { key: .Char(123u32), mods: mods(true, true, false, false, false) }, true);
+    assert !matches_on(back,
+        Press { key: .Char(123u32), mods: mods(true, true, false, false, false) }, true);
+
+    let quick = chord(.Char(32u32), false, false, false, false, false)
+    assert matches_on(quick, Press { key: .Char(32u32), text: " " }, true);
+    assert matches_on(quick, Press { key: .Char(32u32) }, false);
+    let rename = chord(.Enter, false, false, false, false, false)
+    assert matches_on(rename, Press { key: .Enter }, true);
+    assert !matches_on(rename, Press { key: .Escape }, true);
+
+    // Super is the primary on macOS and its own key on Linux.
+    let super_k = chord(.Char(107u32), false, false, false, false, true)
+    assert matches_on(super_k,
+        Press { key: .Char(107u32), mods: mods(false, false, false, false, true) }, true);
+    assert matches_on(super_k,
+        Press { key: .Char(107u32), mods: mods(false, false, false, false, true) }, false);
+    assert !matches_on(super_k,
+        Press { key: .Char(107u32), mods: mods(true, false, false, false, false) }, false);
+
+    // Control characters fold to their letter while Ctrl is held.
+    let ctrl_c = chord(.Char(99u32), false, false, false, true, false)
+    assert matches_on(ctrl_c, Press { key: .Char(3u32), mods: mods(false, false, false, true, false) }, true);
+    assert matches_on(ctrl_c, Press { key: .Char(3u32), mods: mods(true, false, false, false, false) }, false);
+
+    // same_keys folds the platform's primary alias.
+    let mod_b = chord(.Char(98u32), true, false, false, false, false)
+    let ctrl_b = chord(.Char(98u32), false, false, false, true, false)
+    assert same_keys_on(mod_b, ctrl_b, false);
+    assert !same_keys_on(mod_b, ctrl_b, true)
+}
+
+test "chord of a press follows the key and modifiers" {
+    assert of_on(Press { key: .Char(106u32), mods: mods(true, false, false, false, false) }, true) is .Some(c)
+        && c.save() == "mod+j";
+    assert of_on(Press { key: .Char(74u32), mods: mods(true, true, false, false, false), text: "J" }, true) is .Some(c2)
+        && c2.save() == "mod+shift+j";
+    assert of_on(Press { key: .Function(5u8), mods: mods(true, false, false, false, false) }, false) is .Some(f)
+        && f.save() == "mod+f5";
+    assert of_on(Press { key: .Enter }, true) is .Some(e) && e.save() == "enter";
+    assert of_on(Press { key: .Char(231u32), mods: mods(true, false, false, false, false) }, false) is .Some(cc)
+        && cc.save() == "mod+ç";
+    // Press.ctrl is Control on macOS and Super on Linux.
+    assert of_on(Press { key: .Char(107u32), mods: mods(false, false, false, true, false) }, true) is .Some(m)
+        && m.save() == "ctrl+k";
+    assert of_on(Press { key: .Char(107u32), mods: mods(false, false, false, true, false) }, false) is .Some(l)
+        && l.save() == "super+k";
+    assert of_on(Press { key: .Char(0xD800u32) }, true) is .None
 }
