@@ -2,17 +2,26 @@ Package {
     name: "app"
     version: "0.5.0"
     entry: "app.main"
-    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler]
-    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler]
-    ffi: Ffi { symbols: [
-        "blood_ui_*", "rex_*"
-        // POSIX
-        "mkfifo", "chmod", "flock", "lstat", "utimensat", "futimens", "realpath", "setpgid", "killpg"
-        // Linux
-        "renameat2", "ioctl", "getxattr", "setxattr", "listxattr", "removexattr", "statx", "statfs"
-        // macOS
-        "clonefile", "copyfile", "copyfile_state_*", "renamex_np", "getattrlistbulk", "setiopolicy_np", "NSFileManager*", "objc_*", "sel_*"
-    ] }
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler, .Net, .Tty]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler, .Net, .Tty]
+    ffi: Ffi {
+        symbols: [
+            "blood_ui_*", "rex_*"
+            // POSIX
+            "mkfifo", "chmod", "flock", "lstat", "utimensat", "futimens", "realpath", "setpgid", "killpg"
+            // Linux
+            "renameat2", "ioctl", "copy_file_range", "getxattr", "setxattr", "listxattr", "removexattr", "statx", "statfs"
+            "lgetxattr", "lsetxattr", "llistxattr"
+            // macOS
+            "clonefile", "copyfile", "copyfile_state_*", "renamex_np", "getattrlistbulk", "setiopolicy_np", "NSFileManager*", "objc_*", "sel_*"
+        ]
+        common: Link { c_sources: ["native/rex_fs.c"] }
+        macos: Link {
+            c_sources: ["native/rex_fs_mac.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Foundation"]
+        }
+    }
     deps: [
         Dep { name: "ui", source: .Path { path: "../pkg/ui" }, allow_ffi: true }
         Dep { name: "regex", source: .Blood }
