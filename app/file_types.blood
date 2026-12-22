@@ -1,16 +1,826 @@
 /// What an item is: its Pierre file-tree icon and the Kind text, from one table so the two agree.
+/// Artwork and name mapping are the `complete` set of @pierre/trees 1.4.0 (`builtInIcons.ts` and
+/// `style.css`). Icons are monochrome `currentColor` paths tinted per token, light or dark per
+/// appearance. Lookup keeps @pierre/trees's order: whole lower-case file name, then dotted
+/// suffixes from the longest (the first `.`), else the default. A few extensions Pierre has no
+/// icon for keep the default icon but name their kind.
 namespace app.file_types
 
-/// A row of the table.
+/// A Pierre glyph and its tint per appearance (`0xRRGGBB`).
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    pub icon: app.icons.Icon
+    pub light: u32 = 0
+    pub dark: u32 = 0
+}
+
+/// The tint of `g` on a light or dark backdrop.
+pub fn Glyph.tint(g: Glyph, dark: bool) -> ui.Color {
+    let rgb: u32 = if dark { g.dark } else { g.light }
+    ui.Color.srgb((rgb >> 16u32).to_u8(), ((rgb >> 8u32) & 0xFFu32).to_u8(), (rgb & 0xFFu32).to_u8(), 1.0)
+}
+
+/// A row of the file-type table: a glyph index and a Kind text.
+pub struct Row {
+    glyph: u16
+    kind: str
+}
+
+/// One row's glyph and Kind text, from a single table so the icon and text always agree.
 @derive(Copy, Eq, Show)
 pub struct FileType { pub row: u16 = 0 }
 
+const FOLDER: FileType = FileType { row: 1 }
+const DOCUMENT: FileType = FileType { row: 0 }
+const ITEM: FileType = FileType { row: 2 }
+
+const NAME_BUF: u64 = 255u64
+
+/// Whole lower-case file names, sorted for binary search.
+priv const NAME_KEYS: [str; 75] = [
+    ".bash_profile",
+    ".bashrc",
+    ".dockerignore",
+    ".eslintignore",
+    ".eslintrc",
+    ".eslintrc.cjs",
+    ".eslintrc.js",
+    ".eslintrc.json",
+    ".eslintrc.yaml",
+    ".eslintrc.yml",
+    ".gitattributes",
+    ".gitignore",
+    ".gitkeep",
+    ".gitmodules",
+    ".npmignore",
+    ".npmrc",
+    ".prettierignore",
+    ".prettierrc",
+    ".prettierrc.cjs",
+    ".prettierrc.js",
+    ".prettierrc.json",
+    ".prettierrc.mjs",
+    ".prettierrc.toml",
+    ".prettierrc.yaml",
+    ".prettierrc.yml",
+    ".terraform.lock.hcl",
+    ".zprofile",
+    ".zshenv",
+    ".zshrc",
+    "bun.lock",
+    "bun.lockb",
+    "bunfig.toml",
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.override.yml",
+    "docker-compose.yaml",
+    "docker-compose.yml",
+    "dockerfile",
+    "eslint.config.cjs",
+    "eslint.config.js",
+    "eslint.config.mjs",
+    "eslint.config.mts",
+    "eslint.config.ts",
+    "gemfile",
+    "next.config.js",
+    "next.config.mjs",
+    "next.config.mts",
+    "next.config.ts",
+    "package-lock.json",
+    "package.json",
+    "pnpm-lock.yaml",
+    "pnpm-lock.yml",
+    "pnpm-workspace.yaml",
+    "pnpm-workspace.yml",
+    "pnpmfile.cjs",
+    "pnpmfile.js",
+    "prettier.config.cjs",
+    "prettier.config.js",
+    "prettier.config.mjs",
+    "prisma.config.cjs",
+    "prisma.config.cts",
+    "prisma.config.js",
+    "prisma.config.mjs",
+    "prisma.config.mts",
+    "prisma.config.ts",
+    "rakefile",
+    "readme.md",
+    "tailwind.config.cjs",
+    "tailwind.config.js",
+    "tailwind.config.mjs",
+    "tailwind.config.ts",
+    "vite.config.js",
+    "vite.config.mjs",
+    "vite.config.mts",
+    "vite.config.ts",
+]
+
+priv const NAME_ROWS: [u16; 75] = [
+    3,
+    3,
+    4,
+    5,
+    5,
+    5,
+    5,
+    5,
+    5,
+    5,
+    6,
+    7,
+    6,
+    6,
+    8,
+    8,
+    9,
+    9,
+    9,
+    9,
+    9,
+    9,
+    9,
+    9,
+    9,
+    10,
+    3,
+    3,
+    3,
+    11,
+    11,
+    12,
+    4,
+    4,
+    4,
+    4,
+    4,
+    13,
+    5,
+    5,
+    5,
+    5,
+    5,
+    14,
+    15,
+    15,
+    15,
+    15,
+    16,
+    17,
+    18,
+    18,
+    19,
+    19,
+    19,
+    19,
+    9,
+    9,
+    9,
+    20,
+    20,
+    20,
+    20,
+    20,
+    20,
+    21,
+    22,
+    23,
+    23,
+    23,
+    23,
+    24,
+    24,
+    24,
+    24,
+]
+
+/// Lower-case extensions (multi-dot ones like `test.ts` included), sorted for binary search.
+priv const EXT_KEYS: [str; 148] = [
+    "7z",
+    "app",
+    "astro",
+    "authors",
+    "avif",
+    "bash",
+    "bmp",
+    "bz2",
+    "c",
+    "cc",
+    "cfg",
+    "changelog",
+    "cjs",
+    "conf",
+    "contributors",
+    "cpp",
+    "csh",
+    "css",
+    "csv",
+    "cts",
+    "cxx",
+    "db",
+    "dmg",
+    "docx",
+    "editorconfig",
+    "env",
+    "env.development",
+    "env.local",
+    "env.production",
+    "eot",
+    "erb",
+    "fish",
+    "gemspec",
+    "gif",
+    "go",
+    "gql",
+    "graphql",
+    "gz",
+    "h",
+    "heic",
+    "hh",
+    "hpp",
+    "htm",
+    "html",
+    "hxx",
+    "icns",
+    "ico",
+    "ini",
+    "inl",
+    "jar",
+    "java",
+    "jpeg",
+    "jpg",
+    "js",
+    "json",
+    "json5",
+    "jsonc",
+    "jsonl",
+    "jsx",
+    "key",
+    "ksh",
+    "kt",
+    "kts",
+    "less",
+    "license",
+    "lock",
+    "log",
+    "lua",
+    "m4a",
+    "markdown",
+    "md",
+    "mdx",
+    "mdx.tsx",
+    "mjs",
+    "mov",
+    "mp3",
+    "mp4",
+    "mts",
+    "numbers",
+    "ods",
+    "otf",
+    "pages",
+    "pdf",
+    "php",
+    "png",
+    "postcss",
+    "pptx",
+    "prisma",
+    "py",
+    "pyi",
+    "pyw",
+    "pyx",
+    "rake",
+    "rar",
+    "rb",
+    "rs",
+    "rst",
+    "rtf",
+    "sass",
+    "scss",
+    "sh",
+    "spec.js",
+    "spec.jsx",
+    "spec.ts",
+    "spec.tsx",
+    "sql",
+    "sqlite",
+    "sqlite3",
+    "styl",
+    "svelte",
+    "svg",
+    "swift",
+    "tar",
+    "test.js",
+    "test.jsx",
+    "test.ts",
+    "test.tsx",
+    "tf",
+    "tfstate",
+    "tfvars",
+    "tgz",
+    "tif",
+    "tiff",
+    "toml",
+    "ts",
+    "tsv",
+    "tsx",
+    "ttf",
+    "txt",
+    "vue",
+    "war",
+    "wasm",
+    "wast",
+    "wat",
+    "wav",
+    "webp",
+    "woff",
+    "woff2",
+    "xhtml",
+    "xls",
+    "xlsx",
+    "xml",
+    "xz",
+    "yaml",
+    "yml",
+    "zig",
+    "zip",
+    "zsh",
+]
+
+priv const EXT_ROWS: [u16; 148] = [
+    25,
+    26,
+    27,
+    28,
+    29,
+    3,
+    30,
+    31,
+    32,
+    33,
+    34,
+    28,
+    35,
+    34,
+    28,
+    33,
+    3,
+    36,
+    37,
+    38,
+    33,
+    39,
+    40,
+    41,
+    28,
+    42,
+    28,
+    28,
+    28,
+    43,
+    44,
+    45,
+    44,
+    46,
+    47,
+    48,
+    48,
+    49,
+    50,
+    51,
+    52,
+    52,
+    53,
+    53,
+    52,
+    54,
+    55,
+    34,
+    33,
+    56,
+    57,
+    58,
+    58,
+    59,
+    60,
+    61,
+    60,
+    62,
+    63,
+    64,
+    3,
+    65,
+    65,
+    66,
+    28,
+    67,
+    68,
+    69,
+    70,
+    22,
+    22,
+    71,
+    22,
+    72,
+    73,
+    74,
+    75,
+    76,
+    77,
+    78,
+    79,
+    80,
+    81,
+    82,
+    83,
+    84,
+    85,
+    20,
+    86,
+    86,
+    86,
+    86,
+    44,
+    87,
+    44,
+    88,
+    28,
+    89,
+    90,
+    90,
+    3,
+    91,
+    91,
+    92,
+    92,
+    93,
+    94,
+    94,
+    95,
+    96,
+    97,
+    98,
+    99,
+    91,
+    91,
+    92,
+    92,
+    10,
+    10,
+    10,
+    49,
+    100,
+    100,
+    101,
+    102,
+    103,
+    104,
+    105,
+    106,
+    107,
+    56,
+    108,
+    108,
+    108,
+    109,
+    110,
+    43,
+    43,
+    53,
+    111,
+    111,
+    112,
+    113,
+    114,
+    114,
+    115,
+    116,
+    117,
+]
+
+/// The glyphs, one per Pierre icon.
+pub const GLYPHS: [Glyph; 47] = [
+    Glyph { icon: app.icons.Icon.Default, light: 0x84848a, dark: 0xadadb1 }
+    Glyph { icon: app.icons.Icon.Folder, light: 0x84848a, dark: 0xadadb1 }
+    Glyph { icon: app.icons.Icon.Rust, light: 0xd47628, dark: 0xffa359 }
+    Glyph { icon: app.icons.Icon.Typescript, light: 0x1a85d4, dark: 0x69b1ff }
+    Glyph { icon: app.icons.Icon.React, light: 0x1ca1c7, dark: 0x68cdf2 }
+    Glyph { icon: app.icons.Icon.Javascript, light: 0xd5a910, dark: 0xffd452 }
+    Glyph { icon: app.icons.Icon.Json, light: 0xd47628, dark: 0xffa359 }
+    Glyph { icon: app.icons.Icon.Markdown, light: 0x199f43, dark: 0x5ecc71 }
+    Glyph { icon: app.icons.Icon.Yml, light: 0xd52c36, dark: 0xff6762 }
+    Glyph { icon: app.icons.Icon.Python, light: 0x1a85d4, dark: 0x69b1ff }
+    Glyph { icon: app.icons.Icon.Go, light: 0x1ca1c7, dark: 0x68cdf2 }
+    Glyph { icon: app.icons.Icon.Swift, light: 0xd47628, dark: 0xffa359 }
+    Glyph { icon: app.icons.Icon.C, light: 0x1a85d4, dark: 0x69b1ff }
+    Glyph { icon: app.icons.Icon.Cpp, light: 0x1a85d4, dark: 0x69b1ff }
+    Glyph { icon: app.icons.Icon.Kotlin, light: 0xd32a61, dark: 0xff678d }
+    Glyph { icon: app.icons.Icon.Ruby, light: 0xd52c36, dark: 0xff6762 }
+    Glyph { icon: app.icons.Icon.Bash, light: 0x199f43, dark: 0x5ecc71 }
+    Glyph { icon: app.icons.Icon.Html, light: 0xd47628, dark: 0xffa359 }
+    Glyph { icon: app.icons.Icon.Css, light: 0x693acf, dark: 0x9d6afb }
+    Glyph { icon: app.icons.Icon.Sass, light: 0xd32a61, dark: 0xff678d }
+    Glyph { icon: app.icons.Icon.Database, light: 0xa631be, dark: 0xd568ea }
+    Glyph { icon: app.icons.Icon.Zig, light: 0xd47628, dark: 0xffa359 }
+    Glyph { icon: app.icons.Icon.Vue, light: 0x199f43, dark: 0x5ecc71 }
+    Glyph { icon: app.icons.Icon.Svelte, light: 0xd52c36, dark: 0xff6762 }
+    Glyph { icon: app.icons.Icon.TypescriptTest, light: 0xd52c36, dark: 0xff6762 }
+    Glyph { icon: app.icons.Icon.JavascriptTest, light: 0xd52c36, dark: 0xff6762 }
+    Glyph { icon: app.icons.Icon.Text, light: 0x84848a, dark: 0xadadb1 }
+    Glyph { icon: app.icons.Icon.Table, light: 0x17a5af, dark: 0x64d1db }
+    Glyph { icon: app.icons.Icon.Image, light: 0xd32a61, dark: 0xff678d }
+    Glyph { icon: app.icons.Icon.Svg, light: 0xd47628, dark: 0xffa359 }
+    Glyph { icon: app.icons.Icon.Zip, light: 0xd47628, dark: 0xffa359 }
+    Glyph { icon: app.icons.Icon.Npm, light: 0xd52c36, dark: 0xff6762 }
+    Glyph { icon: app.icons.Icon.Git, light: 0xff8c5b, dark: 0xd5512f }
+    Glyph { icon: app.icons.Icon.Docker, light: 0x1a85d4, dark: 0x69b1ff }
+    Glyph { icon: app.icons.Icon.Astro, light: 0xa631be, dark: 0xd568ea }
+    Glyph { icon: app.icons.Icon.Bun, light: 0x594c5b, dark: 0x79697b }
+    Glyph { icon: app.icons.Icon.Pnpm, light: 0xd47628, dark: 0xffa359 }
+    Glyph { icon: app.icons.Icon.Eslint, light: 0x693acf, dark: 0x9d6afb }
+    Glyph { icon: app.icons.Icon.Prettier, light: 0x17a5af, dark: 0x64d1db }
+    Glyph { icon: app.icons.Icon.Tailwind, light: 0x1ca1c7, dark: 0x68cdf2 }
+    Glyph { icon: app.icons.Icon.Vite, light: 0xa631be, dark: 0xd568ea }
+    Glyph { icon: app.icons.Icon.Nextjs, light: 0x84848a, dark: 0x84848a }
+    Glyph { icon: app.icons.Icon.Font, light: 0x84848a, dark: 0x84848a }
+    Glyph { icon: app.icons.Icon.Wasm, light: 0x693acf, dark: 0x9d6afb }
+    Glyph { icon: app.icons.Icon.Graphql, light: 0xd32a61, dark: 0xff678d }
+    Glyph { icon: app.icons.Icon.Terraform, light: 0x693acf, dark: 0x9d6afb }
+    Glyph { icon: app.icons.Icon.Prisma, light: 0x1ca1c7, dark: 0x68cdf2 }
+]
+
+priv const ROWS: [Row; 118] = [
+    Row { glyph: 0, kind: "Document" }
+    Row { glyph: 1, kind: "Folder" }
+    Row { glyph: 0, kind: "Item" }
+    Row { glyph: 16, kind: "Shell Script" }
+    Row { glyph: 33, kind: "Docker" }
+    Row { glyph: 37, kind: "ESLint Config" }
+    Row { glyph: 32, kind: "Git Config" }
+    Row { glyph: 32, kind: "Git Ignore" }
+    Row { glyph: 31, kind: "npm Config" }
+    Row { glyph: 38, kind: "Prettier Config" }
+    Row { glyph: 45, kind: "Terraform" }
+    Row { glyph: 35, kind: "Bun Lockfile" }
+    Row { glyph: 35, kind: "Bun Config" }
+    Row { glyph: 33, kind: "Dockerfile" }
+    Row { glyph: 15, kind: "Gemfile" }
+    Row { glyph: 41, kind: "Next.js Config" }
+    Row { glyph: 31, kind: "npm Lockfile" }
+    Row { glyph: 31, kind: "npm Package" }
+    Row { glyph: 36, kind: "pnpm Lockfile" }
+    Row { glyph: 36, kind: "pnpm Config" }
+    Row { glyph: 46, kind: "Prisma" }
+    Row { glyph: 15, kind: "Rakefile" }
+    Row { glyph: 7, kind: "Markdown" }
+    Row { glyph: 39, kind: "Tailwind Config" }
+    Row { glyph: 40, kind: "Vite Config" }
+    Row { glyph: 30, kind: "7-Zip Archive" }
+    Row { glyph: 0, kind: "Application" }
+    Row { glyph: 34, kind: "Astro" }
+    Row { glyph: 26, kind: "Text" }
+    Row { glyph: 28, kind: "AVIF Image" }
+    Row { glyph: 28, kind: "BMP Image" }
+    Row { glyph: 30, kind: "Bzip2 Archive" }
+    Row { glyph: 12, kind: "C" }
+    Row { glyph: 13, kind: "C++" }
+    Row { glyph: 26, kind: "Configuration" }
+    Row { glyph: 5, kind: "CommonJS" }
+    Row { glyph: 18, kind: "CSS" }
+    Row { glyph: 27, kind: "CSV" }
+    Row { glyph: 3, kind: "TypeScript (CommonJS)" }
+    Row { glyph: 20, kind: "Database" }
+    Row { glyph: 0, kind: "Disk Image" }
+    Row { glyph: 0, kind: "Word Document" }
+    Row { glyph: 26, kind: "Environment File" }
+    Row { glyph: 42, kind: "Web Font" }
+    Row { glyph: 15, kind: "Ruby" }
+    Row { glyph: 16, kind: "Fish Script" }
+    Row { glyph: 28, kind: "GIF Image" }
+    Row { glyph: 10, kind: "Go" }
+    Row { glyph: 44, kind: "GraphQL" }
+    Row { glyph: 30, kind: "Gzip Archive" }
+    Row { glyph: 12, kind: "C Header" }
+    Row { glyph: 0, kind: "HEIC Image" }
+    Row { glyph: 13, kind: "C++ Header" }
+    Row { glyph: 17, kind: "HTML" }
+    Row { glyph: 28, kind: "Apple Icon Image" }
+    Row { glyph: 28, kind: "Icon Image" }
+    Row { glyph: 30, kind: "Java Archive" }
+    Row { glyph: 0, kind: "Java" }
+    Row { glyph: 28, kind: "JPEG Image" }
+    Row { glyph: 5, kind: "JavaScript" }
+    Row { glyph: 6, kind: "JSON" }
+    Row { glyph: 6, kind: "JSON5" }
+    Row { glyph: 6, kind: "JSON Lines" }
+    Row { glyph: 4, kind: "JavaScript React" }
+    Row { glyph: 0, kind: "Keynote Presentation" }
+    Row { glyph: 14, kind: "Kotlin" }
+    Row { glyph: 18, kind: "Less" }
+    Row { glyph: 0, kind: "Lock File" }
+    Row { glyph: 26, kind: "Log File" }
+    Row { glyph: 0, kind: "Lua" }
+    Row { glyph: 0, kind: "MPEG-4 Audio" }
+    Row { glyph: 7, kind: "MDX" }
+    Row { glyph: 5, kind: "JavaScript Module" }
+    Row { glyph: 0, kind: "QuickTime Movie" }
+    Row { glyph: 0, kind: "MP3 Audio" }
+    Row { glyph: 0, kind: "MPEG-4 Movie" }
+    Row { glyph: 3, kind: "TypeScript Module" }
+    Row { glyph: 0, kind: "Numbers Spreadsheet" }
+    Row { glyph: 27, kind: "OpenDocument Spreadsheet" }
+    Row { glyph: 42, kind: "OpenType Font" }
+    Row { glyph: 0, kind: "Pages Document" }
+    Row { glyph: 0, kind: "PDF Document" }
+    Row { glyph: 0, kind: "PHP" }
+    Row { glyph: 28, kind: "PNG Image" }
+    Row { glyph: 18, kind: "PostCSS" }
+    Row { glyph: 0, kind: "PowerPoint Presentation" }
+    Row { glyph: 9, kind: "Python" }
+    Row { glyph: 30, kind: "RAR Archive" }
+    Row { glyph: 2, kind: "Rust" }
+    Row { glyph: 26, kind: "Rich Text" }
+    Row { glyph: 19, kind: "Sass" }
+    Row { glyph: 25, kind: "JavaScript Test" }
+    Row { glyph: 24, kind: "TypeScript Test" }
+    Row { glyph: 20, kind: "SQL" }
+    Row { glyph: 20, kind: "SQLite Database" }
+    Row { glyph: 18, kind: "Stylus" }
+    Row { glyph: 23, kind: "Svelte" }
+    Row { glyph: 29, kind: "SVG Image" }
+    Row { glyph: 11, kind: "Swift" }
+    Row { glyph: 30, kind: "Tar Archive" }
+    Row { glyph: 28, kind: "TIFF Image" }
+    Row { glyph: 0, kind: "TOML" }
+    Row { glyph: 3, kind: "TypeScript" }
+    Row { glyph: 27, kind: "TSV" }
+    Row { glyph: 4, kind: "TypeScript React" }
+    Row { glyph: 42, kind: "TrueType Font" }
+    Row { glyph: 26, kind: "Plain Text" }
+    Row { glyph: 22, kind: "Vue" }
+    Row { glyph: 43, kind: "WebAssembly" }
+    Row { glyph: 0, kind: "WAVE Audio" }
+    Row { glyph: 28, kind: "WebP Image" }
+    Row { glyph: 27, kind: "Excel Spreadsheet" }
+    Row { glyph: 0, kind: "XML" }
+    Row { glyph: 30, kind: "XZ Archive" }
+    Row { glyph: 8, kind: "YAML" }
+    Row { glyph: 21, kind: "Zig" }
+    Row { glyph: 30, kind: "ZIP Archive" }
+    Row { glyph: 16, kind: "Zsh Script" }
+]
+
 /// The type of an item named `name`: folders and symlinks to folders are folders, files and
-/// symlinks to files map by name.
+/// symlinks to files map by name. Allocation-free; runs on the reader thread.
 pub fn classify(name: str, kind: app.reader.Kind) -> FileType {
-    let _ = name.len() + (if kind.is_folder() { 1u64 } else { 0 })
-    FileType {}
+    if kind.is_folder() { return FOLDER }
+    if kind is .Other { return ITEM }
+    let n = name.len()
+    if n > NAME_BUF { return DOCUMENT }
+    let buf: [u8; 255] = [0u8; 255]
+    for i in 0..n {
+        let b = name.byte(i)
+        buf[i] = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+    }
+    if find_name(buf, n) is .Some(row) { return FileType { row } }
+    let i: u64 = 0u64
+    while i < n {
+        if buf[i] == '.' {
+            let start = i + 1u64
+            if start < n && find_ext(buf, start, n) is .Some(row) { return FileType { row } }
+        }
+        i += 1u64
+    }
+    DOCUMENT
+}
+
+/// `name`'s bytes, lower-cased ASCII, compare with `key` (-1, 0, 1).
+priv fn cmp_key(buf: [u8], start: u64, end: u64, key: str) -> i32 {
+    let n = end - start
+    let kn = key.len()
+    let min = if n < kn { n } else { kn }
+    let i: u64 = 0u64
+    while i < min {
+        let a = buf[start + i]
+        let b = key.byte(i)
+        if a != b { return if a < b { -1 } else { 1 } }
+        i += 1u64
+    }
+    if n == kn { 0 } else if n < kn { -1 } else { 1 }
+}
+
+priv fn find_name(buf: [u8], len: u64) -> Option<u16> {
+    let lo: u64 = 0u64
+    let hi: u64 = NAME_KEYS.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_key(buf, 0u64, len, NAME_KEYS[mid])
+        if c == 0 { return .Some(NAME_ROWS[mid]) }
+        if c < 0 { hi = mid } else { lo = mid + 1u64 }
+    }
+    .None
+}
+
+priv fn find_ext(buf: [u8], start: u64, end: u64) -> Option<u16> {
+    let lo: u64 = 0u64
+    let hi: u64 = EXT_KEYS.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_key(buf, start, end, EXT_KEYS[mid])
+        if c == 0 { return .Some(EXT_ROWS[mid]) }
+        if c < 0 { hi = mid } else { lo = mid + 1u64 }
+    }
+    .None
 }
 
 /// The Kind column's text.
-pub fn FileType.kind_text(t: FileType) -> str { let _ = t; "Document" }
+pub fn FileType.kind_text(t: FileType) -> str { ROWS[t.row.to_u64()].kind }
+
+/// The glyph of `t` (its icon and light/dark tints).
+pub fn FileType.glyph(t: FileType) -> Glyph { GLYPHS[ROWS[t.row.to_u64()].glyph.to_u64()] }
+
+/// The icon of `t`.
+pub fn FileType.icon(t: FileType) -> app.icons.Icon { FileType.glyph(t).icon }
+
+/// The tint of `t` on a light or dark backdrop.
+pub fn FileType.tint(t: FileType, dark: bool) -> ui.Color { FileType.glyph(t).tint(dark) }
+
+priv fn file(name: str) -> FileType { classify(name, app.reader.Kind.File) }
+
+priv fn same(t: FileType, icon: app.icons.Icon) -> bool { t.icon() == icon }
+
+test "tables are sorted and unique" {
+    assert NAME_KEYS.len() > 1u64 && EXT_KEYS.len() > 1u64
+    let i: u64 = 1u64
+    while i < NAME_KEYS.len() {
+        assert std.text.cmp(NAME_KEYS[i - 1u64], NAME_KEYS[i]) is .Less
+        i += 1u64
+    }
+    let j: u64 = 1u64
+    while j < EXT_KEYS.len() {
+        assert std.text.cmp(EXT_KEYS[j - 1u64], EXT_KEYS[j]) is .Less
+        j += 1u64
+    }
+}
+
+test "icon and kind come from one row" {
+    let cases: [(str, str, app.icons.Icon)] = [
+        ("app.tsx", "TypeScript React", .React),
+        ("view.jsx", "JavaScript React", .React),
+        ("server.go", "Go", .Go),
+        ("schema.sql", "SQL", .Database),
+        ("style.css", "CSS", .Css),
+        ("theme.scss", "Sass", .Sass),
+        ("main.rs", "Rust", .Rust),
+        ("photo.PNG", "PNG Image", .Image),
+        ("notes.txt", "Plain Text", .Text),
+        ("report.pdf", "PDF Document", .Default),
+        ("Cargo.toml", "TOML", .Default),
+        ("mystery.bin", "Document", .Default),
+        ("noextension", "Document", .Default),
+    ]
+    for (name, want_kind, want_icon) in cases {
+        let t = file(name)
+        assert t.kind_text() == want_kind
+        assert same(t, want_icon)
+    }
+}
+
+test "file names beat extensions case insensitively" {
+    assert file("package.json").kind_text() == "npm Package"
+    assert same(classify("PACKAGE.JSON", .File), .Npm)
+    assert file("other.json").kind_text() == "JSON"
+    assert file("Dockerfile").kind_text() == "Dockerfile"
+    assert same(file(".gitignore"), .Git)
+}
+
+test "longest dotted suffix wins" {
+    assert file("app.test.ts").kind_text() == "TypeScript Test"
+    assert file("app.spec.tsx").kind_text() == "TypeScript Test"
+    assert file("app.d.ts").kind_text() == "TypeScript"
+}
+
+test "folders symlinks and other entries" {
+    assert classify("app.ts", .Dir) == FOLDER
+    assert classify("app.ts", .SymlinkDir) == FOLDER
+    assert same(classify("app.ts", .Symlink), .Typescript)
+    assert classify("sock", .Other) == ITEM
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.rs"
+    assert long.len() > NAME_BUF
+    assert classify(long, .File) == DOCUMENT
+    assert same(file("ünïcode.rs"), .Rust)
+}
+
+test "tints follow the pierre palette" {
+    assert file("main.rs").tint(true) == ui.Color.srgb(0xff, 0xa3, 0x59, 1.0)
+    assert file("main.rs").tint(false) == ui.Color.srgb(0xd4, 0x76, 0x28, 1.0)
+    assert file("x.bin").tint(true) == ui.Color.srgb(0xad, 0xad, 0xb1, 1.0)
+}
+
+test "every glyph has a 16px viewbox" {
+    for t in [file("main.rs"), file("app.ts"), file("x.bin"), FOLDER, ITEM] {
+        let doc = t.icon().svg()
+        assert doc.contains("viewBox=\"0 0 16 16\"")
+    }
+    for g in GLYPHS {
+        assert g.icon.svg().contains("viewBox=\"0 0 16 16\"")
+    }
+}

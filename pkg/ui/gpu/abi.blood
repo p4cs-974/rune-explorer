@@ -218,6 +218,10 @@ pub const QUAD_FROST: u32 = 16u32
 /// (supporting per-corner rounded clipping); `clip` retains the inline AABB for CPU readers.
 pub const QUAD_CLIP_INDEX: u32 = 32u32
 pub const IMAGE_CLIP_INDEX: u32 = 32u32
+/// Bit 6 in `ImageInst.flags`: the texture's alpha is a signed distance in widths of the drawn
+/// rect (0.5 at the edge, increasing inward) rather than coverage; the fragment shader turns it
+/// into antialiased coverage at any scale.
+pub const IMAGE_MASK: u32 = 64u32
 /// Maximum 8-bit ascending draw band (`0..=255`) honored independently on both base and overlay
 /// layers. Within each band, backends draw `quad, tri, image, stroke, icon, glyph` in order so
 /// overlapping higher-rank primitives never bleed above later lower-rank primitives. Ignored by
@@ -657,6 +661,11 @@ pub struct ImageId { raw: u32 }
 pub fn ImageId.none() -> ui.ImageId { ui.ImageId { raw: 0u32 } }
 
 pub fn ImageId.is_none(id: ui.ImageId) -> bool { id.raw == 0u32 }
+
+/// An explicit image slot (`1..=255` on the native hosts) for `Window.replace_image`; an app that
+/// uploads to chosen slots can name them again from any view without carrying returned ids.
+@budget(max_heap_allocs: 0)
+pub fn ImageId.from_raw(raw: u32) -> ui.ImageId { ui.ImageId { raw } }
 
 /// The bit an `ImageInst.image` sets to name external texture slot `image & 0x7FFFFFFF` rather
 /// than an uploaded image (`UI_IMAGE_EXTERNAL` in `ui_host_abi.h`).
@@ -1144,6 +1153,20 @@ pub fn image_inst(rect: ui.Rect, clip: ui.Rect, image: ui.ImageId, flags: u32, a
         clip: rect4(clip)
         uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0])
         tint: half4(alpha, alpha, alpha, alpha)
+        image: image.raw
+        flags
+    }
+}
+
+/// Like `image_inst`, multiplying the texels by linear `tint` at opacity `alpha`.
+@budget(max_heap_allocs: 0)
+pub fn image_inst_tinted(rect: ui.Rect, clip: ui.Rect, image: ui.ImageId, flags: u32, alpha: f32, tint: ui.Color) -> ui.engine.ImageInst {
+    let a: f32 = tint.a * alpha
+    ui.engine.ImageInst {
+        rect: rect4(rect)
+        clip: rect4(clip)
+        uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0])
+        tint: half4(tint.r * a, tint.g * a, tint.b * a, a)
         image: image.raw
         flags
     }

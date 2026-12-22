@@ -905,9 +905,10 @@ pub struct Decl {
     owner_gen: Vec<u64>
 }
 
-/// Node `node` shows uploaded image `image`, stretched over its rect.
+/// Node `node` shows uploaded image `image`, stretched over its rect, tinted by `tint` when set;
+/// `mask` marks `tint` as a signed-distance alpha mask drawn sharp at any scale.
 @derive(Eq, Copy)
-pub struct ImageAt { node: u32, image: ui.ImageId }
+pub struct ImageAt { node: u32, image: ui.ImageId, tint: Option<ui.Color> = .None, mask: bool = false }
 
 /// Node `node` carries shared tag `tag`: the node that takes the tag next grows out of its rect.
 @derive(Eq, Copy)
