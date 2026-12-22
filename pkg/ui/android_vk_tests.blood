@@ -1,0 +1,1954 @@
+/// The Android Vulkan host judged from outside: C23 unit tests for the text pass, present
+/// retry cap, and destroy paths live in `pkg/ui/` so `ui.android` keeps its pure-Blood manifest
+/// without `ffi:` or `test_caps`, while the host C is still compiled with strict warnings and run
+/// against stub Vulkan headers.
+namespace ui.android_vk_tests
+
+priv fn run_cmd(prog: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(prog)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.Process.run_status(cmd)?
+}
+
+test "Android Vulkan text pass and present retry cap pass C23 unit tests" {
+    let osy: u8 = std.os.target_os()
+    if osy != 0u8 && osy != 1u8 { return }
+    let cc: str = if osy == 0u8 { "clang-23" } else { "clang" }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_android_vk_test")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        // -idirafter lets a system Khronos <vulkan/vulkan.h> win for vulkan_text_android.c; -I is used
+        // for vulkan_android.c because VK_USE_PLATFORM_ANDROID_KHR pulls in <android/native_window.h>.
+        let syntax_text = run_cmd(cc.clone(), ["-std=c23", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-idirafter", "pkg/ui/android/host/test_stubs", "pkg/ui/android/host/vulkan_text_android.c"])?
+        assert syntax_text.status is std.sys.Exit.Code { code: 0 }
+        let syntax_android = run_cmd(cc.clone(), ["-std=c23", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-Ipkg/ui/android/host/test_stubs", "pkg/ui/android/host/vulkan_android.c"])?
+        assert syntax_android.status is std.sys.Exit.Code { code: 0 }
+        let text_bin: str = td.join("vulkan_android_test_text")?
+        let built_text = run_cmd(cc.clone(), ["-std=c23", "-Wall", "-Wextra", "-Werror", "-DTEST_VK_TEXT", "-idirafter", "pkg/ui/android/host/test_stubs", "pkg/ui/android/host/vulkan_android_test.c", "-lm", "-o", text_bin.clone()])?
+        assert built_text.status is std.sys.Exit.Code { code: 0 }
+        let ran_text = run_cmd(text_bin, [])?
+        assert ran_text.status is std.sys.Exit.Code { code: 0 }
+        assert ran_text.stdout.contains("vulkan_android_test[text]: ok")
+        let ren_bin: str = td.join("vulkan_android_test_renderer")?
+        let ren_args: Vec<str> = ["-std=c23", "-Wall", "-Wextra", "-Werror", "-DTEST_VK_RENDERER", "-Ipkg/ui/android/host/test_stubs", "pkg/ui/android/host/vulkan_android_test.c", "-lm"]
+        if osy == 0u8 {
+            ren_args.push("-ldl")
+            ren_args.push("-pthread")
+        }
+        ren_args.push("-o")
+        ren_args.push(ren_bin.clone())
+        let built_ren = run_cmd(cc.clone(), ren_args)?
+        assert built_ren.status is std.sys.Exit.Code { code: 0 }
+        let ran_ren = run_cmd(ren_bin, [])?
+        assert ran_ren.status is std.sys.Exit.Code { code: 0 }
+        assert ran_ren.stdout.contains("vulkan_android_test[renderer]: ok")
+    }
+}
+
+test "native_activity.c host keyboard, focus, blur, and input C23 tests" {
+    let osy: u8 = std.os.target_os()
+    if osy != 0u8 && osy != 1u8 { return }
+    let cc: str = if osy == 0u8 { "clang-23" } else { "clang" }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_android_na_test")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let android_dir: str = td.join("android")?
+        std.sys.Fs.create_dir_mode(android_dir, 448u32)?
+        let hdr_choreographer: str = r#"#pragma once
+#include <stdint.h>
+typedef struct AChoreographer AChoreographer;
+typedef void (*AChoreographer_frameCallback)(long frameTimeNanos, void *data);
+AChoreographer *AChoreographer_getInstance(void);
+void AChoreographer_postFrameCallback(
+    AChoreographer *choreographer,
+    AChoreographer_frameCallback callback,
+    void *data);
+"#
+        let p_hdr_choreographer: str = td.join("android/choreographer.h")?
+        std.sys.write_text(p_hdr_choreographer, hdr_choreographer)?
+        let hdr_configuration: str = r#"#pragma once
+#include <stdint.h>
+typedef struct AConfiguration AConfiguration;
+struct AAssetManager;
+#define ACONFIGURATION_DENSITY_DEFAULT 0
+#define ACONFIGURATION_DENSITY_ANY 0xfffe
+#define ACONFIGURATION_DENSITY_NONE 0xffff
+AConfiguration *AConfiguration_new(void);
+void AConfiguration_delete(AConfiguration *config);
+void AConfiguration_fromAssetManager(AConfiguration *config, struct AAssetManager *assetManager);
+int32_t AConfiguration_getDensity(AConfiguration *config);
+"#
+        let p_hdr_configuration: str = td.join("android/configuration.h")?
+        std.sys.write_text(p_hdr_configuration, hdr_configuration)?
+        let hdr_input: str = r#"#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <android/looper.h>
+typedef struct AInputQueue AInputQueue;
+typedef struct AInputEvent AInputEvent;
+#define AINPUT_EVENT_TYPE_KEY 1
+#define AINPUT_EVENT_TYPE_MOTION 2
+#define AKEY_EVENT_ACTION_DOWN 0
+#define AKEY_EVENT_ACTION_UP 1
+#define AKEY_EVENT_FLAG_CANCELED 0x20
+#define AMOTION_EVENT_FLAG_CANCELED 0x20
+#define AMOTION_EVENT_ACTION_MASK 0xff
+#define AMOTION_EVENT_ACTION_POINTER_INDEX_MASK 0xff00
+#define AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT 8
+#define AMOTION_EVENT_ACTION_DOWN 0
+#define AMOTION_EVENT_ACTION_UP 1
+#define AMOTION_EVENT_ACTION_MOVE 2
+#define AMOTION_EVENT_ACTION_CANCEL 3
+#define AMOTION_EVENT_ACTION_POINTER_UP 6
+#define AMOTION_EVENT_ACTION_HOVER_MOVE 7
+#define AMOTION_EVENT_ACTION_SCROLL 8
+#define AMOTION_EVENT_ACTION_HOVER_EXIT 10
+#define AMOTION_EVENT_AXIS_HSCROLL 10
+#define AMOTION_EVENT_AXIS_VSCROLL 9
+#define AMETA_SHIFT_ON 0x1
+#define AMETA_ALT_ON 0x2
+#define AMETA_CTRL_ON 0x1000
+#define AMETA_META_ON 0x10000
+int32_t AInputEvent_getType(const AInputEvent *event);
+int32_t AInputQueue_getEvent(AInputQueue *queue, AInputEvent **out_event);
+int32_t AInputQueue_preDispatchEvent(AInputQueue *queue, AInputEvent *event);
+void AInputQueue_finishEvent(AInputQueue *queue, AInputEvent *event, int handled);
+void AInputQueue_attachLooper(
+    AInputQueue *queue,
+    ALooper *looper,
+    int ident,
+    ALooper_callbackFunc callback,
+    void *data);
+void AInputQueue_detachLooper(AInputQueue *queue);
+int32_t AKeyEvent_getAction(const AInputEvent *key_event);
+int32_t AKeyEvent_getFlags(const AInputEvent *key_event);
+int32_t AKeyEvent_getKeyCode(const AInputEvent *key_event);
+int32_t AKeyEvent_getMetaState(const AInputEvent *key_event);
+int32_t AKeyEvent_getScanCode(const AInputEvent *key_event);
+int64_t AKeyEvent_getEventTime(const AInputEvent *key_event);
+int32_t AMotionEvent_getAction(const AInputEvent *motion_event);
+int32_t AMotionEvent_getFlags(const AInputEvent *motion_event);
+size_t AMotionEvent_getPointerCount(const AInputEvent *motion_event);
+int32_t AMotionEvent_getPointerId(const AInputEvent *motion_event, size_t pointer_index);
+float AMotionEvent_getX(const AInputEvent *motion_event, size_t pointer_index);
+float AMotionEvent_getY(const AInputEvent *motion_event, size_t pointer_index);
+float AMotionEvent_getAxisValue(const AInputEvent *motion_event, int32_t axis, size_t pointer_index);
+int64_t AMotionEvent_getEventTime(const AInputEvent *motion_event);
+"#
+        let p_hdr_input: str = td.join("android/input.h")?
+        std.sys.write_text(p_hdr_input, hdr_input)?
+        let hdr_keycodes: str = r#"#pragma once
+#define AKEYCODE_BACK 4
+#define AKEYCODE_DPAD_UP 19
+#define AKEYCODE_DPAD_DOWN 20
+#define AKEYCODE_DPAD_LEFT 21
+#define AKEYCODE_DPAD_RIGHT 22
+#define AKEYCODE_TAB 61
+#define AKEYCODE_ENTER 66
+#define AKEYCODE_DEL 67
+#define AKEYCODE_ESCAPE 111
+#define AKEYCODE_NUMPAD_ENTER 160
+"#
+        let p_hdr_keycodes: str = td.join("android/keycodes.h")?
+        std.sys.write_text(p_hdr_keycodes, hdr_keycodes)?
+        let hdr_log: str = r#"#pragma once
+#define ANDROID_LOG_WARN 5
+#define ANDROID_LOG_ERROR 6
+int __android_log_print(int prio, const char *tag, const char *fmt, ...);
+"#
+        let p_hdr_log: str = td.join("android/log.h")?
+        std.sys.write_text(p_hdr_log, hdr_log)?
+        let hdr_looper: str = r#"#pragma once
+typedef struct ALooper ALooper;
+typedef int (*ALooper_callbackFunc)(int fd, int events, void *data);
+#define ALOOPER_POLL_CALLBACK (-2)
+ALooper *ALooper_forThread(void);
+"#
+        let p_hdr_looper: str = td.join("android/looper.h")?
+        std.sys.write_text(p_hdr_looper, hdr_looper)?
+        let hdr_native_activity: str = r#"#pragma once
+// Minimal mock-NDK declarations for host-side C23 tests (not ABI-complete).
+#include <stddef.h>
+#include <stdint.h>
+#include <jni.h>
+#include <android/input.h>
+#include <android/native_window.h>
+typedef struct AAssetManager AAssetManager;
+typedef struct ARect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+} ARect;
+#define ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT 0x0001
+#define ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY 0x0001
+typedef struct ANativeActivity ANativeActivity;
+typedef struct ANativeActivityCallbacks {
+    void (*onStart)(ANativeActivity *activity);
+    void (*onResume)(ANativeActivity *activity);
+    void *(*onSaveInstanceState)(ANativeActivity *activity, size_t *out_size);
+    void (*onPause)(ANativeActivity *activity);
+    void (*onStop)(ANativeActivity *activity);
+    void (*onDestroy)(ANativeActivity *activity);
+    void (*onWindowFocusChanged)(ANativeActivity *activity, int has_focus);
+    void (*onNativeWindowCreated)(ANativeActivity *activity, ANativeWindow *window);
+    void (*onNativeWindowResized)(ANativeActivity *activity, ANativeWindow *window);
+    void (*onNativeWindowRedrawNeeded)(ANativeActivity *activity, ANativeWindow *window);
+    void (*onNativeWindowDestroyed)(ANativeActivity *activity, ANativeWindow *window);
+    void (*onInputQueueCreated)(ANativeActivity *activity, AInputQueue *queue);
+    void (*onInputQueueDestroyed)(ANativeActivity *activity, AInputQueue *queue);
+    void (*onContentRectChanged)(ANativeActivity *activity, const ARect *rect);
+    void (*onConfigurationChanged)(ANativeActivity *activity);
+    void (*onLowMemory)(ANativeActivity *activity);
+} ANativeActivityCallbacks;
+struct ANativeActivity {
+    ANativeActivityCallbacks *callbacks;
+    JavaVM *vm;
+    struct _JNIEnv *env;
+    void *clazz;
+    const char *internalDataPath;
+    const char *externalDataPath;
+    int32_t sdkVersion;
+    void *instance;
+    AAssetManager *assetManager;
+    const char *obbPath;
+};
+void ANativeActivity_showSoftInput(ANativeActivity *activity, uint32_t flags);
+void ANativeActivity_hideSoftInput(ANativeActivity *activity, uint32_t flags);
+void ANativeActivity_onCreate(ANativeActivity *activity, void *savedState, size_t savedStateSize);
+"#
+        let p_hdr_native_activity: str = td.join("android/native_activity.h")?
+        std.sys.write_text(p_hdr_native_activity, hdr_native_activity)?
+        let hdr_native_window: str = r#"#pragma once
+#include <stdint.h>
+typedef struct ANativeWindow ANativeWindow;
+int32_t ANativeWindow_getWidth(ANativeWindow *window);
+int32_t ANativeWindow_getHeight(ANativeWindow *window);
+void ANativeWindow_acquire(ANativeWindow *window);
+void ANativeWindow_release(ANativeWindow *window);
+"#
+        let p_hdr_native_window: str = td.join("android/native_window.h")?
+        std.sys.write_text(p_hdr_native_window, hdr_native_window)?
+        let harness: str = r#"#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <android/choreographer.h>
+#include <android/configuration.h>
+#include <android/input.h>
+#include <android/keycodes.h>
+#include <android/log.h>
+#include <android/looper.h>
+#include <android/native_activity.h>
+#include <android/native_window.h>
+
+struct AChoreographer { int dummy; };
+struct ALooper { int dummy; };
+struct AAssetManager { int dummy; };
+struct AConfiguration { int32_t density; };
+struct ANativeWindow {
+    int id;
+    int refcount;
+    int32_t width;
+    int32_t height;
+};
+struct BloodAndroidRenderer { int dummy; };
+struct AInputEvent {
+    int32_t type;
+    int32_t action;
+    int32_t flags;
+    int32_t key_code;
+    int32_t meta_state;
+    int32_t scan_code;
+    int64_t event_time;
+    size_t pointer_count;
+    int32_t pointer_id;
+    float x;
+    float y;
+    float axis_h;
+    float axis_v;
+    int32_t pre_rc;
+};
+#define MOCK_QUEUE_CAP 64
+struct AInputQueue {
+    int attached;
+    int detach_calls;
+    ALooper_callbackFunc callback;
+    void *callback_data;
+    AInputEvent *events[MOCK_QUEUE_CAP];
+    size_t head;
+    size_t tail;
+};
+
+static struct AChoreographer g_mock_choreographer;
+static struct ALooper g_mock_looper;
+static struct AAssetManager g_mock_assets;
+static struct BloodAndroidRenderer g_mock_renderer;
+
+static AChoreographer_frameCallback g_mock_frame_callback;
+static void *g_mock_frame_data;
+static int g_mock_frame_pending;
+static int g_mock_frame_post_count;
+
+static int g_mock_show_count;
+static int g_mock_hide_count;
+static int g_mock_show_flags_bad;
+static int g_mock_hide_flags_bad;
+static int g_mock_activity_bad;
+static int g_mock_open_count;
+static int g_mock_close_count;
+static int g_mock_snapshot_calls;
+static int g_mock_attach_count;
+static int g_mock_attach_ident_bad;
+static int g_mock_predispatch_count;
+static int g_mock_finish_count;
+static int g_mock_last_finish_handled;
+static int g_mock_window_underflow;
+static int g_mock_event_count;
+static int g_mock_event_kind_counts[32];
+static uint32_t g_mock_req_by_kind[32];
+static void (*g_mock_event_hook)(uint32_t kind);
+static void (*g_mock_on_show)(void);
+static void (*g_mock_on_hide)(void);
+static ANativeWindow *g_mock_hook_window;
+static struct AInputQueue *g_mock_hook_queue;
+static int g_mock_renderer_create_count;
+static int g_mock_renderer_resize_count;
+static int g_mock_renderer_destroy_count;
+static void (*g_mock_resize_hook)(void);
+static int g_mock_resize_hook_show_count;
+static int g_mock_show_focus_0_hide_after;
+static int g_mock_ime_depth;
+static int g_mock_ime_max_depth;
+static int g_mock_alt_remaining;
+
+static AInputEvent g_mock_event_storage[128];
+static size_t g_mock_event_storage_used;
+
+static ANativeActivity g_mock_activity;
+static ANativeActivityCallbacks g_mock_callbacks;
+
+ALooper *ALooper_forThread(void) {
+    return &g_mock_looper;
+}
+
+AChoreographer *AChoreographer_getInstance(void) {
+    return &g_mock_choreographer;
+}
+
+void AChoreographer_postFrameCallback(
+    AChoreographer *choreographer,
+    AChoreographer_frameCallback callback,
+    void *data) {
+    (void)choreographer;
+    g_mock_frame_callback = callback;
+    g_mock_frame_data = data;
+    g_mock_frame_pending = 1;
+    g_mock_frame_post_count++;
+}
+
+AConfiguration *AConfiguration_new(void) {
+    AConfiguration *config = calloc(1u, sizeof(*config));
+    if (config != NULL) config->density = 320;
+    return config;
+}
+
+void AConfiguration_delete(AConfiguration *config) {
+    free(config);
+}
+
+void AConfiguration_fromAssetManager(AConfiguration *config, struct AAssetManager *assetManager) {
+    (void)assetManager;
+    if (config != NULL) config->density = 320;
+}
+
+int32_t AConfiguration_getDensity(AConfiguration *config) {
+    return config != NULL ? config->density : 0;
+}
+
+int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
+    (void)prio;
+    (void)tag;
+    (void)fmt;
+    return 0;
+}
+
+int32_t ANativeWindow_getWidth(ANativeWindow *window) {
+    return window->width;
+}
+
+int32_t ANativeWindow_getHeight(ANativeWindow *window) {
+    return window->height;
+}
+
+void ANativeWindow_acquire(ANativeWindow *window) {
+    if (window != NULL) window->refcount++;
+}
+
+void ANativeWindow_release(ANativeWindow *window) {
+    if (window == NULL) return;
+    window->refcount--;
+    if (window->refcount < 0) g_mock_window_underflow = 1;
+}
+
+void ANativeActivity_showSoftInput(ANativeActivity *activity, uint32_t flags) {
+    if (activity != &g_mock_activity) g_mock_activity_bad++;
+    if (flags != (uint32_t)ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT) g_mock_show_flags_bad++;
+    g_mock_show_count++;
+    g_mock_ime_depth++;
+    if (g_mock_ime_depth > g_mock_ime_max_depth) g_mock_ime_max_depth = g_mock_ime_depth;
+    if (g_mock_on_show != NULL) {
+        void (*hook)(void) = g_mock_on_show;
+        g_mock_on_show = NULL;
+        hook();
+    }
+    g_mock_ime_depth--;
+}
+
+void ANativeActivity_hideSoftInput(ANativeActivity *activity, uint32_t flags) {
+    if (activity != &g_mock_activity) g_mock_activity_bad++;
+    if (flags != (uint32_t)ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY) g_mock_hide_flags_bad++;
+    g_mock_hide_count++;
+    g_mock_ime_depth++;
+    if (g_mock_ime_depth > g_mock_ime_max_depth) g_mock_ime_max_depth = g_mock_ime_depth;
+    if (g_mock_on_hide != NULL) {
+        void (*hook)(void) = g_mock_on_hide;
+        g_mock_on_hide = NULL;
+        hook();
+    }
+    g_mock_ime_depth--;
+}
+
+int32_t AInputEvent_getType(const AInputEvent *event) {
+    return event->type;
+}
+
+int32_t AInputQueue_getEvent(AInputQueue *queue, AInputEvent **out_event) {
+    if (queue->head >= queue->tail) {
+        queue->head = 0u;
+        queue->tail = 0u;
+        return -1;
+    }
+    *out_event = queue->events[queue->head++];
+    return 0;
+}
+
+int32_t AInputQueue_preDispatchEvent(AInputQueue *queue, AInputEvent *event) {
+    (void)queue;
+    g_mock_predispatch_count++;
+    return event->pre_rc;
+}
+
+void AInputQueue_finishEvent(AInputQueue *queue, AInputEvent *event, int handled) {
+    (void)queue;
+    (void)event;
+    g_mock_finish_count++;
+    g_mock_last_finish_handled = handled;
+}
+
+void AInputQueue_attachLooper(
+    AInputQueue *queue,
+    ALooper *looper,
+    int ident,
+    ALooper_callbackFunc callback,
+    void *data) {
+    (void)looper;
+    queue->attached = 1;
+    queue->callback = callback;
+    queue->callback_data = data;
+    g_mock_attach_count++;
+    if (ident != ALOOPER_POLL_CALLBACK) g_mock_attach_ident_bad++;
+}
+
+void AInputQueue_detachLooper(AInputQueue *queue) {
+    queue->attached = 0;
+    queue->callback = NULL;
+    queue->callback_data = NULL;
+    queue->detach_calls++;
+}
+
+int32_t AKeyEvent_getAction(const AInputEvent *key_event) {
+    return key_event->action;
+}
+
+int32_t AKeyEvent_getFlags(const AInputEvent *key_event) {
+    return key_event->flags;
+}
+
+int32_t AKeyEvent_getKeyCode(const AInputEvent *key_event) {
+    return key_event->key_code;
+}
+
+int32_t AKeyEvent_getMetaState(const AInputEvent *key_event) {
+    return key_event->meta_state;
+}
+
+int32_t AKeyEvent_getScanCode(const AInputEvent *key_event) {
+    return key_event->scan_code;
+}
+
+int64_t AKeyEvent_getEventTime(const AInputEvent *key_event) {
+    return key_event->event_time;
+}
+
+int32_t AMotionEvent_getAction(const AInputEvent *motion_event) {
+    return motion_event->action;
+}
+
+int32_t AMotionEvent_getFlags(const AInputEvent *motion_event) {
+    return motion_event->flags;
+}
+
+size_t AMotionEvent_getPointerCount(const AInputEvent *motion_event) {
+    return motion_event->pointer_count;
+}
+
+int32_t AMotionEvent_getPointerId(const AInputEvent *motion_event, size_t pointer_index) {
+    (void)pointer_index;
+    return motion_event->pointer_id;
+}
+
+float AMotionEvent_getX(const AInputEvent *motion_event, size_t pointer_index) {
+    (void)pointer_index;
+    return motion_event->x;
+}
+
+float AMotionEvent_getY(const AInputEvent *motion_event, size_t pointer_index) {
+    (void)pointer_index;
+    return motion_event->y;
+}
+
+float AMotionEvent_getAxisValue(const AInputEvent *motion_event, int32_t axis, size_t pointer_index) {
+    (void)pointer_index;
+    if (axis == AMOTION_EVENT_AXIS_HSCROLL) return motion_event->axis_h;
+    if (axis == AMOTION_EVENT_AXIS_VSCROLL) return motion_event->axis_v;
+    return 0.0f;
+}
+
+int64_t AMotionEvent_getEventTime(const AInputEvent *motion_event) {
+    return motion_event->event_time;
+}
+
+uint64_t blood_android_open(const uint8_t *snapshot, size_t snapshot_len) {
+    (void)snapshot;
+    (void)snapshot_len;
+    g_mock_open_count++;
+    return (uint64_t)g_mock_open_count;
+}
+
+bool blood_android_close(uint64_t handle) {
+    (void)handle;
+    g_mock_close_count++;
+    return true;
+}
+
+uint64_t blood_android_snapshot(uint64_t handle, uint8_t *out, size_t cap) {
+    (void)handle;
+    (void)out;
+    (void)cap;
+    g_mock_snapshot_calls++;
+    return 0uLL;
+}
+
+int32_t blood_last_trap_code(void) {
+    return 0;
+}
+
+const char *blood_last_trap_msg(void) {
+    return "";
+}
+
+uint32_t blood_android_event(
+    uint64_t handle,
+    uint32_t kind,
+    uint32_t mods,
+    int32_t a,
+    int32_t b,
+    uint64_t now_ns,
+    bool reduce_motion,
+    const uint8_t *text,
+    size_t text_len) {
+    (void)handle;
+    (void)mods;
+    (void)a;
+    (void)b;
+    (void)now_ns;
+    (void)reduce_motion;
+    (void)text;
+    (void)text_len;
+    g_mock_event_count++;
+    if (kind < 32u) g_mock_event_kind_counts[kind]++;
+    if (g_mock_event_hook != NULL) {
+        void (*hook)(uint32_t) = g_mock_event_hook;
+        g_mock_event_hook = NULL;
+        hook(kind);
+    }
+    return kind < 32u ? g_mock_req_by_kind[kind] : 0u;
+}
+
+#include "pkg/ui/android/AndroidApp.h"
+#include "pkg/ui/android/host/android_renderer.h"
+
+static BloodAndroidRenderer *mock_renderer_create(
+    ANativeWindow *window, uint32_t width_px, uint32_t height_px, float scale) {
+    (void)window;
+    (void)width_px;
+    (void)height_px;
+    (void)scale;
+    g_mock_renderer_create_count++;
+    return &g_mock_renderer;
+}
+
+static void mock_renderer_resize(
+    BloodAndroidRenderer *r, uint32_t width_px, uint32_t height_px, float scale) {
+    (void)r;
+    (void)width_px;
+    (void)height_px;
+    (void)scale;
+    g_mock_renderer_resize_count++;
+    if (g_mock_resize_hook != NULL) {
+        void (*hook)(void) = g_mock_resize_hook;
+        g_mock_resize_hook = NULL;
+        hook();
+    }
+}
+
+static void mock_renderer_destroy(BloodAndroidRenderer *r) {
+    (void)r;
+    g_mock_renderer_destroy_count++;
+}
+
+static void mock_reset_mocks(void) {
+    g_mock_frame_callback = NULL;
+    g_mock_frame_data = NULL;
+    g_mock_frame_pending = 0;
+    g_mock_frame_post_count = 0;
+    g_mock_show_count = 0;
+    g_mock_hide_count = 0;
+    g_mock_show_flags_bad = 0;
+    g_mock_hide_flags_bad = 0;
+    g_mock_activity_bad = 0;
+    g_mock_open_count = 0;
+    g_mock_close_count = 0;
+    g_mock_snapshot_calls = 0;
+    g_mock_attach_count = 0;
+    g_mock_attach_ident_bad = 0;
+    g_mock_predispatch_count = 0;
+    g_mock_finish_count = 0;
+    g_mock_last_finish_handled = 0;
+    g_mock_window_underflow = 0;
+    g_mock_event_count = 0;
+    memset(g_mock_event_kind_counts, 0, sizeof(g_mock_event_kind_counts));
+    memset(g_mock_req_by_kind, 0, sizeof(g_mock_req_by_kind));
+    g_mock_event_hook = NULL;
+    g_mock_on_show = NULL;
+    g_mock_on_hide = NULL;
+    g_mock_hook_window = NULL;
+    g_mock_hook_queue = NULL;
+    g_mock_renderer_create_count = 0;
+    g_mock_renderer_resize_count = 0;
+    g_mock_renderer_destroy_count = 0;
+    g_mock_resize_hook = NULL;
+    g_mock_resize_hook_show_count = 0;
+    g_mock_show_focus_0_hide_after = -1;
+    g_mock_ime_depth = 0;
+    g_mock_ime_max_depth = 0;
+    g_mock_alt_remaining = 0;
+    g_mock_event_storage_used = 0u;
+}
+
+static void mock_new_activity(void) {
+    mock_reset_mocks();
+    memset(&g_mock_callbacks, 0, sizeof(g_mock_callbacks));
+    memset(&g_mock_activity, 0, sizeof(g_mock_activity));
+    g_mock_activity.callbacks = &g_mock_callbacks;
+    g_mock_activity.assetManager = &g_mock_assets;
+    ANativeActivity_onCreate(&g_mock_activity, NULL, 0u);
+}
+
+static void mock_fire_frame(void) {
+    if (!g_mock_frame_pending) return;
+    g_mock_frame_pending = 0;
+    AChoreographer_frameCallback cb = g_mock_frame_callback;
+    void *data = g_mock_frame_data;
+    g_mock_frame_callback = NULL;
+    g_mock_frame_data = NULL;
+    if (cb != NULL) cb(1000000L, data);
+}
+
+static void mock_attach_input(struct AInputQueue *queue) {
+    memset(queue, 0, sizeof(*queue));
+    g_mock_callbacks.onInputQueueCreated(&g_mock_activity, queue);
+}
+
+static void mock_enqueue(struct AInputQueue *queue, AInputEvent *event) {
+    if (event != NULL && queue->tail < MOCK_QUEUE_CAP) {
+        queue->events[queue->tail++] = event;
+    }
+}
+
+static void mock_pump_input(struct AInputQueue *queue) {
+    if (queue->callback != NULL) {
+        (void)queue->callback(-1, 0, queue->callback_data);
+    }
+}
+
+static AInputEvent *mock_make_motion(int32_t action, float x, float y, int32_t pre_rc) {
+    if (g_mock_event_storage_used >= 128u) return NULL;
+    AInputEvent *ev = &g_mock_event_storage[g_mock_event_storage_used++];
+    memset(ev, 0, sizeof(*ev));
+    ev->type = AINPUT_EVENT_TYPE_MOTION;
+    ev->action = action;
+    ev->pointer_count = 1u;
+    ev->pointer_id = 0;
+    ev->x = x;
+    ev->y = y;
+    ev->pre_rc = pre_rc;
+    ev->event_time = 1000000000LL + (int64_t)g_mock_event_storage_used * 10000LL;
+    return ev;
+}
+
+static AInputEvent *mock_make_key(int32_t key_code, int32_t action, int32_t flags, int32_t pre_rc) {
+    if (g_mock_event_storage_used >= 128u) return NULL;
+    AInputEvent *ev = &g_mock_event_storage[g_mock_event_storage_used++];
+    memset(ev, 0, sizeof(*ev));
+    ev->type = AINPUT_EVENT_TYPE_KEY;
+    ev->action = action;
+    ev->flags = flags;
+    ev->key_code = key_code;
+    ev->pre_rc = pre_rc;
+    ev->event_time = 1000000000LL + (int64_t)g_mock_event_storage_used * 10000LL;
+    return ev;
+}
+
+static void mock_send_key(
+    struct AInputQueue *queue, int32_t key_code, int32_t action, int32_t flags, int32_t pre_rc) {
+    mock_enqueue(queue, mock_make_key(key_code, action, flags, pre_rc));
+    mock_pump_input(queue);
+}
+
+static void mock_send_motion(
+    struct AInputQueue *queue, int32_t action, float x, float y, int32_t pre_rc) {
+    mock_enqueue(queue, mock_make_motion(action, x, y, pre_rc));
+    mock_pump_input(queue);
+}
+
+static void mock_hook_focus_0(uint32_t kind) {
+    (void)kind;
+    g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+}
+
+static void mock_hook_resize_window(uint32_t kind) {
+    (void)kind;
+    if (g_mock_hook_window != NULL) {
+        g_mock_hook_window->height = 1800;
+        g_mock_callbacks.onNativeWindowResized(&g_mock_activity, g_mock_hook_window);
+    }
+}
+
+static void mock_hook_focus_1(uint32_t kind) {
+    (void)kind;
+    g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+}
+
+static void mock_hook_focus_0_send_back_up(uint32_t kind) {
+    (void)kind;
+    g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+    if (g_mock_hook_queue != NULL) {
+        mock_send_key(g_mock_hook_queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, 0, 1);
+    }
+}
+
+static void mock_hook_resize_same_size(uint32_t kind) {
+    (void)kind;
+    if (g_mock_hook_window != NULL) {
+        g_mock_callbacks.onNativeWindowResized(&g_mock_activity, g_mock_hook_window);
+    }
+}
+
+static void mock_hook_send_back_up_pre1(uint32_t kind) {
+    if (kind == BLOOD_ANDROID_EV_UP && g_mock_hook_queue != NULL) {
+        mock_send_key(g_mock_hook_queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, 0, 1);
+    }
+}
+
+static void mock_hook_send_back_up_pre0(uint32_t kind) {
+    if (kind == BLOOD_ANDROID_EV_UP && g_mock_hook_queue != NULL) {
+        mock_send_key(g_mock_hook_queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, 0, 0);
+    }
+}
+
+static void mock_hook_send_back_up_on_down(uint32_t kind) {
+    if (kind == BLOOD_ANDROID_EV_DOWN && g_mock_hook_queue != NULL) {
+        mock_send_key(g_mock_hook_queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, 0, 1);
+    }
+}
+
+static void mock_hook_send_back_up_on_move(uint32_t kind) {
+    if (kind == BLOOD_ANDROID_EV_MOVE && g_mock_hook_queue != NULL) {
+        mock_send_key(g_mock_hook_queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, 0, 1);
+    }
+}
+
+static void mock_hook_blur_focus_1_0(uint32_t kind) {
+    (void)kind;
+    g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+    g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+}
+
+static void mock_hook_down_focus_0(uint32_t kind) {
+    (void)kind;
+    g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+    g_mock_event_hook = mock_hook_blur_focus_1_0;
+}
+
+static void mock_hook_focus_1_resize(uint32_t kind) {
+    (void)kind;
+    g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+    if (g_mock_hook_window != NULL) {
+        g_mock_callbacks.onNativeWindowResized(&g_mock_activity, g_mock_hook_window);
+    }
+}
+
+static void mock_hook_on_show_focus_0_resize(void) {
+    g_mock_event_hook = mock_hook_resize_same_size;
+    g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+    g_mock_show_focus_0_hide_after = g_mock_hide_count;
+}
+
+static void mock_hook_ime_alt_show(void);
+static void mock_hook_ime_alt_hide(void);
+
+static void mock_hook_ime_alt_rearm(void) {
+    if (g_mock_alt_remaining > 0) {
+        g_mock_on_show = mock_hook_ime_alt_show;
+        g_mock_on_hide = mock_hook_ime_alt_hide;
+    } else {
+        g_mock_on_show = NULL;
+        g_mock_on_hide = NULL;
+    }
+}
+
+static void mock_hook_ime_alt_show(void) {
+    if (g_mock_alt_remaining <= 0) return;
+    g_mock_alt_remaining--;
+    mock_hook_ime_alt_rearm();
+    g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+}
+
+static void mock_hook_ime_alt_hide(void) {
+    if (g_mock_alt_remaining <= 0) return;
+    g_mock_alt_remaining--;
+    mock_hook_ime_alt_rearm();
+    g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+}
+
+static void mock_hook_tick_focus_1(uint32_t kind) {
+    if (kind == BLOOD_ANDROID_EV_TICK) {
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+    }
+}
+
+static void mock_hook_pause_then_focus_0(uint32_t kind) {
+    (void)kind;
+    g_mock_callbacks.onPause(&g_mock_activity);
+    g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+}
+
+static void mock_hook_resize_focus_1(void) {
+    g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+    g_mock_resize_hook_show_count = g_mock_show_count;
+}
+
+#include "pkg/ui/android/host/native_activity.c"
+
+#define CHECK(cond, code)                                                    \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            fprintf(stderr, "native_activity_test: failed at line %d: %s\n", \
+                    __LINE__, #cond);                                        \
+            return (code);                                                   \
+        }                                                                    \
+    } while (0)
+
+int main(void) {
+    BloodAndroidRendererOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.create = mock_renderer_create;
+    ops.resize = mock_renderer_resize;
+    ops.destroy = mock_renderer_destroy;
+    blood_android_set_renderer_ops(&ops);
+
+    // 1. 128-row truth table for blood_android_keyboard_action.
+    for (int mask = 0; mask < 128; mask++) {
+        bool k_wants = (mask & 1) != 0;
+        bool k_open = (mask & 2) != 0;
+        bool k_dismissed = (mask & 4) != 0;
+        bool k_retry = (mask & 8) != 0;
+        bool k_focused = (mask & 16) != 0;
+        bool k_paused = (mask & 32) != 0;
+        bool k_stopped = (mask & 64) != 0;
+        int want = 0;
+        if (k_wants) {
+            want = (k_focused && !k_paused && !k_stopped && !k_dismissed &&
+                    (!k_open || k_retry)) ? 1 : 0;
+        } else {
+            want = k_open ? -1 : 0;
+        }
+        int got = blood_android_keyboard_action(
+            k_wants, k_open, k_dismissed, k_retry, k_focused, k_paused, k_stopped);
+        CHECK(got == want, 1);
+    }
+
+    // 2. Unfocused onResume defers show until onWindowFocusChanged(1).
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_TICK] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        CHECK(g_mock_show_count == 0, 2);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        CHECK(g_mock_show_count == 1, 2);
+        CHECK(g_mock_frame_pending == 1, 2);
+        CHECK(g_mock_frame_post_count >= 1, 2);
+        mock_fire_frame();
+        CHECK(g_mock_show_count == 1, 2);
+        g_mock_callbacks.onNativeWindowResized(&g_mock_activity, &win1);
+        CHECK(g_mock_show_count == 1, 2);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 3. Reversed order: onWindowFocusChanged(1) then onResume.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        CHECK(g_mock_show_count == 0, 3);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        CHECK(g_mock_show_count == 1, 3);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 4. onPause before onWindowFocusChanged(0): EV_BLUR delivered; resume resize
+    // hook focus(1) defers show while configure_in_flight and stale wants_keyboard.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        CHECK(g_mock_show_count == 1, 4);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 4);
+        g_mock_callbacks.onPause(&g_mock_activity);
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = 0u;
+        int blur_before = g_mock_event_kind_counts[BLOOD_ANDROID_EV_BLUR];
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+        CHECK(g_mock_event_kind_counts[BLOOD_ANDROID_EV_BLUR] == blur_before + 1, 4);
+        CHECK(host->window_focused == false, 4);
+        CHECK(host->wants_keyboard == false, 4);
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = 0u;
+        g_mock_resize_hook = mock_hook_resize_focus_1;
+        g_mock_callbacks.onResume(&g_mock_activity);
+        CHECK(g_mock_renderer_resize_count >= 1, 4);
+        CHECK(g_mock_resize_hook_show_count == 1, 4);
+        CHECK(g_mock_show_count == 1, 4);
+        CHECK(host->window_focused == true, 4);
+        CHECK(host->wants_keyboard == false, 4);
+        CHECK(g_mock_hide_count == 0, 4);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 5. Deferred blur_pending + onPause during event_in_flight drains EV_BLUR.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_TICK] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = 0u;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        CHECK(g_mock_show_count == 1, 5);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 5);
+        g_mock_event_hook = mock_hook_pause_then_focus_0;
+        int blur_before = g_mock_event_kind_counts[BLOOD_ANDROID_EV_BLUR];
+        mock_fire_frame();
+        CHECK(g_mock_event_kind_counts[BLOOD_ANDROID_EV_BLUR] == blur_before + 1, 5);
+        CHECK(host->paused == true, 5);
+        CHECK(host->window_focused == false, 5);
+        CHECK(host->wants_keyboard == false, 5);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_TICK] = 0u;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        CHECK(g_mock_show_count == 1, 5);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        g_mock_event_hook = mock_hook_pause_then_focus_0;
+        int blur_before = g_mock_event_kind_counts[BLOOD_ANDROID_EV_BLUR];
+        mock_fire_frame();
+        CHECK(g_mock_event_kind_counts[BLOOD_ANDROID_EV_BLUR] == blur_before + 1, 5);
+        CHECK(host->paused == true, 5);
+        CHECK(host->wants_keyboard == true, 5);
+        CHECK(host->keyboard_open == false, 5);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 6. onWindowFocusChanged(0) hide-versus-retry and deferred hide on unpin.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = 0u;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        CHECK(g_mock_show_count == 1, 6);
+        int hide_before = g_mock_hide_count;
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+        CHECK(g_mock_hide_count == hide_before + 1, 6);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host->keyboard_open == false, 6);
+        CHECK(host->wants_keyboard == false, 6);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        CHECK(g_mock_show_count == 1, 6);
+        int hide_before = g_mock_hide_count;
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+        CHECK(g_mock_hide_count == hide_before, 6);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host->keyboard_open == true, 6);
+        CHECK(host->wants_keyboard == true, 6);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        CHECK(g_mock_show_count == 2, 6);
+        CHECK(host->keyboard_open == true, 6);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_TICK] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = 0u;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        CHECK(g_mock_show_count == 1, 6);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 6);
+        g_mock_event_hook = mock_hook_focus_0;
+        int hide_before = g_mock_hide_count;
+        int blur_before = g_mock_event_kind_counts[BLOOD_ANDROID_EV_BLUR];
+        mock_fire_frame();
+        CHECK(g_mock_event_kind_counts[BLOOD_ANDROID_EV_BLUR] == blur_before + 1, 6);
+        CHECK(g_mock_hide_count == hide_before + 1, 6);
+        CHECK(g_mock_show_count == 1, 6);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 7. Deferred sync_keyboard during configure_in_flight.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        CHECK(g_mock_show_count == 1, 7);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+        CHECK(g_mock_hide_count == 0, 7);
+        CHECK(host->keyboard_open == true, 7);
+        CHECK(host->wants_keyboard == true, 7);
+        int show_before = g_mock_show_count;
+        g_mock_callbacks.onPause(&g_mock_activity);
+        g_mock_resize_hook = mock_hook_resize_focus_1;
+        g_mock_callbacks.onResume(&g_mock_activity);
+        CHECK(g_mock_resize_hook_show_count == show_before, 7);
+        CHECK(g_mock_show_count == show_before + 1, 7);
+        CHECK(host->keyboard_open == true, 7);
+        CHECK(host->window_focused == true, 7);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+        CHECK(host->keyboard_open == true, 7);
+        CHECK(host->wants_keyboard == true, 7);
+        show_before = g_mock_show_count;
+        g_mock_callbacks.onPause(&g_mock_activity);
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = 0u;
+        g_mock_resize_hook = mock_hook_resize_focus_1;
+        g_mock_callbacks.onResume(&g_mock_activity);
+        CHECK(g_mock_resize_hook_show_count == show_before, 7);
+        CHECK(g_mock_show_count == show_before, 7);
+        CHECK(host->wants_keyboard == false, 7);
+        CHECK(g_mock_renderer_resize_count >= 2, 7);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 8. AKEYCODE_BACK preDispatch/DOWN/canceled-UP, tap recovery, drag suppression.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_TICK] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_SCROLL] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_MOVE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_KEY] = 0u;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_KEY_UP] = 0u;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct AInputQueue queue;
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        mock_attach_input(&queue);
+        CHECK(queue.attached == 1, 8);
+        CHECK(queue.callback != NULL, 8);
+        CHECK(g_mock_attach_count == 1, 8);
+        CHECK(g_mock_attach_ident_bad == 0, 8);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 8);
+        int n = g_mock_show_count;
+        CHECK(n == 1, 8);
+
+        mock_send_key(&queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_DOWN, 0, 0);
+        CHECK(host->keyboard_open == true, 8);
+        mock_fire_frame();
+        CHECK(g_mock_show_count == n, 8);
+        mock_send_key(&queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_DOWN, 0, 1);
+        CHECK(host->keyboard_open == true, 8);
+        mock_fire_frame();
+        CHECK(g_mock_show_count == n, 8);
+
+        mock_send_key(&queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, AKEY_EVENT_FLAG_CANCELED, 0);
+        CHECK(host->keyboard_open == true, 8);
+        mock_fire_frame();
+        CHECK(g_mock_show_count == n, 8);
+        mock_send_key(&queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, AKEY_EVENT_FLAG_CANCELED, 1);
+        CHECK(host->keyboard_open == true, 8);
+
+        int finish_before = g_mock_finish_count;
+        mock_send_key(&queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, 0, 1);
+        CHECK(g_mock_finish_count == finish_before, 8);
+        CHECK(host->keyboard_open == false, 8);
+        CHECK(host->keyboard_dismissed == true, 8);
+        mock_fire_frame();
+        CHECK(g_mock_show_count == n, 8);
+
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_MOVE, 100.0f, 200.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 100.0f, 200.0f, 0);
+        CHECK(g_mock_show_count == n, 8);
+        CHECK(host->keyboard_dismissed == true, 8);
+
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(g_mock_show_count == n + 1, 8);
+        CHECK(host->keyboard_open == true, 8);
+
+        finish_before = g_mock_finish_count;
+        mock_send_key(&queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, 0, 0);
+        CHECK(g_mock_finish_count == finish_before + 1, 8);
+        CHECK(g_mock_last_finish_handled == 0, 8);
+        CHECK(host->keyboard_open == false, 8);
+        CHECK(host->keyboard_dismissed == true, 8);
+        mock_fire_frame();
+        CHECK(g_mock_show_count == n + 1, 8);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(g_mock_show_count == n + 2, 8);
+        CHECK(g_mock_predispatch_count > 0, 8);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 9. Silent dismissal + single showSoftInput on fresh focus tap + outside tap hides.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_TICK] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct AInputQueue queue;
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        mock_attach_input(&queue);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        int m = g_mock_show_count;
+        CHECK(m == 1 && host != NULL, 9);
+
+        mock_fire_frame();
+        CHECK(g_mock_show_count == m, 9);
+
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(g_mock_show_count == m + 1, 9);
+
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = 0u;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] = 0u;
+        int hide_before = g_mock_hide_count;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 100.0f, 100.0f, 0);
+        CHECK(g_mock_hide_count == hide_before + 1, 9);
+        CHECK(g_mock_show_count == m + 1, 9);
+        CHECK(host->keyboard_open == false, 9);
+
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        int show_before = g_mock_show_count;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 300.0f, 300.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 301.0f, 301.0f, 0);
+        CHECK(g_mock_show_count == show_before + 1, 9);
+        CHECK(g_mock_show_count == m + 2, 9);
+        CHECK(host->keyboard_open == true, 9);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 10. In-place onNativeWindowCreated and onNativeWindowDestroyed; 11. teardown.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct ANativeWindow win2 = {2, 0, 1080, 1920};
+        struct ANativeWindow win3 = {3, 0, 1080, 1920};
+        struct ANativeWindow win4 = {4, 0, 1080, 1920};
+        struct ANativeWindow win5 = {5, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        CHECK(g_mock_show_count == 1, 10);
+        CHECK(win1.refcount == 2, 10);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 10);
+
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win2);
+        CHECK(g_mock_show_count == 2, 10);
+        CHECK(win1.refcount == 0, 10);
+        CHECK(host->window_focused == true, 10);
+        CHECK(host->keyboard_open == true, 10);
+
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = 0u;
+        int show_before = g_mock_show_count;
+        int hide_before = g_mock_hide_count;
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win3);
+        CHECK(g_mock_show_count == show_before, 10);
+        CHECK(g_mock_hide_count == hide_before + 1, 10);
+        CHECK(win2.refcount == 0, 10);
+        CHECK(host->keyboard_open == false, 10);
+
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        show_before = g_mock_show_count;
+        win3.height = 1800;
+        g_mock_callbacks.onNativeWindowResized(&g_mock_activity, &win3);
+        CHECK(g_mock_show_count == show_before + 1, 10);
+        CHECK(host->keyboard_open == true, 10);
+
+        g_mock_callbacks.onNativeWindowDestroyed(&g_mock_activity, &win3);
+        CHECK(win3.refcount == 0, 10);
+        CHECK(host->window == NULL, 10);
+        CHECK(host->window_focused == true, 10);
+        CHECK(host->keyboard_open == true, 10);
+        show_before = g_mock_show_count;
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win4);
+        CHECK(g_mock_show_count == show_before + 1, 10);
+        CHECK(host->window_focused == true, 10);
+        CHECK(host->keyboard_open == true, 10);
+
+        g_mock_callbacks.onNativeWindowDestroyed(&g_mock_activity, &win4);
+        CHECK(win4.refcount == 0, 10);
+        CHECK(host->window == NULL, 10);
+        CHECK(host->window_focused == true, 10);
+        CHECK(host->keyboard_open == true, 10);
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = 0u;
+        show_before = g_mock_show_count;
+        hide_before = g_mock_hide_count;
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win5);
+        CHECK(g_mock_show_count == show_before, 10);
+        CHECK(g_mock_hide_count == hide_before + 1, 10);
+        CHECK(host->window_focused == true, 10);
+        CHECK(host->keyboard_open == false, 10);
+
+        g_mock_callbacks.onStop(&g_mock_activity);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+        CHECK(g_mock_activity.instance == NULL, 11);
+        CHECK(win1.refcount == 0, 11);
+        CHECK(win2.refcount == 0, 11);
+        CHECK(win3.refcount == 0, 11);
+        CHECK(win4.refcount == 0, 11);
+        CHECK(win5.refcount == 0, 11);
+        CHECK(g_mock_window_underflow == 0, 11);
+        CHECK(g_mock_open_count >= 1, 11);
+        CHECK(g_mock_close_count == g_mock_open_count, 11);
+        CHECK(g_mock_show_flags_bad == 0, 11);
+        CHECK(g_mock_hide_flags_bad == 0, 11);
+        CHECK(g_mock_activity_bad == 0, 11);
+        CHECK(g_mock_renderer_destroy_count >= 1, 11);
+        CHECK(g_mock_renderer_create_count >= 1, 11);
+        CHECK(g_mock_event_count > 0, 11);
+        CHECK(g_mock_snapshot_calls == 0, 11);
+    }
+
+    // 12. EV_UP with deferred configure_pending -> EV_RESIZE 0 hides without showing.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct AInputQueue queue;
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        mock_attach_input(&queue);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 12);
+        CHECK(g_mock_show_count == 1, 12);
+        int show_before = g_mock_show_count;
+        int hide_before = g_mock_hide_count;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        g_mock_hook_window = &win1;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = 0u;
+        g_mock_event_hook = mock_hook_resize_window;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(g_mock_hide_count == hide_before + 1, 12);
+        CHECK(g_mock_show_count == show_before, 12);
+        CHECK(host->keyboard_open == false, 12);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 13. Re-entrant onWindowFocusChanged(1) inside EV_BLUR retries show.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 13);
+        CHECK(g_mock_show_count == 1, 13);
+        int show_before = g_mock_show_count;
+        int hide_before = g_mock_hide_count;
+        g_mock_event_hook = mock_hook_focus_1;
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+        CHECK(g_mock_show_count == show_before + 1, 13);
+        CHECK(g_mock_hide_count == hide_before, 13);
+        CHECK(host->window_focused == true, 13);
+        CHECK(host->keyboard_open == true, 13);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 14. EV_BLUR returns 0 while configure_pending; deferred EV_RESIZE wants keyboard unfocused.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = 0u;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 14);
+        CHECK(g_mock_show_count == 1, 14);
+        int show_before = g_mock_show_count;
+        int hide_before = g_mock_hide_count;
+        g_mock_hook_window = &win1;
+        g_mock_event_hook = mock_hook_resize_window;
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+        CHECK(g_mock_show_count == show_before, 14);
+        CHECK(g_mock_hide_count == hide_before, 14);
+        CHECK(host->window_focused == false, 14);
+        CHECK(host->keyboard_open == true, 14);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        CHECK(g_mock_show_count == show_before + 1, 14);
+        CHECK(g_mock_hide_count == hide_before, 14);
+        CHECK(host->keyboard_open == true, 14);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 15. Back UP while unfocused and blur pending still hides keyboard.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_TICK] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = 0u;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct AInputQueue queue;
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        mock_attach_input(&queue);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 15);
+        CHECK(g_mock_show_count == 1, 15);
+        int hide_before = g_mock_hide_count;
+        g_mock_hook_queue = &queue;
+        g_mock_event_hook = mock_hook_focus_0_send_back_up;
+        mock_fire_frame();
+        CHECK(g_mock_hide_count == hide_before + 1, 15);
+        CHECK(host->keyboard_dismissed == false, 15);
+        CHECK(host->keyboard_open == false, 15);
+        CHECK(host->window_focused == false, 15);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 16. Deferred same-size resize and hideSoftInput replay after EV_BLUR ran
+    // inside onWindowFocusChanged(0).
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_TICK] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = 0u;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open == false, 16);
+        CHECK(g_mock_show_count == 0, 16);
+        int show_before = g_mock_show_count;
+        int hide_before = g_mock_hide_count;
+        g_mock_hook_window = &win1;
+        g_mock_event_hook = mock_hook_focus_1_resize;
+        g_mock_on_show = mock_hook_on_show_focus_0_resize;
+        g_mock_show_focus_0_hide_after = -1;
+        mock_fire_frame();
+        CHECK(g_mock_show_count == show_before + 1, 16);
+        CHECK(g_mock_show_focus_0_hide_after == hide_before, 16);
+        CHECK(g_mock_hide_count == hide_before + 1, 16);
+        CHECK(host->keyboard_open == false, 16);
+        CHECK(host->window_focused == false, 16);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 17. Re-entrant blur while blur_dispatched posts a frame to drain the second blur.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = 0u;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = 0u;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct AInputQueue queue;
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        mock_attach_input(&queue);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 17);
+        CHECK(g_mock_show_count == 1, 17);
+        g_mock_event_hook = mock_hook_down_focus_0;
+        int frame_posts_before = g_mock_frame_post_count;
+        int hide_before = g_mock_hide_count;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        CHECK(g_mock_hide_count == hide_before, 17);
+        CHECK(host->blur_pending == true, 17);
+        CHECK(host->window_focused == false, 17);
+        CHECK(g_mock_frame_post_count == frame_posts_before + 1, 17);
+        CHECK(g_mock_frame_callback != NULL, 17);
+        int blur_before = g_mock_event_kind_counts[BLOOD_ANDROID_EV_BLUR];
+        mock_fire_frame();
+        CHECK(g_mock_event_kind_counts[BLOOD_ANDROID_EV_BLUR] == blur_before + 1, 17);
+        CHECK(g_mock_hide_count == hide_before + 1, 17);
+        CHECK(host->keyboard_open == false, 17);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 18. Deferred focus 0->1 toggle preserves keyboard_retry_show across configure.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = 0u;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 18);
+        CHECK(g_mock_show_count == 1, 18);
+        int show_before = g_mock_show_count;
+        int hide_before = g_mock_hide_count;
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 0);
+        CHECK(host->window_focused == false, 18);
+        CHECK(host->keyboard_open == true, 18);
+        CHECK(g_mock_show_count == show_before, 18);
+        CHECK(g_mock_hide_count == hide_before, 18);
+        g_mock_hook_window = &win1;
+        g_mock_event_hook = mock_hook_resize_window;
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        CHECK(g_mock_show_count == show_before + 1, 18);
+        CHECK(g_mock_hide_count == hide_before, 18);
+        CHECK(host->window_focused == true, 18);
+        CHECK(host->keyboard_open == true, 18);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 19. Back dismissal survives surface replacement, destroy/recreate, and focus(1).
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct ANativeWindow win6 = {6, 0, 1080, 1920};
+        struct ANativeWindow win7 = {7, 0, 1080, 1920};
+        struct AInputQueue queue;
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        mock_attach_input(&queue);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 19);
+        CHECK(g_mock_show_count == 1, 19);
+        mock_send_key(&queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, 0, 1);
+        CHECK(host->keyboard_open == false, 19);
+        CHECK(host->keyboard_dismissed == true, 19);
+        int show_after_dismiss = g_mock_show_count;
+        CHECK(show_after_dismiss == 1, 19);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win6);
+        CHECK(win1.refcount == 0, 19);
+        CHECK(host->keyboard_open == false, 19);
+        CHECK(host->keyboard_dismissed == true, 19);
+        CHECK(host->wants_keyboard == true, 19);
+        CHECK(g_mock_show_count == show_after_dismiss, 19);
+        g_mock_callbacks.onNativeWindowDestroyed(&g_mock_activity, &win6);
+        CHECK(win6.refcount == 0, 19);
+        CHECK(host->window == NULL, 19);
+        CHECK(host->keyboard_dismissed == true, 19);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win7);
+        CHECK(host->keyboard_dismissed == true, 19);
+        CHECK(host->wants_keyboard == true, 19);
+        CHECK(g_mock_show_count == show_after_dismiss, 19);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        CHECK(host->keyboard_dismissed == true, 19);
+        CHECK(host->keyboard_open == false, 19);
+        CHECK(g_mock_show_count == show_after_dismiss, 19);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(g_mock_show_count == show_after_dismiss + 1, 19);
+        CHECK(host->keyboard_open == true, 19);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+        CHECK(win1.refcount == 0, 19);
+        CHECK(win6.refcount == 0, 19);
+        CHECK(win7.refcount == 0, 19);
+        CHECK(g_mock_window_underflow == 0, 19);
+    }
+
+    // 20. Re-entrant Back UP during EV_UP wins for both pre == 1 and pre == 0.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_TICK] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct AInputQueue queue;
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        mock_attach_input(&queue);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 20);
+        CHECK(g_mock_show_count == 1, 20);
+        int show_before = g_mock_show_count;
+        g_mock_hook_queue = &queue;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        g_mock_event_hook = mock_hook_send_back_up_pre1;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(host->keyboard_open == false, 20);
+        CHECK(host->keyboard_dismissed == true, 20);
+        CHECK(g_mock_show_count == show_before, 20);
+        mock_fire_frame();
+        CHECK(g_mock_show_count == show_before, 20);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(host->keyboard_open == true, 20);
+        CHECK(g_mock_show_count == show_before + 1, 20);
+        int show_reopened = g_mock_show_count;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        g_mock_event_hook = mock_hook_send_back_up_pre0;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(host->keyboard_open == false, 20);
+        CHECK(host->keyboard_dismissed == true, 20);
+        CHECK(g_mock_show_count == show_reopened, 20);
+        mock_fire_frame();
+        CHECK(g_mock_show_count == show_reopened, 20);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 21. Replay cap defers the sixth keyboard sync to a pending frame while
+    // alternating focus flips prove keyboard_sync_in_flight prevents nesting.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = 0u;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_TICK] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_BLUR] = 0u;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open == false, 21);
+        CHECK(host->wants_keyboard == false, 21);
+        CHECK(host->window_focused == true, 21);
+        CHECK(g_mock_show_count == 0 && g_mock_hide_count == 0, 21);
+        CHECK(g_mock_frame_pending == 1, 21);
+        int show_before = g_mock_show_count;
+        int hide_before = g_mock_hide_count;
+        int frame_before = g_mock_frame_post_count;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_ime_max_depth = 0;
+        g_mock_alt_remaining = 5;
+        g_mock_on_show = mock_hook_ime_alt_show;
+        g_mock_on_hide = mock_hook_ime_alt_hide;
+        g_mock_event_hook = mock_hook_tick_focus_1;
+        mock_fire_frame();
+        CHECK(g_mock_ime_max_depth == 1, 21);
+        CHECK(g_mock_alt_remaining == 0, 21);
+        CHECK(g_mock_show_count - show_before == 3, 21);
+        CHECK(g_mock_hide_count - hide_before == 2, 21);
+        CHECK((g_mock_show_count - show_before) + (g_mock_hide_count - hide_before) ==
+              1 + (int)BLOOD_ANDROID_MAX_CONFIGURE_REPLAYS, 21);
+        CHECK(host->keyboard_open == true, 21);
+        CHECK(host->wants_keyboard == false, 21);
+        CHECK(host->window_focused == false, 21);
+        CHECK(host->keyboard_sync_in_flight == false, 21);
+        CHECK(g_mock_frame_post_count == frame_before + 1, 21);
+        CHECK(g_mock_frame_pending == 1, 21);
+        int total_before_frame = (g_mock_show_count - show_before) +
+                                 (g_mock_hide_count - hide_before);
+        mock_fire_frame();
+        CHECK(g_mock_ime_max_depth == 1, 21);
+        CHECK(g_mock_show_count - show_before == 3, 21);
+        CHECK(g_mock_hide_count - hide_before == 3, 21);
+        CHECK((g_mock_show_count - show_before) + (g_mock_hide_count - hide_before) ==
+              total_before_frame + 1, 21);
+        CHECK((g_mock_show_count - show_before) + (g_mock_hide_count - hide_before) ==
+              2 + (int)BLOOD_ANDROID_MAX_CONFIGURE_REPLAYS, 21);
+        CHECK(host->keyboard_open == false, 21);
+        CHECK(host->keyboard_sync_in_flight == false, 21);
+        CHECK(g_mock_frame_post_count == frame_before + 1, 21);
+        CHECK(g_mock_frame_pending == 0, 21);
+        CHECK(g_mock_show_flags_bad == 0 && g_mock_hide_flags_bad == 0, 21);
+        CHECK(g_mock_activity_bad == 0, 21);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
+    // 22. Queued Back UP between ACTION_DOWN and ACTION_UP suppresses tap reopen
+    // for both pre == 1 and pre == 0.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] =
+            BLOOD_ANDROID_REQ_WANTS_KEYBOARD | BLOOD_ANDROID_REQ_WANTS_FRAME;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_TICK] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct AInputQueue queue;
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        mock_attach_input(&queue);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 22);
+        CHECK(g_mock_show_count == 1, 22);
+        int show_before = g_mock_show_count;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_key(&queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, 0, 1);
+        CHECK(host->keyboard_open == false, 22);
+        CHECK(host->keyboard_dismissed == true, 22);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(host->keyboard_open == false, 22);
+        CHECK(host->keyboard_dismissed == true, 22);
+        CHECK(g_mock_show_count == show_before, 22);
+        mock_fire_frame();
+        CHECK(host->keyboard_open == false, 22);
+        CHECK(host->keyboard_dismissed == true, 22);
+        CHECK(g_mock_show_count == show_before, 22);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(host->keyboard_open == true, 22);
+        CHECK(g_mock_show_count == show_before + 1, 22);
+        int show_reopened = g_mock_show_count;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_key(&queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, 0, 0);
+        CHECK(host->keyboard_open == false, 22);
+        CHECK(host->keyboard_dismissed == true, 22);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(host->keyboard_open == false, 22);
+        CHECK(host->keyboard_dismissed == true, 22);
+        CHECK(g_mock_show_count == show_reopened, 22);
+        mock_fire_frame();
+        CHECK(host->keyboard_open == false, 22);
+        CHECK(host->keyboard_dismissed == true, 22);
+        CHECK(g_mock_show_count == show_reopened, 22);
+        g_mock_event_hook = NULL;
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+        CHECK(win1.refcount == 0, 22);
+        CHECK(g_mock_window_underflow == 0, 22);
+    }
+
+    // 23. Fresh tap whose EV_DOWN opens the keyboard, then Back UP arrives before
+    // ACTION_UP, must not reopen on ACTION_UP.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = 0u;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = 0u;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct AInputQueue queue;
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        mock_attach_input(&queue);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open == false, 23);
+        CHECK(g_mock_show_count == 0, 23);
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        CHECK(host->keyboard_open == true, 23);
+        CHECK(host->keyboard_shown_in_tap == true, 23);
+        int show_before = g_mock_show_count;
+        CHECK(show_before == 1, 23);
+        mock_send_key(&queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, 0, 1);
+        CHECK(host->keyboard_open == false, 23);
+        CHECK(host->keyboard_dismissed == true, 23);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(host->keyboard_open == false, 23);
+        CHECK(host->keyboard_dismissed == true, 23);
+        mock_fire_frame();
+        CHECK(host->keyboard_open == false, 23);
+        CHECK(g_mock_show_count == show_before, 23);
+        g_mock_event_hook = NULL;
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+        CHECK(win1.refcount == 0, 23);
+        CHECK(g_mock_window_underflow == 0, 23);
+    }
+
+    // 24. Re-entrant Back UP fired during EV_DOWN suppresses tap reopen.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct AInputQueue queue;
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        mock_attach_input(&queue);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 24);
+        CHECK(g_mock_show_count == 1, 24);
+        int show_before = g_mock_show_count;
+        g_mock_hook_queue = &queue;
+        g_mock_event_hook = mock_hook_send_back_up_on_down;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        CHECK(host->keyboard_open == false, 24);
+        CHECK(host->keyboard_dismissed == true, 24);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(host->keyboard_open == false, 24);
+        CHECK(host->keyboard_dismissed == true, 24);
+        CHECK(g_mock_show_count == show_before, 24);
+        mock_fire_frame();
+        CHECK(host->keyboard_open == false, 24);
+        CHECK(g_mock_show_count == show_before, 24);
+        g_mock_event_hook = NULL;
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+        CHECK(win1.refcount == 0, 24);
+        CHECK(g_mock_window_underflow == 0, 24);
+    }
+
+    // 25. Re-entrant Back UP fired during EV_MOVE (sub-slop move) suppresses tap reopen.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_MOVE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct AInputQueue queue;
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        mock_attach_input(&queue);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 25);
+        CHECK(g_mock_show_count == 1, 25);
+        int show_before = g_mock_show_count;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        g_mock_hook_queue = &queue;
+        g_mock_event_hook = mock_hook_send_back_up_on_move;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_MOVE, 101.0f, 100.0f, 0);
+        CHECK(host->keyboard_open == false, 25);
+        CHECK(host->keyboard_dismissed == true, 25);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 101.0f, 100.0f, 0);
+        CHECK(host->keyboard_open == false, 25);
+        CHECK(host->keyboard_dismissed == true, 25);
+        CHECK(g_mock_show_count == show_before, 25);
+        mock_fire_frame();
+        CHECK(host->keyboard_open == false, 25);
+        CHECK(g_mock_show_count == show_before, 25);
+        g_mock_event_hook = NULL;
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+        CHECK(win1.refcount == 0, 25);
+        CHECK(g_mock_window_underflow == 0, 25);
+    }
+
+    // 26. Positive control: a clean tap after Back dismissal still reopens the keyboard.
+    {
+        mock_new_activity();
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_RESIZE] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_FOCUS] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct AInputQueue queue;
+        g_mock_callbacks.onStart(&g_mock_activity);
+        g_mock_callbacks.onResume(&g_mock_activity);
+        g_mock_callbacks.onWindowFocusChanged(&g_mock_activity, 1);
+        g_mock_callbacks.onNativeWindowCreated(&g_mock_activity, &win1);
+        mock_attach_input(&queue);
+        BloodAndroidHost *host = (BloodAndroidHost *)g_mock_activity.instance;
+        CHECK(host != NULL && host->keyboard_open, 26);
+        CHECK(g_mock_show_count == 1, 26);
+        int show_before = g_mock_show_count;
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_key(&queue, AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, 0, 1);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(host->keyboard_open == false, 26);
+        CHECK(host->keyboard_dismissed == true, 26);
+        CHECK(g_mock_show_count == show_before, 26);
+        mock_fire_frame();
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(host->keyboard_open == true, 26);
+        CHECK(host->keyboard_dismissed == false, 26);
+        CHECK(g_mock_show_count == show_before + 1, 26);
+        g_mock_event_hook = NULL;
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+        CHECK(win1.refcount == 0, 26);
+        CHECK(g_mock_window_underflow == 0, 26);
+    }
+
+    printf("native_activity_test: ok\n");
+    return 0;
+}
+"#
+        let test_c: str = td.join("native_activity_test.c")?
+        std.sys.write_text(test_c, harness)?
+        let inc_arg: str = "-I${td.path()}"
+        let bin: str = td.join("native_activity_test")?
+        let args: Vec<str> = [
+            "-std=c23",
+            "-Wall",
+            "-Wextra",
+            "-Wshadow",
+            "-Werror",
+            inc_arg,
+            "-Ipkg/ui/android/host/test_stubs",
+            "-I.",
+            test_c,
+            "-lm",
+        ]
+        if osy == 0u8 { args.push("-pthread") }
+        args.push("-o")
+        args.push(bin.clone())
+        let built = run_cmd(cc, args)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run_cmd(bin, [])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+        assert ran.stdout.contains("native_activity_test: ok")
+    }
+}

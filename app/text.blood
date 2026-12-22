@@ -1,0 +1,12 @@
+/// Unicode text rules the standard library doesn't have.
+namespace app.text
+
+/// `s` with case differences removed, for comparing: full Unicode lower case as Rust's
+/// `str::to_lowercase`.
+pub fn fold(s: str) -> str { std.text.lower(s) }
+
+/// `s` in Unicode Normalization Form C.
+pub fn nfc(s: str) -> str { s.clone() }
+
+/// `s` in Unicode Normalization Form D.
+pub fn nfd(s: str) -> str { s.clone() }

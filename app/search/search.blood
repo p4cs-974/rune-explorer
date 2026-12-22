@@ -1,0 +1,34 @@
+/// Searching below a folder, by name or in contents, with the built-in search or the Blood Tools.
+namespace app.search
+
+/// A search stops here and says so.
+pub const MAX_RESULTS: u64 = 100_000
+
+@derive(Copy, Eq, Show)
+pub enum What { Names, Contents }
+
+@derive(Eq, Show)
+pub struct Query {
+    /// The folder searched, with everything below it, spelled as the user's Location is.
+    pub root: str
+    /// Never blank.
+    pub text: str
+    pub what: app.search.What = .Names
+    /// Search hidden items too.
+    pub hidden: bool = false
+}
+
+/// What a finished search did not cover, so the list can say it.
+@derive(Eq, Show)
+pub struct Summary {
+    /// Folders and files that couldn't be read.
+    pub unreadable: u64 = 0
+    /// iCloud items whose contents aren't on this Mac.
+    pub not_downloaded: u64 = 0
+    /// It stopped at `MAX_RESULTS`.
+    pub capped: bool = false
+    /// The Blood Tools failed after finding something: there may be more.
+    pub stopped_early: bool = false
+    /// Why the Blood Tools, though turned on, didn't do this search.
+    pub blood_failed: Option<str> = .None
+}

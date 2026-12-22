@@ -1,0 +1,6 @@
+/// The system calls Blood's standard library doesn't have.
+namespace app.native
+
+pub shareable extern service Native {
+    fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 = "mkfifo"
+}

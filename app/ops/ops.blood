@@ -1,0 +1,166 @@
+/// File operations: what the user asks for (`Request`), the Operation Queue that tracks each
+/// running one (`queue`), and the Undo History that reverses them (`undo`).
+///
+/// Inside out: `names` has the pure naming rules, `fs` makes every system call, `undo` is the pure
+/// history, `archive` reads and writes ZIPs, `job` runs one `Request` to an `Outcome` on a worker
+/// thread, and `queue` is the UI thread's side of it.
+namespace app.ops
+
+/// An item's identity where it is now. `size` and `mtime_ns` are 0 for folders, whose own change
+/// with what is put in them.
+@derive(Copy, Eq, Show)
+pub struct FileId {
+    pub dev: u64
+    pub ino: u64
+    pub size: u64
+    pub mtime_ns: i64
+}
+
+/// What the user asked for. Paths are absolute and spelled as the user's Location spells them;
+/// `into` is a folder.
+@derive(Eq, Show)
+pub enum Request {
+    /// An item already in `into` gets Finder's copy name and never asks; any other existing name asks.
+    Copy { items: Vec<str>, into: str }
+    /// A rename on the same volume, copy then delete across volumes. An item already in `into` is
+    /// left alone; an existing name asks.
+    Move { items: Vec<str>, into: str }
+    /// Copies each item beside itself with Finder's copy name. Never asks.
+    Duplicate { items: Vec<str> }
+    /// A taken name is refused (`Outcome.refused`), never overwritten.
+    Rename { item: str, to: str }
+    BatchRename { items: Vec<(str, str)> }
+    /// Creates `untitled folder`, then `untitled folder 2`.
+    NewFolder { into: str }
+    Trash { items: Vec<str> }
+    /// Deletes outright. Records nothing: it can't be undone.
+    Delete { items: Vec<str> }
+    /// Puts `items` in a new ZIP in `into`.
+    Compress { items: Vec<str>, into: str }
+    /// Extracts each ZIP into the folder it is in.
+    Extract { items: Vec<str> }
+    /// Reverses the record's steps, last first: an undo or a redo.
+    Revert(Record)
+}
+
+/// What the Undo History does with a finished job's steps.
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    /// A new operation: recorded for undo, and it clears redo.
+    Forward
+    /// Its steps become the redo record.
+    Undo
+    /// Its steps become the undo record again, keeping the rest of redo.
+    Redo
+}
+
+/// One change a job made on disk. `id` is the item's identity where it ended up.
+@derive(Eq, Show)
+pub enum Step {
+    /// Renamed or moved, on any volume.
+    Moved { from: str, to: str, id: app.ops.FileId }
+    /// A copy was made at `to`, or an archive, or what came out of one.
+    Copied { to: str, id: app.ops.FileId }
+    /// A new empty folder.
+    Created { path: str, id: app.ops.FileId }
+    /// An empty folder was removed.
+    Removed { path: str, id: app.ops.FileId }
+    /// `in_trash` is where the Trash put it.
+    Trashed { from: str, in_trash: str, id: app.ops.FileId }
+    /// Put back from the Trash.
+    Untrashed { in_trash: str, to: str, id: app.ops.FileId }
+}
+
+/// One undoable entry: the operation's verb and what it changed, in the order it changed it.
+@derive(Eq, Show)
+pub struct Record {
+    pub label: str
+    pub steps: Vec<app.ops.Step>
+}
+
+/// How a job ended. `steps` are exactly what changed on disk, in order, also after a cancel or an
+/// error part way.
+@derive(Eq, Show)
+pub struct Outcome {
+    /// "Copy", "Move", "Rename", "Batch Rename", "Duplicate", "New Folder", "Compress", "Extract",
+    /// "Move to Trash" or "Delete".
+    pub label: str = ""
+    pub steps: Vec<app.ops.Step> = []
+    /// Items the job put in place, for the UI to select. Empty for Trash and Delete.
+    pub placed: Vec<str> = []
+    /// Items deleted outright.
+    pub deleted: Vec<str> = []
+    /// Items an undo or redo left alone, and why ("changed since").
+    pub skipped: Vec<(str, str)> = []
+    /// Steps an undo or redo meant to reverse but couldn't, in the record's order.
+    pub remaining: Vec<app.ops.Step> = []
+    /// Items that kept their meaning but not their identity, old to new.
+    pub remapped: Vec<(app.ops.FileId, app.ops.FileId)> = []
+    /// Failures, one line each ("Couldn’t copy “a.txt”: Permission denied").
+    pub errors: Vec<str> = []
+    pub cancelled: bool = false
+    /// Rename only: why the name was refused. Nothing changed.
+    pub refused: Option<str> = .None
+}
+
+/// A Name Clash: an incoming item meets an existing one of the same name in the destination.
+@derive(Eq, Show)
+pub struct Clash {
+    pub name: str
+    /// The destination folder.
+    pub into: str
+    pub incoming_is_dir: bool
+    pub existing_is_dir: bool
+}
+
+/// Merge is offered only when both are folders.
+pub fn Clash.can_merge(c: Clash) -> bool { c.incoming_is_dir && c.existing_is_dir }
+
+@derive(Copy, Eq, Show)
+pub enum Choice {
+    /// The incoming item takes `name 2.ext`, then `name 3.ext`.
+    KeepBoth
+    /// The existing item goes to the Trash, so undo can bring it back.
+    Replace
+    Skip
+    /// Folders only: the incoming folder's contents go into the existing one, asking again inside.
+    Merge
+}
+
+/// The answer to one `Clash`. `apply_to_all` uses it for the rest of the job's clashes: for folder
+/// pairs if it is Merge, for every clash otherwise.
+@derive(Copy, Eq, Show)
+pub struct Answer {
+    pub choice: app.ops.Choice
+    pub apply_to_all: bool = false
+}
+
+/// `a` as `app.Gauges.answer` holds it, never 0.
+pub fn Answer.pack(a: Answer) -> u8 {
+    let choice: u8 = match a.choice { .KeepBoth => 1, .Replace => 2, .Skip => 3, .Merge => 4 }
+    if a.apply_to_all { choice + 8 } else { choice }
+}
+
+pub fn Answer.unpack(n: u8) -> Option<Answer> {
+    let choice: Choice = match n % 8 { 1 => .KeepBoth, 2 => .Replace, 3 => .Skip, 4 => .Merge, _ => return .None }
+    .Some(Answer { choice, apply_to_all: n >= 8 })
+}
+
+/// Totals are 0 until counted.
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    pub items_done: u64 = 0
+    pub items_total: u64 = 0
+    pub bytes_done: u64 = 0
+    pub bytes_total: u64 = 0
+}
+
+test "every answer survives packing" {
+    for all in [false, true] {
+        for choice in [Choice.KeepBoth, .Replace, .Skip, .Merge] {
+            let answer = Answer { choice, apply_to_all: all }
+            assert Answer.unpack(answer.pack()) == .Some(answer)
+        }
+    }
+    assert Answer.unpack(0) is .None
+}

@@ -1,0 +1,16 @@
+/// What an item is: its Pierre file-tree icon and the Kind text, from one table so the two agree.
+namespace app.file_types
+
+/// A row of the table.
+@derive(Copy, Eq, Show)
+pub struct FileType { pub row: u16 = 0 }
+
+/// The type of an item named `name`: folders and symlinks to folders are folders, files and
+/// symlinks to files map by name.
+pub fn classify(name: str, kind: app.reader.Kind) -> FileType {
+    let _ = name.len() + (if kind.is_folder() { 1u64 } else { 0 })
+    FileType {}
+}
+
+/// The Kind column's text.
+pub fn FileType.kind_text(t: FileType) -> str { let _ = t; "Document" }

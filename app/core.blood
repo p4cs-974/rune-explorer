@@ -1,0 +1,254 @@
+/// What every module shares: the error type, the services workers may use, the effects the UI
+/// thread's code asks for (`Tx`) and what a background worker holds (`Ctx`).
+///
+/// The UI thread owns `app.state.State`, which is plain data: no channels, locks or tasks. State
+/// code never starts a thread and never blocks. It records what it wants in a `Tx`; `app.main`
+/// carries that out after each turn, runs each `Job` on its own thread and hands the `Event`s it
+/// sends back to `app.state`. Tests do the same with `app.harness`.
+namespace app
+
+/// Why something failed. `message` is what the user reads, without the path.
+@derive(Eq, Show)
+pub struct Fault {
+    pub kind: std.sys.IoKind
+    pub message: str
+}
+
+/// `error` as the app reports it.
+pub fn Fault.of(error: std.sys.IoError) -> Fault { Fault { kind: error.kind, message: error.kind.message() } }
+
+/// The failure errno `code` names.
+pub fn Fault.errno(code: i32) -> Fault { Fault.of(std.sys.io_of(code, "")) }
+
+/// A failure only its message describes.
+pub fn Fault.other(message: str) -> Fault { Fault { kind: .Other { code: 0 }, message: message.clone() } }
+
+/// What a worker fails with when it notices it was cancelled.
+pub fn Fault.cancelled() -> Fault { Fault { kind: .Other { code: std.os.EINTR }, message: "Cancelled" } }
+
+pub fn Fault.is_cancelled(f: Fault) -> bool { f.kind is .Other { code } && code == std.os.EINTR }
+
+/// Names one background job for the process's life.
+@derive(Copy, Eq, Show)
+pub struct TaskId { pub n: u64 = 0 }
+
+/// Work for a thread of its own. The job's own module runs it.
+pub enum Job {
+    /// Lists a folder.
+    Read { path: str }
+    Search { query: app.search.Query, blood: bool }
+    Operation(app.ops.Request)
+    Preview { path: str }
+    Blood(app.blood_tools.Task)
+    /// Which of these folders answer, for restoring windows.
+    FoldersThere { paths: Vec<str> }
+    /// Opens an item with its default app.
+    Open { path: str }
+    Viewer { set: Option<bool> }
+}
+
+/// What a job tells the UI thread, with the id of the job.
+pub struct Event {
+    pub task: TaskId
+    pub news: News
+}
+
+pub enum News {
+    Read(app.reader.Update)
+    Progress(app.ops.Progress)
+    Clash(app.ops.Clash)
+    Finished(app.ops.Outcome)
+    Previewed(app.preview.load.Loaded)
+    Blood(app.blood_tools.News)
+    FolderThere { path: str }
+    /// The Default File Viewer: whether it is this app, or why that couldn't be read or changed.
+    Viewer { ours: Option<bool>, problem: Option<str> }
+    /// Something the user asked for failed: one line for the titlebar.
+    Notice { text: str }
+    /// The job is over: nothing more comes from it.
+    Ended
+}
+
+/// The end of the wake pipe that workers write to. `fd` is -1 when nothing waits (tests).
+@derive(Copy)
+pub struct Wake { pub fd: i32 = -1 }
+
+pub fn Wake.ring(w: Wake) needs { std.os.Libc } {
+    if w.fd < 0 { return }
+    let one: buf<u8> = std.buf.one<u8>(1)
+    let _ = std.os.Libc.write(w.fd, std.buf.view_of<u8>(one)) catch { std.os.Errno { .. } => 0 }
+}
+
+/// What a job and the UI thread both touch while it runs.
+pub struct Gauges {
+    pub stop: Atomic<bool>
+    /// The UI's answer to the clash the job waits on: 0 for none yet (`app.ops.Answer.pack`).
+    pub answer: Atomic<u8>
+    pub items_done: Atomic<u64>
+    pub items_total: Atomic<u64>
+    pub bytes_done: Atomic<u64>
+    pub bytes_total: Atomic<u64>
+    /// When progress was last sent, in `std.sys.Clock.now()` nanoseconds.
+    pub reported: Atomic<i64>
+}
+
+pub fn Gauges.new() -> Shared<Gauges> {
+    Shared.new<Gauges>(Gauges {
+        stop: Atomic.new<bool>(false)
+        answer: Atomic.new<u8>(0)
+        items_done: Atomic.new<u64>(0)
+        items_total: Atomic.new<u64>(0)
+        bytes_done: Atomic.new<u64>(0)
+        bytes_total: Atomic.new<u64>(0)
+        reported: Atomic.new<i64>(0)
+    })
+}
+
+/// What a running job holds. Give each thread it starts its own `share()`, and `release` each.
+pub struct Ctx {
+    pub id: TaskId
+    pub gauges: Shared<Gauges>
+    pub out: std.sync.Sink<Event>
+    pub wake: Wake
+}
+
+pub fn Ctx.share(c: Ctx) -> Ctx { Ctx { id: c.id, gauges: c.gauges.share(), out: c.out.share(), wake: c.wake } }
+
+pub fn Ctx.release(move c: Ctx) {
+    let Ctx { gauges, out, .. } = move c
+    Shared.release<Gauges>(move gauges)
+    std.sync.Sink.release<Event>(move out)
+}
+
+/// Whether to stop now. Cheap: look before each item and between chunks of a large file.
+pub fn Ctx.cancelled(c: Ctx) -> bool { Shared.with<Gauges, bool>(c.gauges) { g => g.stop.load(.Relaxed) } }
+
+pub fn Ctx.cancel(c: Ctx) { Shared.with<Gauges, ()>(c.gauges) { g => g.stop.store(true, .Relaxed) } }
+
+/// Sends `news` and wakes the UI. Nothing once the job is cancelled, except how it ended.
+pub fn Ctx.send(c: Ctx, move news: News) needs { std.os.Libc } {
+    if c.cancelled() && !(news is .Finished(_) | .Ended) { return }
+    let _ = c.out.send(Event { task: c.id, news: move news })
+    c.wake.ring()
+}
+
+/// `items` more items and `bytes` more bytes are in place.
+pub fn Ctx.did(c: Ctx, items: u64, bytes: u64) {
+    Shared.with<Gauges, ()>(c.gauges) { g =>
+        let _ = g.items_done.fetch_add(items, .Relaxed)
+        let _ = g.bytes_done.fetch_add(bytes, .Relaxed)
+    }
+}
+
+/// The services a worker may use. Functions needing the disk, a clock, a process or a thread say
+/// `needs { app.World }`; pure functions say nothing.
+pub bundle World = { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, app.native.Native }
+
+/// Effects one turn of UI-thread code asks for, in order.
+pub enum Effect {
+    /// Gives the keyboard to the element whose key is `key`, once it is drawn.
+    Focus { key: str }
+    Blur
+    Start { task: TaskId, job: Job }
+    Cancel(TaskId)
+    Answer { task: TaskId, answer: app.ops.Answer }
+    /// Puts text on the clipboard.
+    Copy { text: str }
+    /// Puts files on the clipboard, as the system's own file manager does.
+    CopyFiles { paths: Vec<str> }
+    /// Scrolls the list `key` just enough to show row `row`.
+    Reveal { key: str, row: u64 }
+    /// Scrolls the list `key` to `y` points from its top.
+    ScrollTo { key: str, y: f32 }
+    /// Another turn this many milliseconds from now.
+    WakeAfter { ms: u64 }
+    Quit
+}
+
+/// What a turn of UI-thread code may ask for, and the facts about this turn it may read.
+pub struct Tx {
+    pub effects: Vec<Effect> = []
+    /// Seconds since the app started.
+    pub now: f64 = 0.0
+    /// The key of the element that has the keyboard, "" for none.
+    pub focused: str = ""
+    /// The files on the clipboard as this turn began.
+    pub clipboard: Vec<str> = []
+    priv last: u64 = 0
+}
+
+/// A number no other task, Pane or window has.
+pub fn Tx.fresh(mut tx: Tx) -> u64 { tx.last += 1; tx.last }
+
+/// Runs `job` on a thread of its own and returns the id its events will carry.
+pub fn Tx.start(mut tx: Tx, move job: Job) -> TaskId {
+    let task = TaskId { n: tx.fresh() }
+    tx.effects.push(.Start { task, job: move job })
+    task
+}
+
+pub fn Tx.cancel(mut tx: Tx, task: TaskId) { tx.effects.push(.Cancel(task)) }
+
+/// Focuses the element `key`. `tx.focused` says so at once.
+pub fn Tx.focus(mut tx: Tx, key: str) {
+    tx.focused = key.clone()
+    tx.effects.push(.Focus { key: key.clone() })
+}
+
+pub fn Tx.blur(mut tx: Tx) {
+    tx.focused = ""
+    tx.effects.push(.Blur)
+}
+
+pub fn Tx.copy_text(mut tx: Tx, text: str) { tx.effects.push(.Copy { text: text.clone() }) }
+
+pub fn Tx.wake_after(mut tx: Tx, ms: u64) { tx.effects.push(.WakeAfter { ms }) }
+
+/// The last part of `path`, or "/" for the root.
+pub fn leaf(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    if start == end { "/" } else { path[start..end].clone() }
+}
+
+/// The folder `path` is in; the root is in itself.
+pub fn parent(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { "/" } else { path[0..end].clone() }
+}
+
+/// `name` in folder `dir`.
+pub fn join(dir: str, name: str) -> str { if dir.ends_with("/") { "${dir}${name}" } else { "${dir}/${name}" } }
+
+test "leaf, parent and join take paths apart and together" {
+    for (path, dir, name) in [("/a/b.txt", "/a", "b.txt"), ("/a", "/", "a"), ("/", "/", "/"), ("/a/b/", "/a", "b")] {
+        assert app.parent(path) == dir
+        assert app.leaf(path) == name
+    }
+    assert app.join("/", "a") == "/a"
+    assert app.join("/a", "b") == "/a/b"
+}
+
+test "a job's events reach the channel until it is cancelled" {
+    provide { app.World } {
+        let events = std.sync.Channel.unbounded<app.Event>()
+        let ctx = app.Ctx { id: app.TaskId { n: 7 }, gauges: app.Gauges.new(), out: events.sink(), wake: app.Wake {} }
+        ctx.send(.Notice { text: "one" })
+        ctx.cancel()
+        ctx.send(.Notice { text: "two" })
+        ctx.send(.Ended)
+        let seen: Vec<str> = []
+        while events.try_recv() is .Ok(event) {
+            assert event.task.n == 7
+            seen.push(match event.news { .Notice { text } => text.clone(), .Ended => "ended", _ => "?" })
+        }
+        assert seen == ["one", "ended"]
+        app.Ctx.release(move ctx)
+        std.sync.Channel.release<app.Event>(move events)
+    }
+}

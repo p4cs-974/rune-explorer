@@ -1,0 +1,38 @@
+/// Key presses and the chords the app's shortcuts are made of.
+namespace app.keys
+
+@derive(Copy, Eq, Show)
+pub struct Mods {
+    /// ⌘ on macOS, Ctrl elsewhere.
+    pub cmd: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    /// Ctrl on macOS; Super elsewhere.
+    pub ctrl: bool = false
+}
+
+pub fn Mods.none(m: Mods) -> bool { m == Mods {} }
+
+@derive(Copy, Eq, Show)
+pub enum Key {
+    /// The code point on the key without modifiers, lower case: `b` for ⌥⌘B.
+    Char(u32)
+    Enter, Escape, Tab, Backspace, Delete
+    Left, Right, Up, Down, Home, End, PageUp, PageDown
+    /// F1 is 1.
+    Function(u8)
+}
+
+/// A key press. `text` is what it types ("B", "é"), "" for none.
+@derive(Eq, Show)
+pub struct Press {
+    pub key: app.keys.Key
+    pub mods: app.keys.Mods = Mods {}
+    pub text: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct Chord {
+    pub key: app.keys.Key
+    pub mods: app.keys.Mods = Mods {}
+}

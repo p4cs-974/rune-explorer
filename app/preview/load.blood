@@ -1,0 +1,40 @@
+/// Loads what the Preview Panel shows of an item, on a worker thread.
+namespace app.preview.load
+
+/// Facts shown above the preview.
+@derive(Eq, Show)
+pub struct Meta {
+    /// Kind text from `app.file_types`.
+    pub kind_text: str
+    pub size: u64 = 0
+    /// Unix seconds; 0 when unknown.
+    pub created: i64 = 0
+    pub modified: i64 = 0
+    /// Displayed pixel size, when known.
+    pub dimensions: Option<(u32, u32)> = .None
+}
+
+/// Decoded pixels, 8-bit RGBA with straight alpha, row by row from the top.
+pub struct Pixels {
+    pub width: u32
+    pub height: u32
+    pub rgba: buf<u8>
+}
+
+pub enum Body {
+    /// Folder: facts only.
+    Empty
+    Text { text: str, truncated: bool }
+    Markdown { text: str, truncated: bool }
+    /// An image, or the first page of a PDF.
+    Picture(app.preview.load.Pixels)
+    /// Nothing here can draw it: the panel offers the system's own viewer.
+    Native
+    Media { audio: bool }
+    Failed(str)
+}
+
+pub struct Loaded {
+    pub meta: app.preview.load.Meta
+    pub body: app.preview.load.Body
+}

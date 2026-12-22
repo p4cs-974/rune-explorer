@@ -1,0 +1,50 @@
+/// Lists folders on a worker thread, and the `Entry` every list row shows.
+namespace app.reader
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Dir
+    File
+    Symlink
+    /// A symlink to a folder: opens like one.
+    SymlinkDir
+    Other
+}
+
+/// Folders and symlinks to folders: listed with the folders, opened in place.
+pub fn Kind.is_folder(k: Kind) -> bool { k is .Dir | .SymlinkDir }
+
+@derive(Eq, Show)
+pub struct Entry {
+    /// Its name in the folder or, for a search result, its path below the searched folder
+    /// ("src/main.rs"). Unique in its listing.
+    pub name: str
+    pub kind: Kind
+    /// Icon and Kind text, looked up once on the worker thread: an index `app.file_types` gives out.
+    pub ty: app.file_types.FileType
+    pub size: u64 = 0
+    /// Unix seconds.
+    pub modified: i64 = 0
+    pub hidden: bool = false
+    /// The first matching line, for a result of searching contents.
+    pub found: Option<Found> = .None
+}
+
+/// The first line of a file that a contents search matched.
+@derive(Eq, Show)
+pub struct Found {
+    /// 1-based.
+    pub line: u64
+    /// Trimmed, and cut to what a row can show.
+    pub text: str
+}
+
+/// What reading or searching a folder sends.
+pub enum Update {
+    /// One batch, unsorted.
+    Entries(Vec<Entry>)
+    /// What a search left out; comes just before its `Done`.
+    Searched(app.search.Summary)
+    Done
+    Failed(str)
+}

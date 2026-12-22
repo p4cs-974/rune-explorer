@@ -1,0 +1,12 @@
+/// The sorted, filtered rows of a folder or a search, and what is selected in them.
+namespace app.listing
+
+@derive(Copy, Eq, Show)
+pub enum Column { Name, Kind, Size, Modified }
+
+/// Folders are always above files; ties fall back to ascending natural name order.
+@derive(Copy, Eq, Show)
+pub struct Sort {
+    pub column: app.listing.Column = .Name
+    pub descending: bool = false
+}

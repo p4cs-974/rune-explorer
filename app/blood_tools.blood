@@ -1,0 +1,35 @@
+/// Installs and updates the Blood Tools in the app's own folder. No network request is made
+/// unless the user turned them on.
+namespace app.blood_tools
+
+/// The sha256 of each tool's build: what the tap offers, or what is installed.
+@derive(Eq, Show)
+pub struct Builds {
+    pub bfd: str
+    pub bgrep: str
+}
+
+/// When the tap was last asked (Unix seconds), and what it offered.
+@derive(Eq, Show)
+pub struct Check {
+    pub at: i64
+    pub offered: app.blood_tools.Builds
+}
+
+@derive(Copy, Eq, Show)
+pub enum Task {
+    /// Reads what is installed.
+    Version
+    /// Installs or updates both tools.
+    Update
+    /// Asks the tap what it offers.
+    Check
+}
+
+pub enum News {
+    Version { version: Option<str> }
+    /// An install or update ended. `check`: the tap was asked, and this is what it has.
+    Updated { problem: Option<str>, check: Option<app.blood_tools.Check>, version: Option<str> }
+    /// `newer`: it offers builds that aren't installed.
+    Checked { asked: Option<app.blood_tools.Check>, newer: bool }
+}
