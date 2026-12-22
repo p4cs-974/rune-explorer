@@ -1,12 +1,387 @@
 /// Unicode text rules the standard library doesn't have.
+///
+/// `nfc` and `nfd` are canonical (de)composition with canonical ordering and Hangul handled
+/// algorithmically; the tables come from Unicode 15.1 (`scripts/gen_text_unicode.py`). `fold` is
+/// the full Unicode lowercase mapping, including `İ` -> `i` + combining dot and Greek final sigma.
 namespace app.text
 
-/// `s` with case differences removed, for comparing: full Unicode lower case as Rust's
-/// `str::to_lowercase`.
-pub fn fold(s: str) -> str { std.text.lower(s) }
+const S_BASE: u32 = 0xAC00u32
+const L_BASE: u32 = 0x1100u32
+const V_BASE: u32 = 0x1161u32
+const T_BASE: u32 = 0x11A7u32
+const L_COUNT: u32 = 19u32
+const V_COUNT: u32 = 21u32
+const T_COUNT: u32 = 28u32
+const N_COUNT: u32 = V_COUNT * T_COUNT
+const S_COUNT: u32 = L_COUNT * N_COUNT
+const CCC_MIN: u32 = 0x300u32
+const CCC_MAX: u32 = 0x1E94Au32
+const MASK21: u64 = 0x1F_FFFFu64
+
+/// `s` with case differences removed, for comparing: full Unicode lower case, including
+/// `İ` -> `i` plus combining dot and Greek final sigma.
+pub fn fold(s: str) -> str {
+    if s.len() == 0u64 { return "" }
+    if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }
+    let n: u64 = s.len()
+    let out: str = std.text.with_capacity(n + 8u64)
+    let bytes: [u8] = s
+    let at: u64 = 0u64
+    while at < n {
+        let b: u8 = bytes[at]
+        if b < 128u8 {
+            out.push_byte(std.text.ascii_lower(b))
+            at += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, at)
+            let c: u32 = d.c
+            if c == 0x03A3u32 {
+                if is_final_sigma(s, at, at + d.len) {
+                    out.push_scalar(0x03C2u32)
+                } else {
+                    out.push_scalar(0x03C3u32)
+                }
+            } else {
+                push_lower(c, mut out)
+            }
+            at += d.len
+        }
+    }
+    out
+}
+
+/// `s` in full Unicode upper case (single-scalar and expanding mappings).
+pub fn upper(s: str) -> str {
+    if s.len() == 0u64 { return "" }
+    if std.text.is_ascii(s) { return std.text.ascii_upper_str(s) }
+    let n: u64 = s.len()
+    let out: str = std.text.with_capacity(n + 8u64)
+    let bytes: [u8] = s
+    let at: u64 = 0u64
+    while at < n {
+        let b: u8 = bytes[at]
+        if b < 128u8 {
+            out.push_byte(std.text.ascii_upper(b))
+            at += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, at)
+            push_upper(d.c, mut out)
+            at += d.len
+        }
+    }
+    out
+}
 
 /// `s` in Unicode Normalization Form C.
-pub fn nfc(s: str) -> str { s.clone() }
+pub fn nfc(s: str) -> str {
+    if std.text.is_ascii(s) { return s.clone() }
+    let xs: Vec<u32> = decomposed_scalars(s)
+    compose_scalars(mut xs)
+    encode_scalars(xs, s.len() + 8u64)
+}
 
 /// `s` in Unicode Normalization Form D.
-pub fn nfd(s: str) -> str { s.clone() }
+pub fn nfd(s: str) -> str {
+    if std.text.is_ascii(s) { return s.clone() }
+    let xs: Vec<u32> = decomposed_scalars(s)
+    encode_scalars(xs, s.len() + 8u64)
+}
+
+@inline
+priv fn find_decomp(cp: u32) -> Option<u64> {
+    let key: u64 = cp.to_u64()
+    let lo: u64 = 0u64
+    let hi: u64 = UNI_DECOMP.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let entry: u64 = UNI_DECOMP[mid]
+        let k: u64 = entry >> 42u64
+        if k < key { lo = mid + 1u64 } else if k > key { hi = mid } else { return .Some(entry) }
+    }
+    .None
+}
+
+priv fn decompose_push(cp: u32, mut out: Vec<u32>) {
+    if cp >= S_BASE && cp < S_BASE + S_COUNT {
+        let s: u32 = cp - S_BASE
+        out.push(L_BASE + s / N_COUNT)
+        out.push(V_BASE + (s % N_COUNT) / T_COUNT)
+        let t: u32 = s % T_COUNT
+        if t != 0u32 { out.push(T_BASE + t) }
+        return ()
+    }
+    let found: Option<u64> = find_decomp(cp)
+    if found is .Some(entry) {
+        let a: u32 = ((entry >> 21u64) & MASK21).to_u32()
+        let b: u32 = (entry & MASK21).to_u32()
+        decompose_push(a, mut out)
+        if b != 0u32 { decompose_push(b, mut out) }
+    } else {
+        out.push(cp)
+    }
+}
+
+priv fn decomposed_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(s.len())
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    let at: u64 = 0u64
+    while at < n {
+        let b: u8 = bytes[at]
+        if b < 128u8 {
+            out.push(b.to_u32())
+            at += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, at)
+            decompose_push(d.c, mut out)
+            at += d.len
+        }
+    }
+    canonical_order(mut out)
+    out
+}
+
+priv fn canonical_order(mut xs: Vec<u32>) {
+    let n: u64 = xs.len()
+    if n < 2u64 { return () }
+    {
+        let a: [u32] = xs.slice_mut(0u64, n)
+        let i: u64 = 1u64
+        while i < n {
+            let c: u32 = a[i]
+            let cc: u8 = combining_class(c)
+            if cc != 0u8 {
+                let j: u64 = i
+                while j > 0u64 {
+                    let prev: u32 = a[j - 1u64]
+                    let pc: u8 = combining_class(prev)
+                    if pc == 0u8 || pc <= cc { break }
+                    a[j] = prev
+                    j -= 1u64
+                }
+                a[j] = c
+            }
+            i += 1u64
+        }
+    }
+}
+
+@inline
+priv fn combining_class(cp: u32) -> u8 {
+    if cp < CCC_MIN || cp > CCC_MAX { return 0u8 }
+    let key: u32 = cp
+    let lo: u64 = 0u64
+    let hi: u64 = UNI_CCC.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let entry: u32 = UNI_CCC[mid]
+        let k: u32 = entry >> 8u32
+        if k < key { lo = mid + 1u64 } else if k > key { hi = mid } else { return (entry & 0xFFu32).to_u8() }
+    }
+    0u8
+}
+
+@inline
+priv fn compose_pair(a: u32, b: u32) -> Option<u32> {
+    if a >= L_BASE && a < L_BASE + L_COUNT && b >= V_BASE && b < V_BASE + V_COUNT {
+        return .Some(S_BASE + ((a - L_BASE) * V_COUNT + (b - V_BASE)) * T_COUNT)
+    }
+    if a >= S_BASE && a < S_BASE + S_COUNT && ((a - S_BASE) % T_COUNT) == 0u32 && b > T_BASE && b <= T_BASE + T_COUNT {
+        return .Some(a + (b - T_BASE))
+    }
+    let key: u64 = (a.to_u64() << 21u64) | b.to_u64()
+    let lo: u64 = 0u64
+    let hi: u64 = UNI_COMPOSE.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let entry: u64 = UNI_COMPOSE[mid]
+        let k: u64 = entry >> 21u64
+        if k < key { lo = mid + 1u64 } else if k > key { hi = mid } else { return .Some((entry & MASK21).to_u32()) }
+    }
+    .None
+}
+
+priv fn compose_scalars(mut xs: Vec<u32>) {
+    let n: u64 = xs.len()
+    if n < 2u64 { return () }
+    let w: u64 = {
+        let a: [u32] = xs.slice_mut(0u64, n)
+        let starter_pos: u64 = 0u64
+        let starter: u32 = a[0u64]
+        let last_cc: u8 = combining_class(starter)
+        let write: u64 = 1u64
+        let i: u64 = 1u64
+        while i < n {
+            let ch: u32 = a[i]
+            let cc: u8 = combining_class(ch)
+            let comp: Option<u32> = compose_pair(starter, ch)
+            if comp is .Some(c) && (last_cc == 0u8 || last_cc < cc) {
+                a[starter_pos] = c
+                starter = c
+            } else {
+                if cc == 0u8 {
+                    starter_pos = write
+                    starter = ch
+                }
+                last_cc = cc
+                a[write] = ch
+                write += 1u64
+            }
+            i += 1u64
+        }
+        write
+    }
+    xs.truncate(w)
+}
+
+priv fn encode_scalars(xs: Vec<u32>, cap: u64) -> str {
+    let out: str = std.text.with_capacity(cap)
+    let a: [u32] = xs.view_of()
+    let i: u64 = 0u64
+    while i < a.len {
+        out.push_scalar(a[i])
+        i += 1u64
+    }
+    out
+}
+
+@inline
+priv fn find_lower(cp: u32) -> Option<u64> {
+    let key: u64 = cp.to_u64()
+    let lo: u64 = 0u64
+    let hi: u64 = UNI_LOWER.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let entry: u64 = UNI_LOWER[mid]
+        let k: u64 = entry >> 42u64
+        if k < key { lo = mid + 1u64 } else if k > key { hi = mid } else { return .Some(entry) }
+    }
+    .None
+}
+
+priv fn push_lower(c: u32, mut out: str) {
+    let found: Option<u64> = find_lower(c)
+    if found is .Some(entry) {
+        out.push_scalar(((entry >> 21u64) & MASK21).to_u32())
+        let b: u32 = (entry & MASK21).to_u32()
+        if b != 0u32 { out.push_scalar(b) }
+    } else {
+        out.push_scalar(c)
+    }
+}
+
+@inline
+priv fn find_upper(cp: u32) -> Option<u64> {
+    let key: u32 = cp
+    let lo: u64 = 0u64
+    let hi: u64 = UNI_UPPER_KEYS.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let k: u32 = UNI_UPPER_KEYS[mid]
+        if k < key { lo = mid + 1u64 } else if k > key { hi = mid } else { return .Some(UNI_UPPER_VALS[mid]) }
+    }
+    .None
+}
+
+priv fn push_upper(c: u32, mut out: str) {
+    let found: Option<u64> = find_upper(c)
+    if found is .Some(entry) {
+        out.push_scalar(((entry >> 42u64) & MASK21).to_u32())
+        let b: u32 = ((entry >> 21u64) & MASK21).to_u32()
+        if b != 0u32 { out.push_scalar(b) }
+        let d: u32 = (entry & MASK21).to_u32()
+        if d != 0u32 { out.push_scalar(d) }
+    } else {
+        out.push_scalar(c)
+    }
+}
+
+priv fn in_cased_range(c: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = UNI_CASED.len() / 2u64
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let a: u32 = UNI_CASED[mid * 2u64]
+        let b: u32 = UNI_CASED[mid * 2u64 + 1u64]
+        if c < a { hi = mid } else if c >= b { lo = mid + 1u64 } else { return true }
+    }
+    false
+}
+
+priv fn in_case_ignorable_range(c: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = UNI_CASE_IGNORABLE.len() / 2u64
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let a: u32 = UNI_CASE_IGNORABLE[mid * 2u64]
+        let b: u32 = UNI_CASE_IGNORABLE[mid * 2u64 + 1u64]
+        if c < a { hi = mid } else if c >= b { lo = mid + 1u64 } else { return true }
+    }
+    false
+}
+
+@inline
+priv fn is_cased(c: u32) -> bool {
+    if c < 128u32 { (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) } else { in_cased_range(c) }
+}
+
+@inline
+priv fn is_case_ignorable(c: u32) -> bool {
+    if c < 128u32 {
+        c == 0x27u32 || c == 0x2Eu32 || c == 0x3Au32
+    } else {
+        in_case_ignorable_range(c)
+    }
+}
+
+priv fn is_final_sigma(s: str, at: u64, after: u64) -> bool {
+    let before: u64 = at
+    let found_before: bool = false
+    while before > 0u64 {
+        let start: u64 = std.text.char_start_before(s, before)
+        let c: u32 = std.text.decode_char(s, start).c
+        before = start
+        if is_case_ignorable(c) { continue }
+        found_before = is_cased(c)
+        break
+    }
+    if !found_before { return false }
+    let n: u64 = s.len()
+    let pos: u64 = after
+    while pos < n {
+        let d: std.text.Decoded = std.text.decode_char(s, pos)
+        let c: u32 = d.c
+        pos += d.len
+        if is_case_ignorable(c) { continue }
+        return !is_cased(c)
+    }
+    true
+}
+
+test "fold, upper and normalization basics" {
+    assert app.text.fold("HELLO") == "hello"
+    assert app.text.fold("İ") == "i\u{0307}"
+    assert app.text.fold("ΟΔΟΣ") == "οδος"
+    assert app.text.fold("ΑΣ") == "ας"
+    assert app.text.fold("Σ") == "σ"
+    assert app.text.upper("straße") == "STRASSE"
+    assert app.text.nfd("é") == "e\u{0301}"
+    assert app.text.nfc("e\u{0301}") == "é"
+    assert app.text.nfd("한글") == "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}"
+    assert app.text.nfc("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}") == "한글"
+    assert app.text.nfd("a\u{0301}\u{0323}") == "a\u{0323}\u{0301}"
+    assert app.text.nfc("a\u{0323}\u{0301}") == "\u{1EA1}\u{0301}"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_short_paths() -> (str, str, str, str) {
+    let a: str = app.text.fold("AbC.txt")
+    let b: str = app.text.upper("AbC.txt")
+    let c: str = app.text.nfc("plain")
+    let d: str = app.text.nfd("plain")
+    (move a, move b, move c, move d)
+}
+
+test "short ASCII paths allocate nothing" {
+    assert ascii_short_paths() == ("abc.txt", "ABC.TXT", "plain", "plain")
+}
