@@ -142,7 +142,7 @@ pub fn Ctx.did(c: Ctx, items: u64, bytes: u64) {
 
 /// The services a worker may use. Functions needing the disk, a clock, a process or a thread say
 /// `needs { app.World }`; pure functions say nothing.
-pub bundle World = { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, app.native.Native }
+pub bundle World = { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, app.native.Native, app.search.SearchMacSys }
 
 /// Effects one turn of UI-thread code asks for, in order.
 pub enum Effect {

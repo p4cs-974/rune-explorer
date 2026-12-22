@@ -4,6 +4,51 @@ namespace app.search
 /// A search stops here and says so.
 pub const MAX_RESULTS: u64 = 100_000
 
+/// The Blood Tools are turned on: either the installed tools, or why they can't run.
+pub enum ToolsOrWhy {
+    Tools(app.blood_tools.Tools)
+    Missing(str)
+}
+
+/// Reading an iCloud item that isn't here fails instead of downloading it, in this process or
+/// on this thread. Safe between `fork` and `exec`.
+pub fn download_nothing(scope: i32) -> () needs { app.search.SearchMacSys } fails { app.Fault } {
+    match std.os.target() {
+        .MacOs => {
+            // IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES and IOPOL_MATERIALIZE_DATALESS_FILES_OFF.
+            if app.search.SearchMacSys.setiopolicy_np(3, scope, 1) != 0 {
+                fail app.Fault.other("Couldn't stop iCloud downloads.")
+            }
+        },
+        _ => (),
+    }
+}
+
+/// The two iCloud process sandbox scopes: the process, or this thread.
+pub const PROCESS: i32 = 0
+pub const THREAD: i32 = 1
+
+/// `<sys/stat.h>`: an iCloud item whose contents aren't on this Mac.
+pub const SF_DATALESS: u32 = 0x4000_0000
+/// `<sys/stat.h>`: a macOS hidden item.
+pub const UF_HIDDEN: u32 = 0x0000_8000
+
+/// Not searched below `/`: the same items again under another path and devices, or system trees
+/// that are not the user's files.
+pub const SKIPPED_AT_ROOT: [str; 4] = if std.os.target() is .MacOs {
+    ["System/Volumes/Data", ".vol", "dev", "net"]
+} else {
+    ["proc", "sys", "dev", "run"]
+}
+
+pub fn is_flagged_hidden(flags: u32) -> bool { (flags & UF_HIDDEN) != 0 }
+
+/// The macOS calls behind iCloud handling. Its one symbol is Apple's `setiopolicy_np(3)`.
+pub shareable extern service SearchMacSys {
+    @target(os: "macos")
+    priv fn setiopolicy_np(kind: i32, scope: i32, policy: i32) -> i32 = "setiopolicy_np";
+}
+
 @derive(Copy, Eq, Show)
 pub enum What { Names, Contents }
 
@@ -31,4 +76,381 @@ pub struct Summary {
     pub stopped_early: bool = false
     /// Why the Blood Tools, though turned on, didn't do this search.
     pub blood_failed: Option<str> = .None
+}
+
+/// `text` as a regular expression matching it literally, for an engine that folds ASCII case
+/// itself. Each other letter becomes every spelling of it: either case, composed or decomposed.
+/// A disk may hold `é` both ways, and typing gives only one.
+pub fn pattern(text: str) -> str {
+    let normalized: str = app.text.nfc(text)
+    let out: str = std.text.with_capacity(normalized.len + 8u64)
+    for c: u32 in normalized.chars() {
+        if c < 128u32 {
+            let b: u8 = c.to_u8()
+            if is_regex_meta(b) { std.text.push(mut out, "\\") }
+            std.text.push_byte(mut out, b)
+            continue
+        }
+        let base: str = std.text.from_scalar(c)
+        let spellings: Vec<str> = Vec.new()
+        add_spellings(mut spellings, base)
+        add_spellings(mut spellings, app.text.fold(base))
+        add_spellings(mut spellings, full_upper(c, base))
+        std.text.push(mut out, "(?:")
+        let first: bool = true
+        for spelling in spellings {
+            if !first { std.text.push(mut out, "|") }
+            first = false
+            std.text.push(mut out, escape_regex(spelling))
+        }
+        std.text.push(mut out, ")")
+    }
+    out
+}
+
+priv fn is_regex_meta(b: u8) -> bool {
+    b == '\\' || b == '.' || b == '+' || b == '*' || b == '?' || b == '(' || b == ')'
+        || b == '|' || b == '[' || b == ']' || b == '{' || b == '}' || b == '^' || b == '$'
+        || b == '#' || b == '&' || b == '-' || b == '~'
+}
+
+priv fn escape_regex(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len + 8u64)
+    for c: u32 in s.chars() {
+        if c < 128u32 {
+            let b: u8 = c.to_u8()
+            if is_regex_meta(b) { std.text.push(mut out, "\\") }
+            std.text.push_byte(mut out, b)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// Full uppercase mappings that expand to more than one scalar, as Rust's
+/// `char::to_uppercase` applies them. Single-scalar uppercases come from `std.text.upper`.
+priv fn full_upper(c: u32, base: str) -> str {
+    match special_upper(c) {
+        .Some(s) => s,
+        .None => std.text.upper(base),
+    }
+}
+
+priv fn special_upper(c: u32) -> Option<str> {
+    match c {
+        0xDFu32 => .Some("SS")
+        0x149u32 => .Some("\u{2BC}N")
+        0x1F0u32 => .Some("J\u{30C}")
+        0x390u32 => .Some("\u{399}\u{308}\u{301}")
+        0x3B0u32 => .Some("\u{3A5}\u{308}\u{301}")
+        0x587u32 => .Some("\u{535}\u{552}")
+        0x1E96u32 => .Some("H\u{331}")
+        0x1E97u32 => .Some("T\u{308}")
+        0x1E98u32 => .Some("W\u{30A}")
+        0x1E99u32 => .Some("Y\u{30A}")
+        0x1E9Au32 => .Some("A\u{2BE}")
+        0x1F50u32 => .Some("\u{3A5}\u{313}")
+        0x1F52u32 => .Some("\u{3A5}\u{313}\u{300}")
+        0x1F54u32 => .Some("\u{3A5}\u{313}\u{301}")
+        0x1F56u32 => .Some("\u{3A5}\u{313}\u{342}")
+        0x1F80u32 => .Some("\u{1F08}\u{399}")
+        0x1F81u32 => .Some("\u{1F09}\u{399}")
+        0x1F82u32 => .Some("\u{1F0A}\u{399}")
+        0x1F83u32 => .Some("\u{1F0B}\u{399}")
+        0x1F84u32 => .Some("\u{1F0C}\u{399}")
+        0x1F85u32 => .Some("\u{1F0D}\u{399}")
+        0x1F86u32 => .Some("\u{1F0E}\u{399}")
+        0x1F87u32 => .Some("\u{1F0F}\u{399}")
+        0x1F88u32 => .Some("\u{1F08}\u{399}")
+        0x1F89u32 => .Some("\u{1F09}\u{399}")
+        0x1F8Au32 => .Some("\u{1F0A}\u{399}")
+        0x1F8Bu32 => .Some("\u{1F0B}\u{399}")
+        0x1F8Cu32 => .Some("\u{1F0C}\u{399}")
+        0x1F8Du32 => .Some("\u{1F0D}\u{399}")
+        0x1F8Eu32 => .Some("\u{1F0E}\u{399}")
+        0x1F8Fu32 => .Some("\u{1F0F}\u{399}")
+        0x1F90u32 => .Some("\u{1F28}\u{399}")
+        0x1F91u32 => .Some("\u{1F29}\u{399}")
+        0x1F92u32 => .Some("\u{1F2A}\u{399}")
+        0x1F93u32 => .Some("\u{1F2B}\u{399}")
+        0x1F94u32 => .Some("\u{1F2C}\u{399}")
+        0x1F95u32 => .Some("\u{1F2D}\u{399}")
+        0x1F96u32 => .Some("\u{1F2E}\u{399}")
+        0x1F97u32 => .Some("\u{1F2F}\u{399}")
+        0x1F98u32 => .Some("\u{1F28}\u{399}")
+        0x1F99u32 => .Some("\u{1F29}\u{399}")
+        0x1F9Au32 => .Some("\u{1F2A}\u{399}")
+        0x1F9Bu32 => .Some("\u{1F2B}\u{399}")
+        0x1F9Cu32 => .Some("\u{1F2C}\u{399}")
+        0x1F9Du32 => .Some("\u{1F2D}\u{399}")
+        0x1F9Eu32 => .Some("\u{1F2E}\u{399}")
+        0x1F9Fu32 => .Some("\u{1F2F}\u{399}")
+        0x1FA0u32 => .Some("\u{1F68}\u{399}")
+        0x1FA1u32 => .Some("\u{1F69}\u{399}")
+        0x1FA2u32 => .Some("\u{1F6A}\u{399}")
+        0x1FA3u32 => .Some("\u{1F6B}\u{399}")
+        0x1FA4u32 => .Some("\u{1F6C}\u{399}")
+        0x1FA5u32 => .Some("\u{1F6D}\u{399}")
+        0x1FA6u32 => .Some("\u{1F6E}\u{399}")
+        0x1FA7u32 => .Some("\u{1F6F}\u{399}")
+        0x1FA8u32 => .Some("\u{1F68}\u{399}")
+        0x1FA9u32 => .Some("\u{1F69}\u{399}")
+        0x1FAAu32 => .Some("\u{1F6A}\u{399}")
+        0x1FABu32 => .Some("\u{1F6B}\u{399}")
+        0x1FACu32 => .Some("\u{1F6C}\u{399}")
+        0x1FADu32 => .Some("\u{1F6D}\u{399}")
+        0x1FAEu32 => .Some("\u{1F6E}\u{399}")
+        0x1FAFu32 => .Some("\u{1F6F}\u{399}")
+        0x1FB2u32 => .Some("\u{1FBA}\u{399}")
+        0x1FB3u32 => .Some("\u{391}\u{399}")
+        0x1FB4u32 => .Some("\u{386}\u{399}")
+        0x1FB6u32 => .Some("\u{391}\u{342}")
+        0x1FB7u32 => .Some("\u{391}\u{342}\u{399}")
+        0x1FBCu32 => .Some("\u{391}\u{399}")
+        0x1FC2u32 => .Some("\u{1FCA}\u{399}")
+        0x1FC3u32 => .Some("\u{397}\u{399}")
+        0x1FC4u32 => .Some("\u{389}\u{399}")
+        0x1FC6u32 => .Some("\u{397}\u{342}")
+        0x1FC7u32 => .Some("\u{397}\u{342}\u{399}")
+        0x1FCCu32 => .Some("\u{397}\u{399}")
+        0x1FD2u32 => .Some("\u{399}\u{308}\u{300}")
+        0x1FD3u32 => .Some("\u{399}\u{308}\u{301}")
+        0x1FD6u32 => .Some("\u{399}\u{342}")
+        0x1FD7u32 => .Some("\u{399}\u{308}\u{342}")
+        0x1FE2u32 => .Some("\u{3A5}\u{308}\u{300}")
+        0x1FE3u32 => .Some("\u{3A5}\u{308}\u{301}")
+        0x1FE4u32 => .Some("\u{3A1}\u{313}")
+        0x1FE6u32 => .Some("\u{3A5}\u{342}")
+        0x1FE7u32 => .Some("\u{3A5}\u{308}\u{342}")
+        0x1FF2u32 => .Some("\u{1FFA}\u{399}")
+        0x1FF3u32 => .Some("\u{3A9}\u{399}")
+        0x1FF4u32 => .Some("\u{38F}\u{399}")
+        0x1FF6u32 => .Some("\u{3A9}\u{342}")
+        0x1FF7u32 => .Some("\u{3A9}\u{342}\u{399}")
+        0x1FFCu32 => .Some("\u{3A9}\u{399}")
+        0xFB00u32 => .Some("FF")
+        0xFB01u32 => .Some("FI")
+        0xFB02u32 => .Some("FL")
+        0xFB03u32 => .Some("FFI")
+        0xFB04u32 => .Some("FFL")
+        0xFB05u32 => .Some("ST")
+        0xFB06u32 => .Some("ST")
+        0xFB13u32 => .Some("\u{544}\u{546}")
+        0xFB14u32 => .Some("\u{544}\u{535}")
+        0xFB15u32 => .Some("\u{544}\u{53B}")
+        0xFB16u32 => .Some("\u{54E}\u{546}")
+        0xFB17u32 => .Some("\u{544}\u{53D}")
+        _ => .None,
+    }
+}
+
+priv fn add_spellings(mut out: Vec<str>, s: str) {
+    add_spelling(mut out, app.text.nfc(s))
+    add_spelling(mut out, app.text.nfd(s))
+}
+
+priv fn add_spelling(mut out: Vec<str>, s: str) {
+    if !out.contains(s) { out.push(s.clone()) }
+}
+
+priv const EVERY: u64 = 16_000_000
+
+/// Passes results that arrive one by one from a backend's threads on to the UI in batches: the
+/// first at once, later ones every 16 ms. Returns whether it stopped at `MAX_RESULTS`; the caller
+/// then stops its threads. Ends when every sender is gone or the search is cancelled.
+pub fn stream(results: std.sync.Receiver<app.reader.Entry>, move ctx: app.Ctx) -> bool needs { std.sys.Clock, std.os.Libc } {
+    let batch: Vec<app.reader.Entry> = Vec.new()
+    let sent: u64 = 0
+    let last: Option<u64> = .None
+    let capped: bool = false
+    let done: bool = false
+    while !done {
+        let next: Result<app.reader.Entry, std.sync.RecvTimeoutError> = results.recv_timeout(EVERY)
+        if ctx.cancelled() {
+            app.Ctx.release(move ctx)
+            return false
+        }
+        let ended: bool = false
+        match next {
+            .Ok(entry) => batch.push(entry),
+            .Err(err) => match err {
+                std.sync.RecvTimeoutError.Timeout => (),
+                std.sync.RecvTimeoutError.Closed => ended = true,
+            },
+        }
+        let now: u64 = std.sys.Clock.now()
+        let due: bool = match last {
+            .None => true,
+            .Some(at) => now >= at && now - at >= EVERY,
+        }
+        let over: bool = sent + batch.len() >= MAX_RESULTS
+        if !batch.is_empty() && (due || ended || over) {
+            let n: u64 = batch.len()
+            sent += n
+            let out: Vec<app.reader.Entry> = move batch
+            batch = Vec.new()
+            ctx.send(app.News.Read(app.reader.Update.Entries(move out)))
+            last = .Some(now)
+        }
+        if ended || over {
+            capped = over
+            done = true
+        }
+    }
+    app.Ctx.release(move ctx)
+    capped
+}
+
+priv const SHOWN_MAX: u64 = 300
+
+/// `line` as a row shows it: without a byte order mark, trimmed, and cut to a length no row
+/// exceeds.
+pub fn shown(line: str) -> str {
+    let lo: u64 = 0
+    while lo + 3u64 <= line.len
+        && line.byte(lo) == 239u8 && line.byte(lo + 1u64) == 187u8 && line.byte(lo + 2u64) == 191u8
+    {
+        lo += 3u64
+    }
+    let start: u64 = lo
+    while start < line.len {
+        let d: std.text.Decoded = std.text.decode_char(line, start)
+        if std.text.is_whitespace(d.c) { start += d.len } else { break }
+    }
+    let end: u64 = line.len
+    while end > start {
+        let prev: u64 = std.text.floor_char_boundary(line, end - 1u64)
+        let d: std.text.Decoded = std.text.decode_char(line, prev)
+        if std.text.is_whitespace(d.c) { end = prev } else { break }
+    }
+    let cut: u64 = start
+    let count: u64 = 0
+    while cut < end && count < SHOWN_MAX {
+        let d: std.text.Decoded = std.text.decode_char(line, cut)
+        cut += d.len
+        count += 1u64
+    }
+    line[start..cut].clone()
+}
+
+/// The first matching line of `data` at byte `at`, with its 1-based line number.
+pub fn line_at(data: [u8], at: u64) -> (u64, str) {
+    let start: u64 = 0
+    let line: u64 = 1
+    let i: u64 = 0
+    while i < at && i < data.len {
+        if data[i] == 10u8 {
+            line += 1u64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let end: u64 = start
+    while end < data.len && data[end] != 10u8 { end += 1u64 }
+    let text: str = std.text.from_utf8_lossy(data[start..end])
+    (line, shown(text))
+}
+
+/// Runs `query` on this thread until it is done or cancelled, sending `Entries`, then `Searched`
+/// and `Done`; nothing more once cancelled. `Failed` only if the folder itself can't be read.
+/// `blood`: use these Blood Tools (`Missing`: they're turned on but can't be, and why); if they
+/// fail before finding anything, the built-in search does it all and the summary says so.
+pub fn run(query: app.search.Query, move blood: Option<app.search.ToolsOrWhy>, move ctx: app.Ctx) needs { app.World } {
+    let ok: bool = try {
+        let _ = std.sys.Fs.list(query.root)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            ctx.send(app.News.Read(app.reader.Update.Failed(kind.message())))
+            app.Ctx.release(move ctx)
+            return
+        },
+    }
+    let _ = ok
+    let blood_failed: Option<str> = .None
+    let summary: Option<app.search.Summary> = .None
+    match move blood {
+        .None => (),
+        .Some(.Missing(why)) => blood_failed = .Some(why),
+        .Some(.Tools(tools)) => {
+            let ran: Result<app.search.Summary, str> = try {
+                .Ok(app.search.blood.run(query, tools, ctx.share())?)
+            } catch {
+                app.Fault { message, .. } => .Err(message),
+            }
+            match ran {
+                .Ok(done) => summary = .Some(done),
+                .Err(why) => blood_failed = .Some(why),
+            }
+        },
+    }
+    if ctx.cancelled() {
+        app.Ctx.release(move ctx)
+        return
+    }
+    let done: app.search.Summary = match summary {
+        .Some(done) => done,
+        .None => app.search.built_in.run(query, ctx.share()),
+    }
+    if ctx.cancelled() {
+        app.Ctx.release(move ctx)
+        return
+    }
+    done.blood_failed = blood_failed
+    ctx.send(app.News.Read(app.reader.Update.Searched(done)))
+    ctx.send(app.News.Read(app.reader.Update.Done))
+    app.Ctx.release(move ctx)
+}
+
+test "a stream stops at the most results a list shows" {
+    provide { app.World } {
+        let results: std.sync.Channel<app.reader.Entry> = std.sync.Channel.unbounded<app.reader.Entry>()
+        let entry: app.reader.Entry = app.reader.Entry {
+            name: "tmp"
+            kind: app.reader.Kind.Dir
+            ty: app.file_types.classify("tmp", app.reader.Kind.Dir)
+        }
+        for _ in 0..app.search.MAX_RESULTS + 10u64 {
+            let _ = results.send(entry.clone())
+        }
+        let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>()
+        let gauges: std.sync.Shared<app.Gauges> = app.Gauges.new()
+        let ctx: app.Ctx = app.Ctx {
+            id: app.TaskId { n: 1u64 }
+            gauges: gauges.share()
+            out: events.sink()
+            wake: app.Wake {}
+        }
+        let capped: bool = results.with_receiver(|rx: std.sync.Receiver<app.reader.Entry>| -> bool {
+            app.search.stream(rx, move ctx)
+        })
+        let sent: u64 = 0
+        while events.try_recv() is .Ok(event) {
+            match move event.news {
+                app.News.Read(update) => match move update {
+                    app.reader.Update.Entries(batch) => sent += batch.len()
+                    _ => assert false
+                },
+                _ => assert false,
+            }
+        }
+        assert capped
+        assert sent == app.search.MAX_RESULTS
+        std.sync.Channel.release<app.reader.Entry>(move results)
+        std.sync.Channel.release<app.Event>(move events)
+        std.sync.Shared.release<app.Gauges>(move gauges)
+    }
+}
+
+test "a pattern is literal and finds every spelling of an accented letter" {
+    assert app.search.pattern("a(b)*.rs") == r"a\(b\)\*\.rs"
+    let typed_decomposed: str = app.search.pattern("relato\u{301}rio")
+    assert typed_decomposed == app.search.pattern("relatório")
+    let pat: str = "(?i)${typed_decomposed}"
+    let m: regex.Matcher = regex.Matcher.compile(pat, regex.CompileOptions {})?
+    for name in ["Relatório.txt", "RELATÓRIO", "relato\u{301}rio", "RELATO\u{301}RIO"] {
+        assert regex.is_match(m, name)
+    }
+    assert !regex.is_match(m, "relatorio")
 }

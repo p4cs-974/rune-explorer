@@ -1,0 +1,18 @@
+/// The Blood Tools backend: runs bfd (names) or bgrep (contents) and turns their output into the
+/// same results as the built-in backend.
+namespace app.search.blood
+
+pub fn run(
+    query: app.search.Query,
+    tools: app.blood_tools.Tools,
+    move ctx: app.Ctx,
+) -> app.search.Summary needs { app.World } fails { app.Fault } {
+    let _ = query.what
+    let _ = query.hidden
+    let _ = query.text.len
+    let _ = query.root.len
+    let _ = tools.bfd.len
+    let _ = tools.bgrep.len
+    app.Ctx.release(move ctx)
+    fail app.Fault.other("The Blood Tools search is not available yet.")
+}
