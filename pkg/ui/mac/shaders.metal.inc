@@ -917,6 +917,13 @@ fragment float4 image_fs(
     }
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float4 c = tex.sample(s, in.uv);
+    if ((m.flags & 64u) != 0u) {
+        float w = max(1.0f / (max(min(m.rect.z, m.rect.w), 1e-4f) * max(u.scale, 1e-4f)), 1e-5f);
+        float cov = clamp((c.a - 0.5f) / w + 0.5f, 0.0f, 1.0f);
+        float4 out_mask = float4(m.tint) * cov * clip_cov;
+        if (out_mask.a <= 0.0005f) discard_fragment();
+        return out_mask;
+    }
     float4 pm = (texels & 1u) != 0u ? c : float4(c.rgb * c.a, c.a);
     float4 out_col = pm * float4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();

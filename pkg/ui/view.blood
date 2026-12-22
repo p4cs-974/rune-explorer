@@ -2620,6 +2620,19 @@ pub fn View.image_styled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, imag
     v.decl.images.push(ui.engine.ImageAt { node, image })
 }
 
+/// A box `size` points large showing the signed-distance alpha mask `image` (uploaded to an image
+/// slot) tinted with `color`. Coverage is derived per screen pixel from the field, so the shape
+/// stays sharp at 1x and 2x and at any drawn size.
+pub fn View.image_mask<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, image: ui.ImageId, color: ui.Color) {
+    v.image_mask_styled(key, size, image, color, ui.StyleId.none())
+}
+
+/// Like `View.image_mask`, attaching `style` upfront.
+pub fn View.image_mask_styled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, image: ui.ImageId, color: ui.Color, style: ui.StyleId) {
+    let node = put_styled(mut v, key, ui.engine.Kind.Spacer, ui.Sizing.Fixed { pt: size.w }, ui.Sizing.Fixed { pt: size.h }, 0.0, Option<u32>.None, "", style)
+    v.decl.images.push(ui.engine.ImageAt { node, image, tint: .Some(color), mask: true })
+}
+
 /// A native subview placeholder slot (`WKWebView`, `NSView`, etc.) sized like a leaf. Phase 3
 /// resolves its rect, corner radii, clip, visibility, and overlay layer into `Shown.surfaces`
 /// and emits accessibility role `Role.Embed`.

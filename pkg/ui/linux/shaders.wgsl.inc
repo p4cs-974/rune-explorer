@@ -785,6 +785,13 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
         discard;
     }
     let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
+    if ((m.flags & 64u) != 0u) {
+        let w = max(1.0 / (max(min(m.rect.z, m.rect.w), 1e-4) * max(u.scale, 1e-4)), 1e-5);
+        let cov = clamp((c.a - 0.5) / w + 0.5, 0.0, 1.0);
+        let out_mask = f16x4(m.tint) * cov * clip_cov;
+        if (out_mask.a <= 0.0005) { discard; }
+        return out_mask;
+    }
     let out_col = vec4<f32>(c.rgb * c.a, c.a) * f16x4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
     return out_col;

@@ -24,6 +24,10 @@
 #ifndef UI_FLAG_CLIP_INDEX
 #define UI_FLAG_CLIP_INDEX 32u
 #endif
+// ImageInst.flags bit 6: the texture alpha is a signed-distance field (0.5 at the edge).
+#ifndef UI_FLAG_IMAGE_MASK
+#define UI_FLAG_IMAGE_MASK 64u
+#endif
 // Bits 8..15: ascending 8-bit draw band (0..=255), honored independently on base and overlay layers
 // and ignored by all GPU shaders (matches *_DRAW_BAND_* / MAX_DRAW_BAND in pkg/ui/gpu/abi.blood).
 #ifndef UI_FLAG_DRAW_BAND_SHIFT
