@@ -3,4 +3,6 @@ namespace app.native
 
 pub shareable extern service Native {
     fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 = "mkfifo"
+    /// Stops a process from materializing iCloud items, and keeps that policy over exec.
+    @target(os: "macos") fn setiopolicy_np(kind: i32, scope: i32, policy: i32) -> i32 = "setiopolicy_np"
 }
