@@ -1,0 +1,681 @@
+/// Global settings that outlive a launch: hidden files, sort, column widths, whether the
+/// Preview Panel shows, whether deleting outright asks first and whether the Blood Tools do the
+/// searching. They apply to every folder, never per folder. Stored as `prefs.json` under the
+/// app's config folder; `RUNE_PREFS_DIR` moves it for tests.
+namespace app.settings
+
+/// The reverse-DNS app id that names the config folder.
+pub const BUNDLE_ID: str = "br.com.p4cs.RuneExplorer"
+
+const HIDDEN: str = "show_hidden"
+const SORT: str = "sort"
+const WIDTHS: str = "column_widths"
+const PREVIEW: str = "preview_panel"
+const CONFIRM_DELETE: str = "confirm_delete"
+const BLOOD: str = "blood_tools"
+const BLOOD_CHECK: str = "blood_check"
+const DIALOG: str = "dialog_helper"
+const RESTORE: str = "restore_windows"
+
+/// Widths of the fixed columns in points; Name takes the rest of the row.
+@derive(Copy, Eq, Show)
+pub struct Widths {
+    pub kind: f32 = 160.0
+    pub size: f32 = 80.0
+    pub modified: f32 = 150.0
+}
+
+pub const Widths.MIN: f32 = 48.0
+pub const Widths.MAX: f32 = 600.0
+
+/// The default widths.
+pub fn Widths.default() -> Widths { Widths {} }
+
+/// Width of `column`; `None` for Name, which fills the row.
+pub fn Widths.get(w: Widths, column: app.listing.Column) -> Option<f32> {
+    match column {
+        .Name => .None,
+        .Kind => .Some(w.kind),
+        .Size => .Some(w.size),
+        .Modified => .Some(w.modified),
+    }
+}
+
+/// These widths with `column` set to `width`, clamped to MIN..=MAX. Name is ignored.
+pub fn Widths.with(mut w: Widths, column: app.listing.Column, width: f32) -> Widths {
+    let clamped: f32 = if width < Widths.MIN {
+        Widths.MIN
+    } else if width > Widths.MAX {
+        Widths.MAX
+    } else {
+        width
+    }
+    match column {
+        .Name => {}
+        .Kind => { w.kind = clamped }
+        .Size => { w.size = clamped }
+        .Modified => { w.modified = clamped }
+    }
+    w
+}
+
+/// Everything that is persisted, as one value.
+@derive(Copy, Eq, Show)
+pub struct Saved {
+    pub show_hidden: bool = false
+    pub sort: app.listing.Sort = app.listing.Sort {}
+    pub widths: Widths = Widths {}
+    pub preview: bool = false
+    /// Deleting outright asks first.
+    pub confirm_delete: bool = true
+    /// Search with the Blood Tools instead of the built-in search.
+    pub blood: bool = false
+    pub dialog: bool = false
+    pub restore: bool = true
+}
+
+/// The default settings.
+pub fn Saved.default() -> Saved { Saved {} }
+
+/// Stored settings held in UI-thread state as plain data. `set` changes memory and marks the key
+/// dirty; `write` merges the dirty keys into the file under its lock.
+pub struct Settings {
+    priv path: Option<str>
+    priv values: Vec<(str, std.json.Value)>
+    priv dirty: Vec<str>
+}
+
+/// Settings of the app in its platform config folder, empty in memory when no folder can be found.
+pub fn Settings.open() -> Settings needs { app.World } {
+    match prefs_file() {
+        .Some(path) => Settings.at(path),
+        .None => Settings.memory(),
+    }
+}
+
+/// Nothing on disk, for tests.
+pub fn Settings.memory() -> Settings {
+    Settings { path: .None, values: [], dirty: [] }
+}
+
+/// Settings kept in `path`, which need not exist yet; its folder is made on the first write.
+pub fn Settings.at(path: str) -> Settings needs { app.World } {
+    let empty: Vec<(str, std.json.Value)> = []
+    let entries: Vec<(str, std.json.Value)> = try {
+        match read_file_map(path)? {
+            .Some(found) => move found,
+            .None => empty,
+        }
+    } catch {
+        app.Fault { .. } => []
+    }
+    Settings { path: .Some(path.clone()), values: move entries, dirty: [] }
+}
+
+/// The file's path for the current environment, or `None` when no config folder can be found.
+priv fn prefs_file() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("RUNE_PREFS_DIR") is .Some(dir) {
+        return .Some(std.path.join(std.path.join(dir, BUNDLE_ID), "prefs.json"))
+    }
+    let .Some(base) = config_base() else { return .None }
+    .Some(std.path.join(std.path.join(base, BUNDLE_ID), "prefs.json"))
+}
+
+priv fn config_base() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("RUNE_DIRS_ROOT") is .Some(root) {
+        return .Some(std.path.join(root, "config"))
+    }
+    if std.os.target() is .MacOs {
+        let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+        let library: str = std.path.join(home, "Library")
+        return .Some(std.path.join(library, "Application Support"))
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) && xdg.starts_with("/") {
+        return .Some(xdg)
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+    .Some(std.path.join(home, ".config"))
+}
+
+/// The saved settings; anything missing or unreadable falls back to its default.
+pub fn Settings.load(s: Settings) -> Saved {
+    let d: Saved = Saved {}
+    let sort: app.listing.Sort = match get(s, SORT) {
+        .Some(value) => decode_sort(value) ?? d.sort,
+        .None => d.sort,
+    }
+    let widths: Widths = match get(s, WIDTHS) {
+        .Some(value) => decode_widths(value) ?? d.widths,
+        .None => d.widths,
+    }
+    let show_hidden: bool = match get(s, HIDDEN) {
+        .Some(value) => value.as_bool() ?? d.show_hidden,
+        .None => d.show_hidden,
+    }
+    let preview: bool = match get(s, PREVIEW) {
+        .Some(value) => value.as_bool() ?? d.preview,
+        .None => d.preview,
+    }
+    let confirm_delete: bool = match get(s, CONFIRM_DELETE) {
+        .Some(value) => value.as_bool() ?? d.confirm_delete,
+        .None => d.confirm_delete,
+    }
+    let blood: bool = match get(s, BLOOD) {
+        .Some(value) => value.as_bool() ?? d.blood,
+        .None => d.blood,
+    }
+    let dialog: bool = match get(s, DIALOG) {
+        .Some(value) => value.as_bool() ?? d.dialog,
+        .None => d.dialog,
+    }
+    let restore: bool = match get(s, RESTORE) {
+        .Some(value) => value.as_bool() ?? d.restore,
+        .None => d.restore,
+    }
+    Saved {
+        show_hidden,
+        sort,
+        widths,
+        preview,
+        confirm_delete,
+        blood,
+        dialog,
+        restore,
+    }
+}
+
+/// The last daily check for newer Blood Tools.
+pub fn Settings.blood_check(s: Settings) -> Option<app.blood_tools.Check> {
+    let .Some(value) = get(s, BLOOD_CHECK) else { return .None }
+    let .List { items } = value else { return .None }
+    if items.len() != 3u64 { return .None }
+    let .Some(at) = items.get(0).as_i64() else { return .None }
+    if at < 0i64 { return .None }
+    let .Some(bfd) = items.get(1).as_str() else { return .None }
+    let .Some(bgrep) = items.get(2).as_str() else { return .None }
+    .Some(app.blood_tools.Check {
+        at,
+        offered: app.blood_tools.Builds { bfd, bgrep },
+    })
+}
+
+pub fn Settings.save_blood_check(mut s: Settings, check: app.blood_tools.Check) {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(v_i64(check.at))
+    items.push(v_str(check.offered.bfd))
+    items.push(v_str(check.offered.bgrep))
+    let value: std.json.Value = .List { items: move items }
+    s.set(BLOOD_CHECK, move value)
+}
+
+/// Marks only what differs from what is saved dirty, so a column drag stores one key.
+pub fn Settings.save(mut s: Settings, now: Saved) {
+    let before: Saved = s.load()
+    if before.show_hidden != now.show_hidden {
+        s.set(HIDDEN, v_bool(now.show_hidden))
+    }
+    if before.sort != now.sort {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        items.push(v_str(column_name(now.sort.column)))
+        items.push(v_bool(now.sort.descending))
+        let value: std.json.Value = .List { items: move items }
+        s.set(SORT, move value)
+    }
+    if before.widths != now.widths {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        items.push(v_f32(now.widths.kind))
+        items.push(v_f32(now.widths.size))
+        items.push(v_f32(now.widths.modified))
+        let value: std.json.Value = .List { items: move items }
+        s.set(WIDTHS, move value)
+    }
+    if before.preview != now.preview {
+        s.set(PREVIEW, v_bool(now.preview))
+    }
+    if before.confirm_delete != now.confirm_delete {
+        s.set(CONFIRM_DELETE, v_bool(now.confirm_delete))
+    }
+    if before.blood != now.blood {
+        s.set(BLOOD, v_bool(now.blood))
+    }
+    if before.dialog != now.dialog {
+        s.set(DIALOG, v_bool(now.dialog))
+    }
+    if before.restore != now.restore {
+        s.set(RESTORE, v_bool(now.restore))
+    }
+}
+
+/// The JSON value under `key`, for the keys other modules keep: shortcuts, saved windows.
+pub fn Settings.get(s: Settings, key: str) -> Option<std.json.Value> {
+    let i: u64 = 0
+    while i < s.values.len() {
+        if s.values[i].0 == key {
+            return .Some(s.values[i].1.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Sets `key` in memory and marks it for `write`.
+pub fn Settings.set(mut s: Settings, key: str, move value: std.json.Value) {
+    let i: u64 = 0
+    while i < s.values.len() {
+        let ord: Ordering = std.text.cmp(s.values[i].0, key)
+        if ord == .Equal {
+            s.values[i].1 = move value
+            s.mark_dirty(key)
+            return
+        }
+        if ord == .Greater { break }
+        i += 1
+    }
+    let _ = s.values.insert(i, (key.clone(), move value)) ?? ()
+    s.mark_dirty(key)
+}
+
+/// Stores the dirty keys in the file atomically, merging them into the latest file so keys
+/// written by others stay.
+pub fn Settings.write(mut s: Settings) needs { app.World } fails { app.Fault } {
+    if s.dirty.len() == 0 { return }
+    let .Some(path) = s.path else {
+        s.dirty.clear()
+        return
+    }
+    try { std.sys.Fs.make_dir_all(app.parent(path))? } catch { e => fail app.Fault.of(e) }
+    let lock_path: str = "${path}.lock"
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        e => fail app.Fault.of(e)
+    }
+    let lock_fail: Option<std.sys.IoError> = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if lock_fail is .Some(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail app.Fault.of(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    defer { let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock) }
+    let empty: Vec<(str, std.json.Value)> = []
+    let latest: Vec<(str, std.json.Value)> = match read_file_map(path)? {
+        .Some(found) => move found,
+        .None => empty,
+    }
+    let merged: Vec<(str, std.json.Value)> = move latest
+    let di: u64 = 0
+    while di < s.dirty.len() {
+        let key: str = s.dirty[di]
+        if get(s, key) is .Some(value) {
+            put_sorted(mut merged, key, move value)
+        }
+        di += 1
+    }
+    let json: str = encode_map(merged)
+    let bytes: Vec<u8> = std.bytes.of_str(json)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        e => fail app.Fault.of(e)
+    }
+    s.values = move merged
+    s.dirty.clear()
+}
+
+priv fn Settings.mark_dirty(mut s: Settings, key: str) {
+    let i: u64 = 0
+    while i < s.dirty.len() {
+        if s.dirty[i] == key { return }
+        i += 1
+    }
+    s.dirty.push(key.clone())
+}
+
+priv fn column_name(column: app.listing.Column) -> str {
+    match column {
+        .Name => "name",
+        .Kind => "kind",
+        .Size => "size",
+        .Modified => "modified",
+    }
+}
+
+priv fn column_from(name: str) -> Option<app.listing.Column> {
+    if name == "name" { return .Some(.Name) }
+    if name == "kind" { return .Some(.Kind) }
+    if name == "size" { return .Some(.Size) }
+    if name == "modified" { return .Some(.Modified) }
+    .None
+}
+
+priv fn decode_sort(value: std.json.Value) -> Option<app.listing.Sort> {
+    let .List { items } = value else { return .None }
+    if items.len() != 2u64 { return .None }
+    let .Some(name) = items.get(0).as_str() else { return .None }
+    let .Some(descending) = items.get(1).as_bool() else { return .None }
+    let .Some(column) = column_from(name) else { return .None }
+    .Some(app.listing.Sort { column, descending })
+}
+
+priv fn decode_widths(value: std.json.Value) -> Option<Widths> {
+    let .List { items } = value else { return .None }
+    if items.len() != 3u64 { return .None }
+    let .Some(kind) = decode_width(items.get(0)) else { return .None }
+    let .Some(size) = decode_width(items.get(1)) else { return .None }
+    let .Some(modified) = decode_width(items.get(2)) else { return .None }
+    let base: Widths = Widths {}
+    let by_kind: Widths = base.with(.Kind, kind)
+    let by_size: Widths = by_kind.with(.Size, size)
+    .Some(by_size.with(.Modified, modified))
+}
+
+priv fn decode_width(value: std.json.Value) -> Option<f32> {
+    let .Some(raw) = value.as_f64() else { return .None }
+    let width: f32 = raw.to_f32()
+    if !std.f32.is_finite(width) { return .None }
+    .Some(width)
+}
+
+priv fn v_bool(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn v_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn v_i64(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+
+priv fn v_f32(n: f32) -> std.json.Value { std.json.Value.from_f64(n.to_f64()) }
+
+/// Replaces or inserts `key` keeping the entries sorted by key.
+priv fn put_sorted(
+    mut entries: Vec<(str, std.json.Value)>,
+    key: str,
+    move value: std.json.Value,
+) {
+    let i: u64 = 0
+    let found: bool = false
+    while i < entries.len() {
+        let ord: Ordering = std.text.cmp(entries[i].0, key)
+        if ord == .Equal {
+            found = true
+            break
+        }
+        if ord == .Greater { break }
+        i += 1
+    }
+    if found {
+        entries[i].1 = move value
+    } else {
+        let _ = entries.insert(i, (key.clone(), move value)) ?? ()
+    }
+}
+
+priv fn parse_entries(text: str) -> Option<Vec<(str, std.json.Value)>> {
+    let root: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    let .Object { keys, values } = root else { return .None }
+    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+    let entries: Vec<(str, std.json.Value)> = []
+    let i: u64 = 0
+    while i < n {
+        put_sorted(mut entries, keys[i], values[i].clone())
+        i += 1
+    }
+    .Some(move entries)
+}
+
+/// The file's object entries, `None` when the file is missing. A file that is not a JSON object
+/// is moved to `prefs.json.bad` and starts empty.
+priv fn read_file_map(path: str) -> Option<Vec<(str, std.json.Value)>>
+    needs { app.World } fails { app.Fault } {
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail app.Fault.of(e)
+    }
+    if !present { return .None }
+    let bytes: std.Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => if e.kind is .NotFound {
+            return .None
+        } else {
+            fail app.Fault.of(e)
+        }
+    }
+    let text: Option<str> = try {
+        .Some(std.Vec.into_str(move bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(text) = text else {
+        quarantine(path)?
+        return .None
+    }
+    match parse_entries(text) {
+        .Some(entries) => .Some(move entries),
+        .None => {
+            quarantine(path)?
+            .None
+        },
+    }
+}
+
+priv fn quarantine(path: str) needs { app.World } fails { app.Fault } {
+    let bad: str = "${path}.bad"
+    try {
+        std.sys.Fs.rename(path, bad)?
+    } catch {
+        e => fail app.Fault.of(e)
+    }
+}
+
+priv fn encode_map(entries: Vec<(str, std.json.Value)>) -> str {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < entries.len() {
+        keys.push(entries[i].0.clone())
+        values.push(entries[i].1.clone())
+        i += 1
+    }
+    let root: std.json.Value = .Object { keys: move keys, values: move values }
+    std.json.encode_pretty_with(root, std.json.PrettyOptions { indent: 2 })
+}
+
+priv fn fixture_text(hidden: bool) -> str {
+    let flag: str = if hidden { "true" } else { "false" }
+    let a: str = "{\n  \"blood_check\": [\n    1740000000,\n    \"bfd\",\n    \"bgrep\"\n  ],\n"
+    let b: str = "  \"column_widths\": [\n    160.0,\n    80.0,\n    150.0\n  ],\n  \"confirm_delete\": true,\n"
+    let c: str = "  \"future_key\": {\n    \"keep\": true\n  },\n  \"preview_panel\": false,\n"
+    let d: str = "  \"restore_windows\": true,\n  \"shortcuts\": [\n    [\n      \"NewTab\",\n"
+    let e: str = "      \"mod+j\"\n    ]\n  ],\n  \"show_hidden\": ${flag},\n"
+    let f: str = "  \"sort\": [\n    \"Kind\",\n    true\n  ]\n}"
+    "${a}${b}${c}${d}${e}${f}"
+}
+
+test "round trips and falls back to defaults" {
+    provide { app.World } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("rune_explorer_prefs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.r#test.TempDir.join(dir, "prefs.json")?
+        let s = app.settings.Settings.at(path)
+        assert s.load() == app.settings.Saved {}
+        let base: app.settings.Widths = app.settings.Widths {}
+        let w: app.settings.Widths = base.with(.Kind, 5000.0)
+        let now = app.settings.Saved {
+            show_hidden: true,
+            sort: app.listing.Sort { column: .Size, descending: true },
+            widths: w,
+            preview: true,
+            confirm_delete: false,
+            blood: true,
+            dialog: true,
+            restore: false,
+        }
+        s.save(now)
+        s.write()?
+        let reopened = app.settings.Settings.at(path)
+        let loaded = reopened.load()
+        assert loaded == now
+        assert loaded.widths.kind == app.settings.Widths.MAX
+        let text: str = std.sys.Fs.read_text(path)?
+        assert text.contains("\"column_widths\": [\n    600.0,\n    80.0,\n    150.0\n  ]")
+    }
+}
+
+test "reads an existing prefs file and keeps unknown keys when rewritten" {
+    provide { app.World } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("rune_explorer_prefs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.r#test.TempDir.join(dir, "prefs.json")?
+        let existing: str = fixture_text(true)
+        std.sys.write_text(path, existing)?
+        let s = app.settings.Settings.at(path)
+        let loaded = s.load()
+        assert loaded.show_hidden
+        assert loaded.sort == app.listing.Sort { column: .Name, descending: false }
+        assert s.blood_check() == .Some(app.blood_tools.Check {
+            at: 1740000000,
+            offered: app.blood_tools.Builds { bfd: "bfd", bgrep: "bgrep" },
+        })
+        assert s.get("shortcuts") is .Some(value)
+            && value.at_view(0) is .Some(row)
+            && row.at_view(1) is .Some(keys)
+            && keys.as_str() == .Some("mod+j")
+        let next = app.settings.Saved { show_hidden: false, ..loaded }
+        s.save(next)
+        s.write()?
+        let text: str = std.sys.Fs.read_text(path)?
+        let root = std.json.Value.parse(text)?
+        assert root.get_view("future_key") is .Some(kept)
+            && kept.get_view("keep") is .Some(flag)
+            && flag.as_bool() == .Some(true)
+        assert root.get_view("show_hidden") is .Some(hidden)
+            && hidden.as_bool() == .Some(false)
+        assert root.get_view("shortcuts") is .Some(saved)
+            && saved.at_view(0) is .Some(row)
+            && row.at_view(1) is .Some(keys)
+            && keys.as_str() == .Some("mod+j")
+        let expected: str = fixture_text(false)
+        assert text == expected
+    }
+}
+
+test "a corrupt prefs file is kept as bad and starts empty" {
+    provide { app.World } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("rune_explorer_prefs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.r#test.TempDir.join(dir, "prefs.json")?
+        let bad_path: str = std.r#test.TempDir.join(dir, "prefs.json.bad")?
+        std.sys.write_text(path, "{ not json")?
+        let s = app.settings.Settings.at(path)
+        assert s.load() == app.settings.Saved {}
+        assert std.sys.Fs.read_text(bad_path)? == "{ not json"
+        s.set("k", .Bool { value: true })
+        s.write()?
+        assert std.sys.Fs.read_text(path)? == "{\n  \"k\": true\n}"
+        std.sys.write_text(path, "[1, 2]")?
+        let reopened = app.settings.Settings.at(path)
+        assert reopened.get("k") is .None
+        assert std.sys.Fs.read_text(bad_path)? == "[1, 2]"
+    }
+}
+
+test "memory settings keep values without a file" {
+    provide { app.World } {
+        let s = app.settings.Settings.memory()
+        s.set("k", .Bool { value: true })
+        assert s.get("k") is .Some(v) && v.as_bool() == .Some(true)
+        s.set("k", .Str { value: "two" })
+        assert s.get("k") is .Some(v) && v.as_str() == .Some("two")
+        s.write()?
+        assert s.get("k") is .Some(v) && v.as_str() == .Some("two")
+        assert s.load() == app.settings.Saved {}
+    }
+}
+
+test "a write merges the latest file so another handle's key stays" {
+    provide { app.World } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("rune_explorer_prefs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.r#test.TempDir.join(dir, "prefs.json")?
+        let first = app.settings.Settings.at(path)
+        let second = app.settings.Settings.at(path)
+        first.set("shortcuts", .List { items: std.buf.new<std.json.Value>() })
+        first.write()?
+        second.set("windows", .List { items: std.buf.new<std.json.Value>() })
+        second.write()?
+        let text: str = std.sys.Fs.read_text(path)?
+        assert text == "{\n  \"shortcuts\": [],\n  \"windows\": []\n}"
+        let reopened = app.settings.Settings.at(path)
+        assert reopened.get("shortcuts") is .Some(_)
+        assert reopened.get("windows") is .Some(_)
+    }
+}
+
+test "prefs paths follow the override and the platform base" {
+    assert std.os.linux() || std.os.macos()
+    if std.os.linux() {
+        let only_override = std.sys.EnvMap.from([
+            ("RUNE_PREFS_DIR", "/scratch"),
+            ("XDG_CONFIG_HOME", "/xdg"),
+            ("HOME", "/home/x"),
+        ])?
+        provide { std.sys.Env.Fixed(move only_override) } {
+            assert prefs_file() == .Some("/scratch/br.com.p4cs.RuneExplorer/prefs.json")
+        }
+        let xdg = std.sys.EnvMap.from([
+            ("XDG_CONFIG_HOME", "/xdg"),
+            ("HOME", "/home/x"),
+        ])?
+        provide { std.sys.Env.Fixed(move xdg) } {
+            assert prefs_file() == .Some("/xdg/br.com.p4cs.RuneExplorer/prefs.json")
+        }
+        let relative_xdg = std.sys.EnvMap.from([
+            ("XDG_CONFIG_HOME", "rel"),
+            ("HOME", "/home/x"),
+        ])?
+        provide { std.sys.Env.Fixed(move relative_xdg) } {
+            assert prefs_file() == .Some("/home/x/.config/br.com.p4cs.RuneExplorer/prefs.json")
+        }
+        let just_xdg = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg")])?
+        provide { std.sys.Env.Fixed(move just_xdg) } {
+            assert prefs_file() == .Some("/xdg/br.com.p4cs.RuneExplorer/prefs.json")
+        }
+        let no_home = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "rel")])?
+        provide { std.sys.Env.Fixed(move no_home) } {
+            assert prefs_file() == .None
+        }
+        let rooted = std.sys.EnvMap.from([
+            ("RUNE_DIRS_ROOT", "/root"),
+            ("XDG_CONFIG_HOME", "/xdg"),
+        ])?
+        provide { std.sys.Env.Fixed(move rooted) } {
+            assert prefs_file() == .Some("/root/config/br.com.p4cs.RuneExplorer/prefs.json")
+        }
+    }
+}
+
+test "blood check round trips through a file" {
+    provide { app.World } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("rune_explorer_prefs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.r#test.TempDir.join(dir, "prefs.json")?
+        let s = app.settings.Settings.at(path)
+        let check = app.blood_tools.Check {
+            at: 1740000000,
+            offered: app.blood_tools.Builds { bfd: "bfd", bgrep: "bgrep" },
+        }
+        s.save_blood_check(check)
+        s.write()?
+        let reopened = app.settings.Settings.at(path)
+        assert reopened.blood_check() == .Some(check)
+    }
+}
