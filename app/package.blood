@@ -2,8 +2,8 @@ Package {
     name: "app"
     version: "0.5.0"
     entry: "app.main"
-    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler]
-    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler, .Net, .Tty]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler, .Net, .Tty]
     ffi: Ffi { symbols: [
         "blood_ui_*", "rex_*"
         // POSIX
@@ -12,7 +12,9 @@ Package {
         "renameat2", "ioctl", "getxattr", "setxattr", "listxattr", "removexattr", "statx", "statfs"
         // macOS
         "clonefile", "copyfile", "copyfile_state_*", "renamex_np", "getattrlistbulk", "setiopolicy_np", "NSFileManager*", "objc_*", "sel_*"
-    ] }
+    ]
+        common: Link { c_sources: ["zip_zlib.c"], c_flags: ["-std=c11", "-O2"] }
+    }
     deps: [
         Dep { name: "ui", source: .Path { path: "../pkg/ui" }, allow_ffi: true }
         Dep { name: "regex", source: .Blood }
