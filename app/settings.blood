@@ -42,7 +42,7 @@ pub fn Widths.get(w: Widths, column: app.listing.Column) -> Option<f32> {
 }
 
 /// These widths with `column` set to `width`, clamped to MIN..=MAX. Name is ignored.
-pub fn Widths.with(mut w: Widths, column: app.listing.Column, width: f32) -> Widths {
+pub fn Widths.with(widths: Widths, column: app.listing.Column, width: f32) -> Widths {
     let clamped: f32 = if width < Widths.MIN {
         Widths.MIN
     } else if width > Widths.MAX {
@@ -50,6 +50,7 @@ pub fn Widths.with(mut w: Widths, column: app.listing.Column, width: f32) -> Wid
     } else {
         width
     }
+    let w: Widths = widths
     match column {
         .Name => {}
         .Kind => { w.kind = clamped }

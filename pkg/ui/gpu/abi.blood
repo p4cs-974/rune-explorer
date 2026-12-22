@@ -220,7 +220,7 @@ pub const QUAD_CLIP_INDEX: u32 = 32u32
 pub const IMAGE_CLIP_INDEX: u32 = 32u32
 /// Bit 6 in `ImageInst.flags`: the texture's alpha is a signed distance in widths of the drawn
 /// rect (0.5 at the edge, increasing inward) rather than coverage; the fragment shader turns it
-/// into antialiased coverage at any scale.
+/// into antialiased coverage at any scale. Its green is the opacity inside the shape.
 pub const IMAGE_MASK: u32 = 64u32
 /// Maximum 8-bit ascending draw band (`0..=255`) honored independently on both base and overlay
 /// layers. Within each band, backends draw `quad, tri, image, stroke, icon, glyph` in order so

@@ -920,7 +920,7 @@ fragment float4 image_fs(
     if ((m.flags & 64u) != 0u) {
         float w = max(1.0f / (max(min(m.rect.z, m.rect.w), 1e-4f) * max(u.scale, 1e-4f)), 1e-5f);
         float cov = clamp((c.a - 0.5f) / w + 0.5f, 0.0f, 1.0f);
-        float4 out_mask = float4(m.tint) * cov * clip_cov;
+        float4 out_mask = float4(m.tint) * c.g * cov * clip_cov;
         if (out_mask.a <= 0.0005f) discard_fragment();
         return out_mask;
     }
