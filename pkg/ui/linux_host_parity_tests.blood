@@ -1,0 +1,78 @@
+/// Event wire decoding and window-level handlers for pointer buttons, back/forward keys,
+/// appearance changes, file drops with positions, and outgoing drag outcomes.
+namespace ui.linux_host_parity_tests
+
+@derive(Copy, Eq)
+enum Msg {
+    Drop { kind: u8, x: f32, y: f32, paths: u64 }
+    Appearance { dark: bool }
+    DragEnd { outcome: u8 }
+}
+
+@derive(Copy)
+struct App {
+    drop_kind: u8 = 0u8
+    drop_x: f32 = 0.0
+    drop_y: f32 = 0.0
+    drop_paths: u64 = 0u64
+    appearance_seen: bool = false
+    dark: bool = false
+    drag_end_seen: bool = false
+    outcome: u8 = 0u8
+}
+
+fn app_draw(s: App, mut v: ui.View<Msg>) {
+    let _ = s
+    v.col("root", ui.Box { w: .Fill, h: .Fill }, |mut _v| {})
+    v.on_drop_files(|ev: ui.DropEvent| -> Option<Msg> {
+        let k: u8 = if ev.kind is .Enter { 1u8 } else if ev.kind is .Move { 2u8 } else if ev.kind is .Leave { 3u8 } else { 4u8 }
+        Option<Msg>.Some { value: Msg.Drop { kind: k, x: ev.x, y: ev.y, paths: ev.paths.len() } }
+    })
+    v.on_appearance(|dark: bool| -> Option<Msg> { Option<Msg>.Some { value: Msg.Appearance { dark } } })
+    v.on_drag_end(|outcome: ui.DragOutcome| -> Option<Msg> {
+        let o: u8 = if outcome is .Copy { 1u8 } else if outcome is .Move { 2u8 } else if outcome is .Link { 3u8 } else { 0u8 }
+        Option<Msg>.Some { value: Msg.DragEnd { outcome: o } }
+    })
+}
+
+fn app_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Drop { kind, x, y, paths } => { s.drop_kind = kind; s.drop_x = x; s.drop_y = y; s.drop_paths = paths }
+        .Appearance { dark } => { s.appearance_seen = true; s.dark = dark }
+        .DragEnd { outcome } => { s.drag_end_seen = true; s.outcome = outcome }
+    }
+    cmds
+}
+
+test "HostEvent.input decodes back/forward keys, appearance, drag-end and file drop events" {
+    let back = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_BACK, b: 0, t_ns: 1u64 }.input(0.0, 0.0)
+    assert match back { Option.Some { value: ui.Input.Key { key: ui.KeyIn.Back, mods: ui.Mods {} } } => true, _ => false }
+    let fwd = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_FORWARD, b: 0, t_ns: 1u64 }.input(0.0, 0.0)
+    assert match fwd { Option.Some { value: ui.Input.Key { key: ui.KeyIn.Forward, mods: ui.Mods {} } } => true, _ => false }
+    let theme = ui.engine.HostEvent { kind: ui.engine.EV_THEME_CHANGED, mods: 0u32, a: 1, b: 0, t_ns: 1u64 }.input(0.0, 0.0)
+    assert match theme { Option.Some { value: ui.Input.Appearance { dark: true } } => true, _ => false }
+    let mend = ui.engine.HostEvent { kind: ui.engine.EV_DRAG_END, mods: 0u32, a: 2, b: 0, t_ns: 1u64 }.input(0.0, 0.0)
+    assert match mend { Option.Some { value: ui.Input.DragOutEnd { outcome: ui.DragOutcome.Move } } => true, _ => false }
+    let enter = ui.engine.HostEvent { kind: ui.engine.EV_DROP_ENTER, mods: 0u32, a: 160, b: 320, t_ns: 1u64 }.input(0.0, 0.0)
+    assert match enter { .Some(v) => match v { ui.Input.Drop { event } => event.kind is .Enter && event.x == 10.0 && event.y == 20.0, _ => false }, .None => false }
+    let leave = ui.engine.HostEvent { kind: ui.engine.EV_DROP_LEAVE, mods: 0u32, a: 16, b: 32, t_ns: 1u64 }.input(0.0, 0.0)
+    assert match leave { .Some(v) => match v { ui.Input.Drop { event } => event.kind is .Leave && event.x == 1.0 && event.y == 2.0, _ => false }, .None => false }
+    let btn = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: (1u32 << ui.engine.BUTTON_SHIFT), a: 16, b: 16, t_ns: 1u64 }
+    assert match btn.input(0.0, 0.0) { .Some(v) => match v { ui.Input.Down { x, y } => x == 1.0 && y == 1.0, _ => false }, .None => false }
+}
+
+test "window-level drop, appearance and drag-end handlers dispatch through Scene.input_with" {
+    let app = App {}
+    let w = ui.Scene.open<Msg>(16u64, 200.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, app_draw)
+    let paths: Vec<str> = ["/tmp/a.txt".clone(), "/tmp/b.txt".clone()]
+    w.input_with(mut app, ui.Input.Drop { event: ui.DropEvent { kind: .Drop, x: 12.0, y: 34.0, paths: move paths } }, app_draw, app_on)
+    assert app.drop_kind == 4u8 && app.drop_x == 12.0 && app.drop_y == 34.0 && app.drop_paths == 2u64
+    w.input_with(mut app, ui.Input.Appearance { dark: true }, app_draw, app_on)
+    assert app.appearance_seen && app.dark
+    w.input_with(mut app, ui.Input.DragOutEnd { outcome: ui.DragOutcome.Link }, app_draw, app_on)
+    assert app.drag_end_seen && app.outcome == 3u8
+}

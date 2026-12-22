@@ -137,6 +137,14 @@ typedef struct MacShell {
     bool               glass_native;
     bool               theme_light;
     bool               glass_was_active;
+    uint8_t           *drop_paths;
+    size_t             drop_paths_len;
+    int32_t            last_drop_a;
+    int32_t            last_drop_b;
+    bool               theme_known;
+    bool               theme_dark;
+    uint64_t           theme_check_ns;
+    id                 drag_source;
     GlassKnobs         glass;
     UiMetal         *metal;
     bool               metal_trace;
@@ -1354,6 +1362,67 @@ static _Thread_local int      tl_test_ime_skip_hits = 0;
 static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
 #endif
 
+static void mac_set_drop_paths(MacShell *s, const uint8_t *bytes, size_t len) {
+    if (!s) return;
+    uint8_t *dup = NULL;
+    if (bytes && len > 0u) {
+        dup = (uint8_t *)malloc(len);
+        if (!dup) return;
+        memcpy(dup, bytes, len);
+    } else {
+        len = 0u;
+    }
+    pthread_mutex_lock(&s->mu);
+    free(s->drop_paths);
+    s->drop_paths = dup;
+    s->drop_paths_len = len;
+    pthread_mutex_unlock(&s->mu);
+}
+
+static bool mac_set_drop_paths_from_pasteboard(MacShell *s, NSPasteboard *pb) {
+    if (!s || !pb) return false;
+    NSArray *objs = [pb readObjectsForClasses:@[[NSURL class]]
+                                      options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    NSMutableData *data = [NSMutableData data];
+    for (id obj in objs) {
+        if (![obj isKindOfClass:[NSURL class]]) continue;
+        NSURL *url = (NSURL *)obj;
+        if (![url isFileURL]) continue;
+        NSString *path = url.path;
+        if (!path || path.length == 0) continue;
+        const char *utf8 = path.UTF8String;
+        if (!utf8 || !*utf8) continue;
+        if (data.length > 0u) [data appendBytes:"\0" length:1u];
+        [data appendBytes:utf8 length:strlen(utf8)];
+    }
+    mac_set_drop_paths(s, (const uint8_t *)data.bytes, data.length);
+    return data.length > 0u;
+}
+
+@interface UiDragSource : NSObject <NSDraggingSource>
+@property (nonatomic, assign) uint64_t shellHandle;
+@property (nonatomic, assign) bool cut;
+@end
+
+@implementation UiDragSource
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session; (void)context;
+    return self.cut ? (NSDragOperationMove | NSDragOperationCopy) : (NSDragOperationCopy | NSDragOperationMove);
+}
+- (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)screenPoint operation:(NSDragOperation)operation {
+    (void)session; (void)screenPoint;
+    BORROW_SHELL(s, self.shellHandle);
+    if (!s) return;
+    int outcome = UI_DRAG_OUTCOME_CANCELLED;
+    if ((operation & NSDragOperationMove) != 0) outcome = UI_DRAG_OUTCOME_MOVE;
+    else if ((operation & NSDragOperationLink) != 0) outcome = UI_DRAG_OUTCOME_LINK;
+    else if ((operation & NSDragOperationCopy) != 0) outcome = UI_DRAG_OUTCOME_COPY;
+    s->drag_source = nil;
+    inbox_push(s, (HostEvent){ .kind = UI_EV_DRAG_END, .a = outcome, .t_ns = shell_now_ns(s) });
+    post_wakeup_event();
+}
+@end
+
 @interface UiMetalView : NSView <NSTextInputClient> {
     NSTrackingArea *_trackingArea;
 }
@@ -1368,6 +1437,61 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
 - (BOOL)wantsUpdateLayer { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    }
+    return self;
+}
+- (int32_t)dropCoord:(CGFloat)v invUi:(double)inv {
+    return (int32_t)lround(v * inv * 16.0);
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if (![sender.draggingPasteboard availableTypeFromArray:@[NSPasteboardTypeFileURL]]) return NSDragOperationNone;
+    BORROW_SHELL(s, self.shellHandle);
+    if (!s) return NSDragOperationNone;
+    s->pointer_on_sibling = false;
+    double inv_ui = (s->ui_scale > 0.0f) ? (1.0 / (double)s->ui_scale) : 1.0;
+    NSPoint pt = [self convertPoint:sender.draggingLocation fromView:nil];
+    s->last_drop_a = [self dropCoord:pt.x invUi:inv_ui];
+    s->last_drop_b = [self dropCoord:pt.y invUi:inv_ui];
+    inbox_push(s, (HostEvent){ .kind = UI_EV_DROP_ENTER, .a = s->last_drop_a, .b = s->last_drop_b, .t_ns = shell_now_ns(s) });
+    post_wakeup_event();
+    return NSDragOperationCopy;
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    if (![sender.draggingPasteboard availableTypeFromArray:@[NSPasteboardTypeFileURL]]) return NSDragOperationNone;
+    BORROW_SHELL(s, self.shellHandle);
+    if (!s) return NSDragOperationNone;
+    double inv_ui = (s->ui_scale > 0.0f) ? (1.0 / (double)s->ui_scale) : 1.0;
+    NSPoint pt = [self convertPoint:sender.draggingLocation fromView:nil];
+    s->last_drop_a = [self dropCoord:pt.x invUi:inv_ui];
+    s->last_drop_b = [self dropCoord:pt.y invUi:inv_ui];
+    inbox_push(s, (HostEvent){ .kind = UI_EV_DROP_MOVE, .a = s->last_drop_a, .b = s->last_drop_b, .t_ns = shell_now_ns(s) });
+    post_wakeup_event();
+    return NSDragOperationCopy;
+}
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    BORROW_SHELL(s, self.shellHandle);
+    if (!s) return;
+    inbox_push(s, (HostEvent){ .kind = UI_EV_DROP_LEAVE, .a = s->last_drop_a, .b = s->last_drop_b, .t_ns = shell_now_ns(s) });
+    post_wakeup_event();
+}
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender { (void)sender; return YES; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    BORROW_SHELL(s, self.shellHandle);
+    if (!s) return NO;
+    double inv_ui = (s->ui_scale > 0.0f) ? (1.0 / (double)s->ui_scale) : 1.0;
+    NSPoint pt = [self convertPoint:sender.draggingLocation fromView:nil];
+    s->last_drop_a = [self dropCoord:pt.x invUi:inv_ui];
+    s->last_drop_b = [self dropCoord:pt.y invUi:inv_ui];
+    (void)mac_set_drop_paths_from_pasteboard(s, sender.draggingPasteboard);
+    inbox_push(s, (HostEvent){ .kind = UI_EV_DROP_DROP, .a = s->last_drop_a, .b = s->last_drop_b, .t_ns = shell_now_ns(s) });
+    post_wakeup_event();
+    return YES;
+}
 #ifdef UI_METAL_TEST
 - (void)interpretKeyEvents:(NSArray<NSEvent *> *)eventArray {
     if (tl_test_ime_skip_interpret) {
@@ -2076,6 +2200,10 @@ static void detach_appkit(MacShell *s) {
     s->content_bg = nil;
     s->glass_view = nil;
     s->frost_view = nil;
+    s->drag_source = nil;
+    free(s->drop_paths);
+    s->drop_paths = NULL;
+    s->drop_paths_len = 0u;
 }
 
 // Installs standard macOS App, Edit, View, and Window menus. Edit items target the first responder
@@ -2563,6 +2691,42 @@ uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
     return 1;
 }
 
+static int mac_system_dark_now(void) {
+    if (![NSThread isMainThread]) return -1;
+    @autoreleasepool {
+        if (!NSApp) return -1;
+        NSAppearanceName best = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[
+            NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+        ]];
+        if (!best) return -1;
+        return [best isEqualToString:NSAppearanceNameDarkAqua] ? 1 : 0;
+    }
+}
+
+int64_t blood_ui_system_dark(uint64_t host) {
+    if (host == 0uLL) return (int64_t)mac_system_dark_now();
+    BORROW_SHELL(s, host);
+    if (!s || s->headless) return -1;
+    return (int64_t)mac_system_dark_now();
+}
+
+static void mac_theme_poll(MacShell *s) {
+    if (!s || s->headless) return;
+    uint64_t now = shell_now_ns(s);
+    if (s->theme_check_ns != 0uLL && now - s->theme_check_ns < 500000000uLL) return;
+    s->theme_check_ns = now;
+    int dark = mac_system_dark_now();
+    if (dark < 0) return;
+    if (!s->theme_known) {
+        s->theme_known = true;
+        s->theme_dark = dark != 0;
+    } else if (s->theme_dark != (dark != 0)) {
+        s->theme_dark = dark != 0;
+        inbox_push(s, (HostEvent){ .kind = UI_EV_THEME_CHANGED, .a = s->theme_dark ? 1 : 0, .t_ns = now });
+        post_wakeup_event();
+    }
+}
+
 uint64_t blood_ui_set_window_level(uint64_t host, uint64_t level) {
     BORROW_SHELL(s, host);
     if (!s || level > UI_WINDOW_LEVEL_SCREEN_SAVER) return 0;
@@ -2874,6 +3038,7 @@ static uint64_t blood_ui_poll_impl(
     if (s->headless) {
         return poll_headless_shell(host, s, wait_ms, ev_buf, ev_cap, on_live, ctx);
     }
+    mac_theme_poll(s);
 
     flush_fd_overflow(host, s);
     pthread_mutex_lock(&s->mu);
@@ -3643,6 +3808,133 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
         if (!str) return 0;
         [pb clearContents];
         return [pb setString:str forType:NSPasteboardTypeString] ? 1 : 0;
+    }
+}
+
+uint64_t blood_ui_clipboard_read_files(uint64_t host, uint8_t *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->window) return 0;
+    @autoreleasepool {
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        NSArray *objs = [pb readObjectsForClasses:@[[NSURL class]]
+                                          options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+        NSMutableData *data = [NSMutableData data];
+        for (id obj in objs) {
+            if (![obj isKindOfClass:[NSURL class]]) continue;
+            NSURL *url = (NSURL *)obj;
+            if (![url isFileURL]) continue;
+            NSString *path = url.path;
+            if (!path || path.length == 0) continue;
+            const char *utf8 = path.UTF8String;
+            if (!utf8 || !*utf8) continue;
+            if (data.length > 0u) [data appendBytes:"\0" length:1u];
+            [data appendBytes:utf8 length:strlen(utf8)];
+        }
+        NSUInteger n = data.length;
+        if (!cap || !out) return (uint64_t)n;
+        if (!n || n > cap) return 0;
+        memcpy(out, data.bytes, n);
+        return (uint64_t)n;
+    }
+}
+
+uint64_t blood_ui_clipboard_write_files(uint64_t host, const uint8_t *paths, uint64_t len, uint64_t cut) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->window || !paths || len == 0uLL) return 0;
+    (void)cut;
+    @autoreleasepool {
+        NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+        size_t pos = 0u;
+        while (pos < (size_t)len) {
+            size_t end = pos;
+            while (end < (size_t)len && paths[end] != 0u) end++;
+            if (end > pos) {
+                NSString *path = [[NSString alloc] initWithBytes:paths + pos length:(end - pos) encoding:NSUTF8StringEncoding];
+                if (path && path.length > 0u) [urls addObject:[NSURL fileURLWithPath:path]];
+            }
+            if (end >= (size_t)len) break;
+            pos = end + 1u;
+        }
+        if (urls.count == 0u) return 0;
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        return [pb writeObjects:urls] ? 1 : 0;
+    }
+}
+
+uint64_t blood_ui_file_drop_paths(uint64_t host, uint8_t *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    pthread_mutex_lock(&s->mu);
+    size_t len = s->drop_paths_len;
+    uint8_t *src = s->drop_paths;
+    if (!out || cap == 0uLL) {
+        pthread_mutex_unlock(&s->mu);
+        return (uint64_t)len;
+    }
+    if ((uint64_t)len > cap) {
+        pthread_mutex_unlock(&s->mu);
+        return 0uLL;
+    }
+    if (len > 0u && src) memcpy(out, src, len);
+    pthread_mutex_unlock(&s->mu);
+    return (uint64_t)len;
+}
+
+uint64_t blood_ui_drag_out(uint64_t host, const uint8_t *paths, uint64_t len, uint64_t cut) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || !s->metal_view || !paths || len == 0uLL) return 0;
+    if (![NSThread isMainThread]) return 0;
+    uint64_t handle = host;
+    uint8_t *copy = (uint8_t *)malloc((size_t)len);
+    if (!copy) return 0;
+    memcpy(copy, paths, (size_t)len);
+    @autoreleasepool {
+        NSMutableArray<NSDraggingItem *> *items = [NSMutableArray array];
+        size_t pos = 0u;
+        while (pos < (size_t)len) {
+            size_t end = pos;
+            while (end < (size_t)len && copy[end] != 0u) end++;
+            if (end > pos) {
+                NSString *path = [[NSString alloc] initWithBytes:copy + pos length:(end - pos) encoding:NSUTF8StringEncoding];
+                if (path && path.length > 0u) {
+                    NSURL *url = [NSURL fileURLWithPath:path];
+                    NSPasteboardItem *pbi = [[NSPasteboardItem alloc] init];
+                    NSString *url_str = url.absoluteString;
+                    if (url_str) [pbi setString:url_str forType:NSPasteboardTypeFileURL];
+                    NSDraggingItem *di = [[NSDraggingItem alloc] initWithPasteboardWriter:pbi];
+                    [di setDraggingFrame:NSMakeRect(0.0, 0.0, 32.0, 32.0) contents:nil];
+                    [items addObject:di];
+                }
+            }
+            if (end >= (size_t)len) break;
+            pos = end + 1u;
+        }
+        free(copy);
+        if (items.count == 0u) return 0;
+        NSEvent *current = NSApp.currentEvent;
+        NSPoint pt = s->metal_view.window ? [s->window mouseLocationOutsideOfEventStream] : NSZeroPoint;
+        if (current) pt = [s->metal_view convertPoint:current.locationInWindow fromView:nil];
+        NSEvent *event = current;
+        if (!event || (event.type != NSEventTypeLeftMouseDragged && event.type != NSEventTypeLeftMouseDown)) {
+            event = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
+                                      location:pt
+                                 modifierFlags:0
+                                     timestamp:current ? current.timestamp : 0.0
+                                  windowNumber:s->window.windowNumber
+                                       context:nil
+                                   eventNumber:0
+                                    clickCount:1
+                                      pressure:1.0];
+        }
+        if (!event) return 0;
+        UiDragSource *src = [[UiDragSource alloc] init];
+        src.shellHandle = handle;
+        src.cut = cut != 0u;
+        s->drag_source = src;
+        [s->metal_view beginDraggingSessionWithItems:items event:event source:src];
+        post_wakeup_event();
+        return 1;
     }
 }
 

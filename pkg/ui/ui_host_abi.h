@@ -67,6 +67,21 @@
 // macOS applicationShouldHandleReopen:hasVisibleWindows:; mods bit 0 and a are 1 when visible
 // windows exist, 0 otherwise. Matches ui.EV_REOPEN in pkg/ui/host/abi.blood.
 #define UI_EV_REOPEN      19u
+// File drag over a window: a/b are the pointer in 1/16 logical points. ENTER/MOVE/LEAVE
+// bracket the hover, DROP completes it; the drag's paths are read by blood_ui_file_drop_paths.
+#define UI_EV_DROP_ENTER  20u
+#define UI_EV_DROP_MOVE   21u
+#define UI_EV_DROP_LEAVE  22u
+#define UI_EV_DROP_DROP   23u
+// Desktop light/dark preference changed while the window was open: a = 1 dark, 0 light.
+#define UI_EV_THEME_CHANGED 24u
+// An outgoing file drag ended: a = UI_DRAG_OUTCOME_*.
+#define UI_EV_DRAG_END    25u
+// Outcome stored in EV_DRAG_END.a and returned by blood_ui_drag_out (1 while a drag runs).
+#define UI_DRAG_OUTCOME_CANCELLED 0u
+#define UI_DRAG_OUTCOME_COPY      1u
+#define UI_DRAG_OUTCOME_MOVE      2u
+#define UI_DRAG_OUTCOME_LINK      3u
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.
@@ -106,6 +121,9 @@
 #define UI_KEY_END        0xF72B
 #define UI_KEY_PAGE_UP    0xF72C
 #define UI_KEY_PAGE_DOWN  0xF72D
+// Mouse back/forward buttons arrive as key-like EV_KEY/EV_KEY_UP events with these codes.
+#define UI_KEY_BACK       0xF730
+#define UI_KEY_FORWARD    0xF731
 
 // UI_EV_A11Y_ACTION mods values (pkg/ui/shell_core.blood's A11Y_ACT_*).
 #define UI_A11Y_ACT_PRESS 1u

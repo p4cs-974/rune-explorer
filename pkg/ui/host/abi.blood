@@ -463,6 +463,19 @@ pub extern service WindowHost {
     fn field_offsets(host: u64, text: [u8], size_pt: f32, face: u64, bytes: [u64], mut out: [f32]) -> u64 = "blood_ui_field_offsets"
     fn clipboard_read(host: u64, mut out: [u8]) -> u64 = "blood_ui_clipboard_read"
     fn clipboard_write(host: u64, text: [u8]) -> u64 = "blood_ui_clipboard_write"
+    /// Returns the length of the clipboard's file list as NUL-separated UTF-8 paths (0 when no
+    /// files); copies the bytes into `out` when `out` is non-empty and large enough.
+    fn clipboard_read_files(host: u64, mut out: [u8]) -> u64 = "blood_ui_clipboard_read_files"
+    /// Writes `paths` (NUL-separated UTF-8 paths) as file URLs and GNOME copy/cut state
+    /// (`cut != 0` writes cut); returns 1 on success.
+    fn clipboard_write_files(host: u64, paths: [u8], cut: u64) -> u64 = "blood_ui_clipboard_write_files"
+    /// Returns the length of the current/last dropped drag's NUL-separated paths (0 when none).
+    fn file_drop_paths(host: u64, mut out: [u8]) -> u64 = "blood_ui_file_drop_paths"
+    /// Starts an OS file drag for `paths` (NUL-separated; `cut != 0` offers move); returns 1 when
+    /// a drag session started. The outcome arrives as EV_DRAG_END when the drag finishes.
+    fn drag_out(host: u64, paths: [u8], cut: u64) -> u64 = "blood_ui_drag_out"
+    /// Desktop light/dark preference: 1 dark, 0 light, -1 unknown.
+    fn system_dark(host: u64) -> i64 = "blood_ui_system_dark"
     fn measure_text(host: u64, text: [u8], size_pt: f32, weight: u64, family: [u8]) -> f32 = "blood_ui_measure_text"
     /// Fills `out` with `ui.FONT_METRICS_LEN` points (ascent, descent, leading, cap height) of
     /// slot `face` at `size_pt`; returns how many it wrote, zero when the host has no metrics.

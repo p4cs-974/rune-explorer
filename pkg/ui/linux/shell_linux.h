@@ -76,6 +76,12 @@
 #define EV_BLUR   12u
 #define EV_FOCUS  13u
 #define EV_MODS   14u
+#define EV_DROP_ENTER  UI_EV_DROP_ENTER
+#define EV_DROP_MOVE   UI_EV_DROP_MOVE
+#define EV_DROP_LEAVE  UI_EV_DROP_LEAVE
+#define EV_DROP_DROP   UI_EV_DROP_DROP
+#define EV_THEME_CHANGED UI_EV_THEME_CHANGED
+#define EV_DRAG_END    UI_EV_DRAG_END
 
 // HostEvent.mods, as the Mac host sends them.
 #define MOD_PRIMARY 1u
@@ -83,6 +89,7 @@
 #define MOD_ALT     4u
 #define MOD_SUPER   8u
 #define MOD_REPEAT  16u
+#define EV_BUTTON_SHIFT 16u
 _Static_assert(MOD_REPEAT == UI_MOD_REPEAT, "MOD_REPEAT must match UI_MOD_REPEAT");
 
 typedef struct LinuxShell {
@@ -161,6 +168,9 @@ typedef struct LinuxShell {
     bool                  pending_full;
     double                ptr_x, ptr_y;
     bool                  axis_fine;
+    double                ptr_axis_x, ptr_axis_y;
+    int32_t               ptr_v120_x, ptr_v120_y;
+    bool                  ptr_axis_x_set, ptr_axis_y_set;
 
     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
     struct xkb_context   *xkb_ctx;
@@ -184,6 +194,42 @@ typedef struct LinuxShell {
     // Latched by X11 expose/map and Wayland frame_done on skipped frames; drained as EV_RESIZE
     // with the current dimensions.
     bool              repaint_pending;
+    // Cursor shapes, theme preference, and file-drop/drag state.
+    xcb_font_t        x11_cursor_font;
+    xcb_cursor_t      x11_cursors[5];
+    xcb_atom_t        atom_uri_list, atom_gnome_files;
+    xcb_atom_t        xdnd_aware, xdnd_enter, xdnd_position, xdnd_status, xdnd_drop, xdnd_leave, xdnd_finished;
+    xcb_atom_t        xdnd_selection, xdnd_type_list, xdnd_action_copy, xdnd_action_move, xdnd_action_link;
+    xcb_window_t      xdnd_source;
+    bool              xdnd_active;
+    bool              xdnd_entered;
+    bool              xdnd_offers_files;
+    bool              xdnd_drop_pending;
+    bool              xdnd_paths_ready;
+    uint32_t          xdnd_drop_time;
+    xcb_atom_t        xdnd_action;
+    double            xdnd_x, xdnd_y;
+    bool              xdnd_out_active;
+    uint8_t          *xdnd_out_uri;
+    size_t            xdnd_out_uri_len;
+    uint8_t          *xdnd_out_gnome;
+    size_t            xdnd_out_gnome_len;
+    struct wl_shm    *wl_shm;
+    struct wl_cursor_theme *wl_cursor_theme;
+    struct wl_cursor *wl_cursor;
+    struct wl_surface *wl_cursor_surf;
+    uint32_t          wl_cursor_kind;
+    bool              wl_cursor_entered;
+    uint32_t          wl_enter_serial;
+    bool              wl_drop_active;
+    uint32_t          wl_drop_serial;
+    double            wl_drop_x, wl_drop_y;
+    uint8_t          *drop_paths;
+    size_t            drop_paths_len;
+    bool              theme_known;
+    bool              theme_dark;
+    uint64_t          theme_check_ns;
+    bool              theme_light;
     bool              x11_has_xkb;
     bool              x11_mods_valid;
     bool              x11_mods_dirty;
@@ -261,6 +307,14 @@ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
 UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
+UI_LINUX_INTERNAL void     set_drop_paths(LinuxShell *s, const uint8_t *bytes, size_t len);
+UI_LINUX_INTERNAL void     ui_parse_uri_list(const uint8_t *raw, size_t len, uint8_t **out, size_t *out_len);
+UI_LINUX_INTERNAL bool     ui_build_uri_payloads(const uint8_t *paths, size_t len, uint64_t cut,
+                                                 uint8_t **uri_out, size_t *uri_len_out,
+                                                 uint8_t **gnome_out, size_t *gnome_len_out);
+UI_LINUX_INTERNAL uint64_t file_drop_paths_copy(LinuxShell *s, uint8_t *out, uint64_t cap);
+UI_LINUX_INTERNAL void     linux_theme_poll(LinuxShell *s);
+UI_LINUX_INTERNAL int      linux_system_dark_read(void);
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts);
 #endif
@@ -278,6 +332,10 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out);
+UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
+UI_LINUX_INTERNAL uint64_t wayland_clipboard_read_files(LinuxShell *s, uint8_t *out, uint64_t cap);
+UI_LINUX_INTERNAL uint64_t wayland_clipboard_write_files(LinuxShell *s, const uint8_t *paths, uint64_t len, uint64_t cut);
+UI_LINUX_INTERNAL uint64_t wayland_drag_out(LinuxShell *s, const uint8_t *paths, uint64_t len, uint64_t cut);
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next);
 #endif
@@ -294,5 +352,11 @@ UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level);
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     x11_set_title(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out);
+UI_LINUX_INTERNAL uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind);
+UI_LINUX_INTERNAL void     x11_set_theme(LinuxShell *s, bool light);
+UI_LINUX_INTERNAL uint64_t x11_clipboard_read_files(LinuxShell *s, uint8_t *out, uint64_t cap);
+UI_LINUX_INTERNAL uint64_t x11_clipboard_write_files(LinuxShell *s, const uint8_t *paths, uint64_t len, uint64_t cut);
+UI_LINUX_INTERNAL uint64_t x11_drag_out(LinuxShell *s, const uint8_t *paths, uint64_t len, uint64_t cut);
+
 
 #endif // UI_LINUX_HAS_SHELL

@@ -47,6 +47,10 @@ pub enum KeyIn {
     Right
     Up
     Down
+    /// Mouse back button (X11 button 8 / Wayland BTN_SIDE), delivered as a key.
+    Back
+    /// Mouse forward button (X11 button 9 / Wayland BTN_EXTRA), delivered as a key.
+    Forward
     F { n: u8 }
     Char { ch: u32 }
     Hotkey { id: u32 }
@@ -62,6 +66,66 @@ namespace ui.engine
 /// `View.on_key` (focus-owned control key, `owner` = attached node's id).
 @derive(Eq, Show, Copy)
 pub struct KeyBind { key: ui.KeyIn, mods: ui.Mods, msg: u32, id: ui.Id, scope: ui.Id, owner: ui.Id = ui.Id.none() }
+
+namespace ui
+
+/// Phase of a file drag entering, moving over, leaving, or dropping on the window.
+@derive(Eq, Show, Copy)
+pub enum DropKind {
+    Enter
+    Move
+    Leave
+    Drop
+}
+
+/// One file-drag event from the host, with the pointer position in logical points relative to
+/// the window (`paths` is empty on `Move` and `Leave`).
+pub struct DropEvent {
+    pub kind: ui.DropKind
+    pub x: f32
+    pub y: f32
+    pub paths: Vec<str> = []
+}
+
+/// What an outgoing OS file drag did when it ended.
+@derive(Eq, Show, Copy)
+pub enum DragOutcome {
+    Cancelled
+    Copy
+    Move
+    Link
+}
+
+namespace ui.engine
+
+/// Wire outcome code carried in `EV_DRAG_END.a` and returned by `WindowHost.drag_out`.
+@budget(max_heap_allocs: 0)
+pub fn drag_outcome_from_raw(raw: i32) -> ui.DragOutcome {
+    match raw {
+        1 => ui.DragOutcome.Copy
+        2 => ui.DragOutcome.Move
+        3 => ui.DragOutcome.Link
+        _ => ui.DragOutcome.Cancelled
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn drag_outcome_raw(outcome: ui.DragOutcome) -> i32 {
+    match outcome {
+        ui.DragOutcome.Cancelled => 0
+        ui.DragOutcome.Copy => 1
+        ui.DragOutcome.Move => 2
+        ui.DragOutcome.Link => 3
+    }
+}
+
+/// One window-level event delivered to `View.on_drop_files`, `View.on_appearance`, or
+/// `View.on_drag_end` during a probe draw.
+pub enum WindowRequest {
+    Drop { event: ui.DropEvent }
+    Appearance { dark: bool }
+    DragOutEnd { outcome: ui.DragOutcome }
+}
 
 namespace ui
 
@@ -99,6 +163,12 @@ pub enum Input {
     }
     /// A trackpad scroll: precise, rubber-banded past the ends, springing back.
     Pan { x: f32, y: f32, dy: f32 }
+    /// A file drag from another application entered, moved over, left, or dropped on the window.
+    Drop { event: ui.DropEvent }
+    /// The desktop's light/dark preference changed.
+    Appearance { dark: bool }
+    /// An outgoing file drag finished.
+    DragOutEnd { outcome: ui.DragOutcome }
     Key { key: ui.KeyIn, mods: ui.Mods = ui.Mods {} }
     /// Active IME preedit updated in the focused field; an empty `text` clears composition.
     Preedit { text: str, cursor_start: u32 = 0u32, cursor_end: u32 = 0u32 }
@@ -726,6 +796,7 @@ fn Scene.clear_probe_backup<Msg>(mut w: Scene<Msg>) {
         w.draft.request = .None
         w.draft.drag_request = .None
         w.draft.input_request = .None
+        w.draft.window_request = .None
         w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
         w.draft.request_consumed = false
         w.draft.reply = .None
@@ -813,12 +884,19 @@ fn begin_input_request<Msg>(mut w: Scene<Msg>, key: u64, move event: ui.InputEve
     w.draft.input_request = .Some(ui.engine.InputRequest { key, event: move event })
 }
 
+/// Starts a scratch window-level probe draw for drops, appearance, or drag-end events.
+fn begin_window_request<Msg>(mut w: Scene<Msg>, move req: ui.engine.WindowRequest) {
+    begin_probe_draw(mut w)
+    w.draft.window_request = .Some(move req)
+}
+
 /// Finishes a scratch `View.on_input` probe draw and returns `(reply_msg, reply_kind)`.
 fn finish_input_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, u8) {
     w.draft.finish_build()
     let consumed = w.draft.request_consumed
     let reply_kind: u8 = if consumed { w.draft.input_reply } else { ui.engine.INPUT_REPLY_NONE }
     w.draft.input_request = .None
+    w.draft.window_request = .None
     w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
     w.draft.is_probe = false
     w.draft.request_consumed = false
@@ -1529,6 +1607,7 @@ priv fn abort_dispatch_state<Msg>(mut w: ui.Scene<Msg>, floor: u64, clear_clip: 
     w.draft.request = .None
     w.draft.drag_request = .None
     w.draft.input_request = .None
+    w.draft.window_request = .None
     w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
     w.draft.is_probe = false
     w.draft.request_consumed = false
@@ -1854,6 +1933,9 @@ priv fn clone_input(ev: ui.Input) -> ui.Input {
         ui.Input.Voice { id } => ui.Input.Voice { id }
         ui.Input.Resize { width, height } => ui.Input.Resize { width, height }
         ui.Input.Tick { now_ns } => ui.Input.Tick { now_ns }
+        ui.Input.Drop { event } => ui.Input.Drop { event: ui.DropEvent { kind: event.kind, x: event.x, y: event.y, paths: event.paths.clone() } }
+        ui.Input.Appearance { dark } => ui.Input.Appearance { dark }
+        ui.Input.DragOutEnd { outcome } => ui.Input.DragOutEnd { outcome }
     }
 }
 
@@ -2424,6 +2506,18 @@ fn InputDriver.begin_input<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, s
 }
 
 fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, serial: u64, meta: InputMeta) -> (InputDriver, Pump<Msg>) {
+    if ev is ui.Input.Drop { .. } || ev is ui.Input.Appearance { .. } || ev is ui.Input.DragOutEnd { .. } {
+        let d = InputDriver { floor: w.cmd_pending.len(), input_serial: serial, input_meta: meta }
+        match clone_input(ev) {
+            ui.Input.Drop { event } => ui.begin_window_request(mut w, ui.engine.WindowRequest.Drop { event })
+            ui.Input.Appearance { dark } => ui.begin_window_request(mut w, ui.engine.WindowRequest.Appearance { dark })
+            ui.Input.DragOutEnd { outcome } => ui.begin_window_request(mut w, ui.engine.WindowRequest.DragOutEnd { outcome })
+            _ => ()
+        }
+        d.phase = .AfterInputProbe
+        d.probe_role = .None
+        return (move d, .Draw)
+    }
     w.input_stashed = .None
     w.input_pending_msg.clear()
     w.input_pending_grip = .None
@@ -3895,6 +3989,9 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
         }
         ui.Input.Wheel { x, y, dy } => (on_wheel(mut w, x, y, dy), .Done)
         ui.Input.Pan { x, y, dy } => (on_pan(mut w, x, y, dy), .Done)
+        ui.Input.Drop { .. } => (ui.engine.FrameKind.Idle, .Done)
+        ui.Input.Appearance { .. } => (ui.engine.FrameKind.Idle, .Done)
+        ui.Input.DragOutEnd { .. } => (ui.engine.FrameKind.Idle, .Done)
         ui.Input.Key { key, mods } => {
             let reveal = w.eph.pointer_focus
             w.eph.pointer_focus = false
@@ -3967,6 +4064,7 @@ priv fn input_finish_commit<Msg>(mut w: Scene<Msg>, changed: bool, had: bool) ->
 fn input_finish<Msg>(mut w: Scene<Msg>, need: ui.engine.FrameKind) {
     w.host_clip = .Local
     w.draft.input_request = .None
+    w.draft.window_request = .None
     w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
     w.draft.is_probe = false
     w.input_stashed = .None
