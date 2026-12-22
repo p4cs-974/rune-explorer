@@ -1,0 +1,423 @@
+/// What kind of preview a file gets, from its name and whether it is a folder. Pure and
+/// allocation-light (one lower-case copy of the file name), so it can run in tests and in the
+/// background job alike.
+namespace app.preview.kind
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Folder
+    Image
+    Pdf
+    Text
+    Markdown
+    Audio
+    Video
+    Other
+}
+
+/// Classifies a file by its name and whether it is a folder. Only the image formats with built-in
+/// decoders are `Image`; the rest (HEIC, TIFF, AVIF, SVG, archives, ...) are `Other`.
+pub fn classify(path: str, is_folder: bool) -> Kind {
+    if is_folder { return .Folder }
+    let name: str = app.leaf(path)
+    let low: str = std.text.ascii_lower_str(name)
+    let ext: str = extension_of(low)
+    if ext == "md" || ext == "markdown" { return .Markdown }
+    match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" => return .Image,
+        "pdf" => return .Pdf,
+        "mp3" | "m4a" | "wav" | "aac" | "flac" | "ogg" | "opus" | "aif" | "aiff" => return .Audio,
+        "mp4" | "mov" | "m4v" | "mkv" | "avi" | "webm" | "wmv" | "flv" | "mpg" | "mpeg"
+        | "3gp" | "ogv" => return .Video,
+        "heic" | "heif" | "tif" | "tiff" | "avif" | "jxl" | "exr" | "svg" | "svgz" | "icns"
+        | "psd" | "ai" | "eps" | "dng" | "cr2" | "nef" | "arw" | "zip" | "gz" | "tgz" | "bz2"
+        | "xz" | "zst" | "7z" | "rar" | "tar" | "dmg" | "iso" | "bin" | "dat" | "db" | "sqlite"
+        | "sqlite3" | "exe" | "dll" | "dylib" | "so" | "o" | "a" | "class" | "jar" | "ttf"
+        | "otf" | "woff" | "woff2" | "eot" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx"
+        | "key" | "pages" | "numbers" | "epub" | "pkg" | "plist" => return .Other,
+        _ => {}
+    }
+    if is_text_name(low, ext) || lang_for_path(low).is_some() { return .Text }
+    .Other
+}
+
+/// Whether `path` has an image extension whose pixel dimensions the header probe should read,
+/// including formats decoded by the system rather than by `pkg/image` (HEIC, TIFF, AVIF, ...).
+pub fn is_image(path: str) -> bool {
+    let name: str = app.leaf(path)
+    let low: str = std.text.ascii_lower_str(name)
+    let ext: str = extension_of(low)
+    match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "heic" | "heif" | "tif"
+        | "tiff" | "avif" | "jxl" | "exr" | "svg" | "svgz" | "icns" | "psd" | "ai" | "eps"
+        | "dng" | "cr2" | "nef" | "arw" => true,
+        _ => false,
+    }
+}
+
+/// The text after the last dot in `lower`, or "" when there is none.
+priv fn extension_of(lower: str) -> str {
+    let i: u64 = lower.len()
+    while i > 0u64 {
+        i -= 1u64
+        if lower.byte(i) == '.' { return lower[i + 1u64..].clone() }
+    }
+    ""
+}
+
+/// The text after the last dot in `s`, or `s` itself when there is none.
+priv fn extension_or_self(s: str) -> str {
+    let i: u64 = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == '.' { return s[i + 1u64..].clone() }
+    }
+    s.clone()
+}
+
+priv fn is_text_name(lower: str, ext: str) -> bool {
+    if ext.len() == 0u64 {
+        return lower == "license" || lower == "licence" || lower == "readme" || lower == "changelog"
+            || lower == "authors" || lower == "contributors" || lower == "notice"
+            || lower == "copying" || lower == "todo"
+    }
+    match ext {
+        "txt" | "text" | "log" | "rst" | "adoc" | "csv" | "tsv" | "ini" | "cfg" | "conf"
+        | "config" | "properties" | "env" | "gitignore" | "gitattributes" | "gitmodules"
+        | "editorconfig" | "srt" | "vtt" | "diff" | "patch" | "tex" => true,
+        _ => false,
+    }
+}
+
+/// The syntax language for a file, for highlighted text previews.
+pub fn language(path: str) -> Option<str> {
+    let name: str = path_leaf_any(path)
+    if name.len() == 0u64 { return .None }
+    lang_for_path(name)
+}
+
+/// The last path component, treating both `/` and `\\` as separators as the editor's
+/// language lookup does.
+priv fn path_leaf_any(path: str) -> str {
+    let end: u64 = path.len()
+    let start: u64 = end
+    while start > 0u64 {
+        let b: u8 = path.byte(start - 1u64)
+        if b == '/' || b == 92u8 { break }
+        start -= 1u64
+    }
+    path[start..end].clone()
+}
+
+priv fn ends_with_tilde(s: str) -> bool {
+    s.len() > 0u64 && s.byte(s.len() - 1u64) == '~'
+}
+
+priv fn all_ascii_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn starts_dot_env_dot(s: str) -> bool {
+    if s.len() < 5u64 { return false }
+    let b0: u8 = s.byte(0u64)
+    let b1: u8 = s.byte(1u64)
+    let b2: u8 = s.byte(2u64)
+    let b3: u8 = s.byte(3u64)
+    let b4: u8 = s.byte(4u64)
+    b0 == '.' && (b1 | 32u8) == 'e' && (b2 | 32u8) == 'n' && (b3 | 32u8) == 'v' && b4 == '.'
+}
+
+priv fn lookup_lower(key: str) -> Option<str> {
+    let low: str = std.text.ascii_lower_str(key)
+    for i in 0u64..PATHS.len() {
+        if PATHS[i].0 == low { return .Some(PATHS[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn lookup_name(name: str) -> Option<str> {
+    for i in 0u64..PATHS.len() {
+        if PATHS[i].0 == name { return .Some(PATHS[i].1.clone()) }
+    }
+    for i in 1u64..23u64 {
+        let k: str = PATHS[i].0
+        if k.len() > 1u64 && std.text.eq_ignore_ascii_case(k, name) {
+            return .Some(PATHS[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_prose_stem(stem: str) -> bool {
+    std.text.eq_ignore_ascii_case(stem, "license") || std.text.eq_ignore_ascii_case(stem, "copying")
+}
+
+priv fn is_code_extension(ext: str) -> bool {
+    if ext.len() == 0u64 || ends_with_tilde(ext) || all_ascii_digits(ext) { return false }
+    let low: str = std.text.ascii_lower_str(ext)
+    for i in 0u64..NON_CODE.len() {
+        if NON_CODE[i] == low { return false }
+    }
+    true
+}
+
+priv fn dedicated_lang_for_ext(ext: str) -> Option<str> {
+    let low: str = std.text.ascii_lower_str(ext)
+    for i in 0u64..ALIASES.len() {
+        if ALIASES[i].0 == low { return .Some(ALIASES[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn lang_for_path(path: str) -> Option<str> {
+    let name: str = path_leaf_any(path)
+    if name.len() == 0u64 || starts_dot_env_dot(name) { return .None }
+    if lookup_name(name) is .Some(found) {
+        if found.len() > 0u64 { return .Some(found) }
+        return .None
+    }
+    let trimmed: str = if name.byte(0u64) == '.' { name[1..].clone() } else { name.clone() }
+    let dot: u64 = try { std.text.find(trimmed, ".")? } catch { std.NotFound { .. } => return .None }
+    let stem: str = trimmed[0..dot].clone()
+    let rest: str = trimmed[dot + 1u64..].clone()
+    if stem.len() == 0u64 { return .None }
+    let rest_has_dot: bool = try {
+        let _pos: u64 = std.text.find(rest, ".")?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+    if rest_has_dot {
+        if lookup_lower(rest) is .Some(found) && found.len() > 0u64 {
+            return .Some(found)
+        }
+    }
+    let ext: str = extension_or_self(rest)
+    if lookup_lower(ext) is .Some(found) && found.len() > 0u64 { return .Some(found) }
+    if lookup_lower(ext) is .None && is_code_extension(ext) {
+        if dedicated_lang_for_ext(ext) is .Some(dedicated) { return .Some(dedicated) }
+    }
+    if !is_prose_stem(stem) && is_code_extension(ext) { return .Some("auto") }
+    .None
+}
+
+
+priv const PATHS: [(str, str); 357] = [
+    ("1c", "bsl"), ("Appraisals", "ruby"), ("BUCK", "python"), ("BUILD", "python"), ("Berksfile", "ruby"),
+    ("Brewfile", "ruby"), ("CMakeLists.txt", "cmake"), ("CODEOWNERS", ""), ("COMMIT_EDITMSG", "git-commit"),
+    ("Capfile", "ruby"), ("Dangerfile", "ruby"), ("Dockerfile", "dockerfile"), ("Gemfile", "ruby"),
+    ("Guardfile", "ruby"), ("Makefile", "makefile"), ("P", ""), ("PACKAGE", "python"), ("R", "r"),
+    ("Rakefile", "ruby"), ("Thorfile", "ruby"), ("Tiltfile", "python"), ("Vagrantfile", "ruby"),
+    ("WORKSPACE", "python"), ("abap", "abap"), ("ada", "ada"), ("adb", "ada"), ("ado", ""), ("adoc", ""),
+    ("ads", "ada"), ("apl", "apl"), ("applescript", "applescript"), ("ara", "hack"), ("arb", "ruby"), ("as", ""),
+    ("asciidoc", ""), ("asm", "asm"), ("astro", "astro"), ("awk", "awk"), ("bal", "ballerina"), ("bas", ""),
+    ("bash", "zsh"), ("bat", "cmd"), ("bazel", "python"), ("be", "berry"), ("beancount", "beancount"), ("bib", ""),
+    ("bicep", "bicep"), ("blade.php", "blade"), ("bsl", "bsl"), ("builder", "ruby"), ("bxl", "python"),
+    ("bzl", "python"), ("bzlmod", "python"), ("c", "c"), ("cairo", "cairo"), ("cbl", "cobol"), ("cc", "cpp"),
+    ("cdc", "cadence"), ("cfg", ""), ("cjs", "javascript"), ("cl", "lisp"), ("clar", "common-lisp"),
+    ("clj", "clojure"), ("cljc", "clojure"), ("cljs", "clojure"), ("cls", "tex"), ("cmake", "cmake"), ("cmd", "cmd"),
+    ("cob", "cobol"), ("cobol", "cobol"), ("coffee", "coffee"), ("component.html", "angular-html"),
+    ("component.ts", "angular-ts"), ("conf", ""), ("config", ""), ("cpp", "cpp"), ("cql", "cypher"), ("cr", "ruby"),
+    ("cs", "csharp"), ("cshtml", "razor"), ("css", "css"), ("csv", ""), ("cts", "typescript"), ("cue", "cue"),
+    ("cxx", "cpp"), ("cyp", ""), ("cypher", "cypher"), ("d", "d"), ("dart", "dart"), ("dax", "dax"), ("desktop", ""),
+    ("device", ""), ("diff", "diff"), ("dm", "dream-maker"), ("do", ""), ("dockerfile", "dockerfile"), ("dta", ""),
+    ("edge", "blade"), ("el", "emacs-lisp"), ("elm", "elm"), ("env", ""), ("erb", "erb"), ("erl", "erlang"),
+    ("ex", "elixir"), ("exs", "elixir"), ("f", "fortran-fixed-form"), ("f03", "f03"), ("f08", "f08"),
+    ("f18", "fortran-free-form"), ("f77", "f77"), ("f90", "fortran-free-form"), ("f95", "fortran-free-form"),
+    ("feature", ""), ("fish", "fish"), ("fnl", "clojure"), ("for", "fortran-fixed-form"), ("frag", "glsl"),
+    ("fs", "fsharp"), ("fsi", "fsharp"), ("fsx", "fsharp"), ("ftl", "fluent"), ("fx", "hlsl"), ("gd", "gdscript"),
+    ("gdshader", "gdshader"), ("gemspec", "ruby"), ("git-rebase-todo", "git-rebase"), ("gjs", "glimmer-js"),
+    ("gleam", "gleam"), ("glsl", "glsl"), ("gnuplot", "gnuplot"), ("go", "go"), ("gp", "gnuplot"),
+    ("gql", "graphql"), ("graphql", "graphql"), ("groovy", "groovy"), ("gs", ""), ("gts", "glimmer-ts"),
+    ("gvy", "groovy"), ("h", "objective-cpp"), ("hack", "hack"), ("haml", "haml"), ("handlebars", "handlebars"),
+    ("hbs", "handlebars"), ("hcl", "hcl"), ("hh", "cpp"), ("hjson", "hjson"), ("hlsl", "hlsl"), ("hpp", "cpp"),
+    ("hrl", "erlang"), ("hs", "haskell"), ("htaccess", ""), ("htm", "html"), ("html", "html"), ("http", ""),
+    ("hx", "haxe"), ("hxml", "shellscript"), ("hy", "clojure"), ("imba", "imba"), ("ini", ""), ("j2", "jinja"),
+    ("jade", "pug"), ("java", "java"), ("jbuilder", "ruby"), ("jinja", "jinja"), ("jinja2", "jinja"), ("jison", ""),
+    ("jl", "julia"), ("js", "javascript"), ("json", "json"), ("json5", "json5"), ("jsonc", "jsonc"),
+    ("jsonl", "jsonl"), ("jsonnet", "jsonnet"), ("jssm", ""), ("jsx", "jsx"), ("kql", "kusto"), ("kt", "kotlin"),
+    ("kts", "kts"), ("lean", "lean"), ("less", "less"), ("lhs", "haskell"), ("libsonnet", "jsonnet"),
+    ("liquid", "liquid"), ("lisp", "lisp"), ("lit", "typescript"), ("ll", "llvm"), ("log", ""), ("logo", ""),
+    ("lsp", "lisp"), ("ltx", "tex"), ("lua", "lua"), ("luau", "luau"), ("m", ""), ("makefile", "makefile"),
+    ("markdown", "markdown"), ("marko", "marko"), ("mat", "matlab"), ("md", "markdown"), ("mdc", ""), ("mdx", "mdx"),
+    ("mediawiki", ""), ("mermaid", "mermaid"), ("mips", "asm"), ("mjs", "javascript"), ("mk", "makefile"),
+    ("ml", "ocaml"), ("mli", "ocaml"), ("mll", "ocaml"), ("mly", "ocaml"), ("mm", "objective-cpp"),
+    ("mmd", "mermaid"), ("mojo", "python"), ("move", "move"), ("mts", "typescript"), ("nar", ""), ("nb", ""),
+    ("nf", "groovy"), ("nim", "nim"), ("nimble", "nim"), ("nims", "nim"), ("nix", "nix"), ("nu", "nushell"),
+    ("odin", "odin"), ("p", "pascal"), ("p6", "raku"), ("pas", "pascal"), ("patch", "diff"), ("pcss", "css"),
+    ("php", "php"), ("phtml", "php"), ("pl", ""), ("pl6", "raku"), ("pls", ""), ("plt", ""), ("pm", "perl"),
+    ("po", ""), ("podspec", "ruby"), ("polar", ""), ("pot", ""), ("potx", ""), ("pp", ""), ("pq", "powerquery"),
+    ("pqm", ""), ("prisma", "prisma"), ("pro", ""), ("properties", ""), ("proto", "protobuf"), ("ps1", "powershell"),
+    ("psd1", "powershell"), ("psm1", "powershell"), ("pug", "pug"), ("purs", ""), ("py", "python"),
+    ("pyi", "python"), ("pyw", "python"), ("ql", "codeql"), ("qml", "qml"), ("qmldir", ""), ("qss", "css"),
+    ("r", "r"), ("rabl", "ruby"), ("rake", "ruby"), ("raku", "raku"), ("razor", "razor"), ("rb", "ruby"),
+    ("rbw", "ruby"), ("reg", ""), ("regex", "regexp"), ("rel", ""), ("res", "gdresource"), ("rest", ""),
+    ("rkt", "common-lisp"), ("rktl", "common-lisp"), ("rq", "sparql"), ("rs", "rust"), ("rst", ""), ("ru", "ruby"),
+    ("s", ""), ("sas", "sas"), ("sass", "sass"), ("sc", "scala"), ("scala", "scala"), ("scm", "scheme"),
+    ("scpt", "applescript"), ("scss", "scss"), ("sdbl", "sdbl"), ("service", ""), ("sh", "zsh"),
+    ("shader", "shaderlab"), ("shadergraph", ""), ("sky", "python"), ("sld", "scheme"), ("socket", ""),
+    ("sol", "solidity"), ("soy", ""), ("sparql", "sparql"), ("spl", "splunk"), ("sql", "sql"), ("ss", "scheme"),
+    ("st", "smalltalk"), ("star", "python"), ("sty", "tex"), ("styl", "stylus"), ("stylus", "stylus"),
+    ("sv", "verilog"), ("svelte", "svelte"), ("svh", "verilog"), ("swift", "swift"), ("t", "perl"),
+    ("talon", "talonscript"), ("tasl", ""), ("tcl", "tcl"), ("templ", "templ"), ("tex", "tex"), ("tf", "tf"),
+    ("tfvars", "tfvars"), ("timer", ""), ("toml", "toml"), ("tres", "gdresource"), ("trigger", ""),
+    ("ts", "typescript"), ("tsp", "typescript"), ("tsv", ""), ("tsx", "tsx"), ("ttl", "turtle"), ("twig", "twig"),
+    ("typ", "typst"), ("v", "v"), ("vala", "csharp"), ("vapi", ""), ("vb", "vb"), ("vbs", "vb"), ("vert", "glsl"),
+    ("vh", ""), ("vhd", "vhdl"), ("vhdl", "vhdl"), ("vim", "viml"), ("vine.ts", "typescript"), ("vue", "vue"),
+    ("vv", ""), ("vy", "python"), ("wasm", "wasm"), ("wat", "wasm"), ("wgsl", "wgsl"), ("wiki", ""), ("wit", "wit"),
+    ("wl", "wolfram"), ("wy", ""), ("xml", "xml"), ("xsl", "xml"), ("xslt", "xml"), ("yaml", "yaml"), ("yml", "yml"),
+    ("zig", "zig"), ("zs", "zenscript"), ("zsh", "zsh"), ("🔥", "python"),
+]
+
+priv const NON_CODE: [str; 187] = [
+    "7z", "a", "aac", "adoc", "ai", "apk", "arrow", "asc", "asciidoc", "avi", "avif", "avro", "bak", "bib", "bin",
+    "bmp", "bz2", "cer", "cfg", "changelog", "citation", "class", "conf", "config", "copying", "crt", "csv", "dat",
+    "db", "deb", "der", "desktop", "device", "dist", "dll", "dmg", "doc", "dockerignore", "docx", "ds_store", "dta",
+    "dylib", "editorconfig", "eml", "env", "eot", "eps", "epub", "err", "eslintignore", "example", "exe", "feather",
+    "feature", "flac", "gif", "gitattributes", "gitignore", "gitkeep", "gitmodules", "gpg", "gz", "htaccess", "http",
+    "icns", "ico", "ignore", "ini", "ipa", "iso", "jar", "jpeg", "jpg", "key", "lib", "license", "local", "lock",
+    "lockb", "log", "logs", "lz4", "m4a", "m4v", "mailmap", "man", "mbox", "mdc", "mediawiki", "mkv", "mov", "mp3",
+    "mp4", "msi", "news", "notice", "npmignore", "o", "obj", "ogg", "old", "opus", "orc", "org", "orig", "otf",
+    "out", "p12", "parquet", "patents", "path", "pdf", "pem", "pfx", "pkg", "plain", "plist", "png", "po", "pod",
+    "pot", "potx", "ppt", "pptx", "prettierignore", "properties", "ps", "psd", "psv", "pub", "pyc", "pyd", "pyo",
+    "qmldir", "rar", "readme", "reg", "rej", "rest", "rlib", "rmeta", "rpm", "rst", "rtf", "sample", "service",
+    "sha256", "sha512", "sig", "snap", "so", "socket", "sqlite", "sqlite3", "srt", "ssv", "sum", "swo", "swp", "tar",
+    "target", "temp", "texi", "text", "tgz", "tif", "tiff", "timer", "tmp", "todo", "tsv", "ttf", "txt", "vtt",
+    "war", "wav", "webm", "webp", "whl", "wiki", "woff", "woff2", "xls", "xlsx", "xz", "zip", "zst",
+]
+
+priv const ALIASES: [(str, str); 437] = [
+    ("1c", "bsl"), ("1c-query", "sdbl"), ("abap", "abap"), ("actionscript", "typescript"),
+    ("actionscript-3", "typescript"), ("ada", "ada"), ("adb", "ada"), ("ads", "ada"), ("ahk", "ahk"),
+    ("ahk1", "ahk"), ("ahk2", "ahk"), ("angular-html", "angular-html"), ("angular-ts", "typescript"),
+    ("apache", "apache"), ("apacheconf", "apache"), ("apex", "apex"), ("apl", "apl"), ("applescript", "applescript"),
+    ("ara", "hack"), ("as3", "typescript"), ("asm", "asm"), ("assembly", "asm"), ("astro", "astro"),
+    ("autohotkey", "ahk"), ("awk", "awk"), ("bal", "ballerina"), ("ballerina", "ballerina"), ("bash", "shellscript"),
+    ("bat", "bat"), ("batch", "bat"), ("batchfile", "bat"), ("be", "berry"), ("beancount", "beancount"),
+    ("berry", "berry"), ("bib", "bibtex"), ("bibtex", "bibtex"), ("bicep", "bicep"), ("bird", "nginx"),
+    ("bird2", "nginx"), ("blade", "blade"), ("bsl", "bsl"), ("c", "c"), ("c#", "csharp"), ("c++", "cpp"),
+    ("c3", "c3"), ("cadence", "cadence"), ("cairo", "cairo"), ("cbl", "cobol"), ("cc", "cpp"), ("cdc", "cadence"),
+    ("chapel", "chapel"), ("chpl", "chapel"), ("cjs", "javascript"), ("cl", "common-lisp"),
+    ("clarity", "common-lisp"), ("clj", "clojure"), ("cljc", "clojure"), ("cljs", "clojure"), ("clojure", "clojure"),
+    ("cmake", "cmake"), ("cmd", "bat"), ("cob", "cobol"), ("cobol", "cobol"), ("codeowners", "codeowners"),
+    ("codeql", "codeql"), ("coffee", "coffee"), ("coffeescript", "coffee"), ("common-lisp", "common-lisp"),
+    ("comp", "glsl"), ("console", "shellscript"), ("containerfile", "docker"), ("coq", "coq"), ("cpp", "cpp"),
+    ("cql", "cypher"), ("crystal", "ruby"), ("cs", "csharp"), ("csharp", "csharp"), ("cshtml", "razor"),
+    ("css", "css"), ("csv", "csv"), ("cts", "typescript"), ("cu", "cuda"), ("cucumber", "gherkin"), ("cuda", "cuda"),
+    ("cue", "cue"), ("cuh", "cuda"), ("cxx", "cpp"), ("cypher", "cypher"), ("d", "d"), ("dart", "dart"),
+    ("dax", "dax"), ("delphi", "pascal"), ("desktop", "ini"), ("diff", "diff"), ("dm", "dream-maker"),
+    ("docker", "docker"), ("dockerfile", "docker"), ("dos", "bat"), ("dotenv", "dotenv"), ("dpk", "pascal"),
+    ("dpr", "pascal"), ("dream-maker", "dream-maker"), ("edge", "blade"), ("edn", "clojure"), ("el", "common-lisp"),
+    ("elisp", "common-lisp"), ("elixir", "elixir"), ("elm", "elm"), ("emacs-lisp", "common-lisp"), ("env", "dotenv"),
+    ("erb", "erb"), ("erl", "erlang"), ("erlang", "erlang"), ("ex", "elixir"), ("exs", "elixir"),
+    ("f", "fortran-fixed-form"), ("f#", "fsharp"), ("f03", "fortran-free-form"), ("f08", "fortran-free-form"),
+    ("f18", "fortran-free-form"), ("f77", "fortran-fixed-form"), ("f90", "fortran-free-form"),
+    ("f95", "fortran-free-form"), ("feature", "gherkin"), ("fennel", "clojure"), ("fish", "fish"),
+    ("fluent", "fluent"), ("for", "fortran-fixed-form"), ("fortran", "fortran-free-form"),
+    ("fortran-fixed-form", "fortran-fixed-form"), ("fortran-free-form", "fortran-free-form"), ("frag", "glsl"),
+    ("fs", "fsharp"), ("fsharp", "fsharp"), ("fsi", "fsharp"), ("fsx", "fsharp"), ("ftl", "fluent"),
+    ("gd", "gdscript"), ("gdresource", "gdresource"), ("gdscript", "gdscript"), ("gdshader", "gdshader"),
+    ("gdshaderinc", "gdshader"), ("genie", "csharp"), ("geom", "glsl"), ("gherkin", "gherkin"),
+    ("git-commit", "diff"), ("git-rebase", "diff"), ("gjs", "glimmer-js"), ("gleam", "gleam"),
+    ("glimmer-js", "glimmer-js"), ("glimmer-ts", "glimmer-ts"), ("glsl", "glsl"), ("gn", "terraform"),
+    ("gnuplot", "gnuplot"), ("go", "go"), ("godot-resource", "gdresource"), ("godot-shader", "gdshader"),
+    ("golang", "go"), ("gp", "gnuplot"), ("gql", "graphql"), ("gradle", "groovy"), ("graphql", "graphql"),
+    ("groovy", "groovy"), ("groq", "groq"), ("gsh", "groovy"), ("gts", "glimmer-ts"), ("gvy", "groovy"),
+    ("gy", "groovy"), ("h", "c"), ("hack", "hack"), ("haml", "haml"), ("handlebars", "handlebars"),
+    ("haskell", "haskell"), ("haxe", "haxe"), ("hbs", "handlebars"), ("hcl", "terraform"), ("hh", "cpp"),
+    ("hjson", "hjson"), ("hlsl", "hlsl"), ("hpp", "cpp"), ("hrl", "erlang"), ("hs", "haskell"),
+    ("htaccess", "apache"), ("htm", "html"), ("html", "html"), ("html-derivative", "html"), ("http", "http"),
+    ("hurl", "hurl"), ("hx", "haxe"), ("hxml", "shellscript"), ("hxx", "cpp"), ("hy", "clojure"), ("ini", "ini"),
+    ("j2", "jinja"), ("jade", "pug"), ("java", "java"), ("javascript", "javascript"), ("jinja", "jinja"),
+    ("jinja2", "jinja"), ("jl", "julia"), ("js", "javascript"), ("json", "json"), ("json5", "json5"),
+    ("jsonc", "json"), ("jsonl", "jsonl"), ("jsonnet", "jsonnet"), ("jsx", "jsx"), ("julia", "julia"),
+    ("just", "just"), ("justfile", "just"), ("kdl", "kdl"), ("kotlin", "kotlin"), ("kql", "kusto"), ("kt", "kotlin"),
+    ("kts", "kotlin"), ("kusto", "kusto"), ("latex", "latex"), ("lean", "lean"), ("lean4", "lean"), ("less", "less"),
+    ("libsonnet", "jsonnet"), ("liquid", "liquid"), ("lisp", "common-lisp"), ("lit", "typescript"), ("llvm", "llvm"),
+    ("log", "log"), ("lpr", "pascal"), ("lsp", "common-lisp"), ("lua", "lua"), ("luau", "luau"),
+    ("m", "objective-c"), ("make", "make"), ("makefile", "make"), ("markdown", "markdown"),
+    ("mathematica", "wolfram"), ("matlab", "matlab"), ("mbt", "moonbit"), ("mbti", "moonbit"), ("md", "markdown"),
+    ("mdc", "markdown"), ("mdx", "mdx"), ("mediawiki", "wikitext"), ("mermaid", "mermaid"), ("mips", "asm"),
+    ("mipsasm", "asm"), ("mjs", "javascript"), ("mk", "make"), ("ml", "ocaml"), ("mli", "ocaml"),
+    ("mm", "objective-c"), ("mmd", "mermaid"), ("mojo", "python"), ("moonbit", "moonbit"), ("move", "move"),
+    ("mts", "typescript"), ("mustache", "handlebars"), ("nextflow", "groovy"), ("nextflow-groovy", "groovy"),
+    ("nf", "groovy"), ("nginx", "nginx"), ("nim", "nim"), ("nix", "nix"), ("nsh", "nsis"), ("nsi", "nsis"),
+    ("nsis", "nsis"), ("nu", "nushell"), ("nushell", "nushell"), ("objc", "objective-c"), ("objcpp", "objective-c"),
+    ("object-pascal", "pascal"), ("objective-c", "objective-c"), ("objective-cpp", "objective-c"),
+    ("objectivec", "objective-c"), ("objectpascal", "pascal"), ("ocaml", "ocaml"), ("octave", "matlab"),
+    ("odin", "odin"), ("openscad", "openscad"), ("org", "org"), ("pas", "pascal"), ("pascal", "pascal"),
+    ("patch", "diff"), ("perl", "perl"), ("perl6", "raku"), ("php", "php"), ("pkl", "pkl"), ("pl", "perl"),
+    ("plsql", "plsql"), ("pm", "perl"), ("po", "po"), ("postcss", "css"), ("pot", "po"), ("potx", "po"),
+    ("powerquery", "powerquery"), ("powershell", "powershell"), ("pp", "pascal"), ("pq", "powerquery"),
+    ("prisma", "prisma"), ("prolog", "prolog"), ("promql", "promql"), ("properties", "ini"), ("proto", "proto"),
+    ("protobuf", "proto"), ("ps", "powershell"), ("ps1", "powershell"), ("psd1", "powershell"),
+    ("psm1", "powershell"), ("pug", "pug"), ("puppet", "puppet"), ("purescript", "haskell"), ("pwsh", "powershell"),
+    ("py", "python"), ("python", "python"), ("ql", "codeql"), ("qml", "qml"), ("qmldir", "apache"), ("qss", "css"),
+    ("r", "r"), ("racket", "common-lisp"), ("raku", "raku"), ("razor", "razor"), ("rb", "ruby"), ("rbs", "ruby"),
+    ("reg", "reg"), ("regex", "regexp"), ("regexp", "regexp"), ("riscv", "asm"), ("rkt", "common-lisp"),
+    ("rocq", "coq"), ("ron", "rust"), ("rosmsg", "rosmsg"), ("rs", "rust"), ("rscript", "r"), ("ruby", "ruby"),
+    ("ruby-signature", "ruby"), ("rust", "rust"), ("s", "asm"), ("sas", "sas"), ("sass", "sass"), ("sbt", "scala"),
+    ("sc", "scala"), ("scad", "openscad"), ("scala", "scala"), ("scheme", "common-lisp"), ("scm", "common-lisp"),
+    ("scss", "scss"), ("sdbl", "sdbl"), ("sh", "shellscript"), ("shader", "shaderlab"), ("shaderlab", "shaderlab"),
+    ("shell", "shellscript"), ("shellscript", "shellscript"), ("shellsession", "shellscript"),
+    ("smalltalk", "smalltalk"), ("smithy", "smithy"), ("sol", "solidity"), ("solidity", "solidity"),
+    ("sparql", "sparql"), ("spl", "splunk"), ("splunk", "splunk"), ("sql", "sql"), ("ssh-config", "apache"),
+    ("st", "smalltalk"), ("stata", "stata"), ("styl", "stylus"), ("stylus", "stylus"), ("surql", "surrealql"),
+    ("surrealql", "surrealql"), ("sv", "verilog"), ("svelte", "svelte"), ("svg", "xml"), ("svh", "verilog"),
+    ("swift", "swift"), ("system-verilog", "verilog"), ("systemd", "ini"), ("systemverilog", "verilog"),
+    ("talon", "talonscript"), ("talonscript", "talonscript"), ("tcl", "tcl"), ("templ", "templ"),
+    ("terraform", "terraform"), ("tex", "latex"), ("tf", "terraform"), ("tfvars", "terraform"), ("toml", "toml"),
+    ("tres", "gdresource"), ("ts", "typescript"), ("ts-tags", "typescript"), ("tscn", "gdresource"),
+    ("tsp", "typescript"), ("tsrx", "tsrx"), ("tsv", "tsv"), ("tsx", "tsx"), ("ttl", "turtle"), ("turtle", "turtle"),
+    ("twig", "twig"), ("typ", "typst"), ("typescript", "typescript"), ("typespec", "typescript"), ("typst", "typst"),
+    ("v", "v"), ("vala", "csharp"), ("vb", "vb"), ("vba", "vb"), ("vbnet", "vb"), ("vbscript", "vb"),
+    ("verilog", "verilog"), ("vert", "glsl"), ("vhd", "vhdl"), ("vhdl", "vhdl"), ("vim", "viml"), ("viml", "viml"),
+    ("vimscript", "viml"), ("vue", "vue"), ("vue-html", "vue"), ("vue-vine", "typescript"), ("vy", "python"),
+    ("vyper", "python"), ("wasm", "wasm"), ("wat", "wasm"), ("wgsl", "wgsl"), ("wiki", "wikitext"),
+    ("wikitext", "wikitext"), ("wit", "wit"), ("wl", "wolfram"), ("wolfram", "wolfram"), ("xml", "xml"),
+    ("xsd", "xml"), ("xsl", "xml"), ("xslt", "xml"), ("yaml", "yaml"), ("yml", "yaml"), ("zenscript", "zenscript"),
+    ("zig", "zig"), ("zon", "zig"), ("zs", "zenscript"), ("zsh", "shellscript"),
+]
+
+test "classifies_by_name_and_folder_flag" {
+    assert classify("notes.txt", true) == .Folder
+    let cases: [(str, Kind); 28] = [
+        ("README.md", .Markdown), ("guide.MARKDOWN", .Markdown), ("photo.png", .Image),
+        ("photo.JPG", .Image), ("photo.jpeg", .Image), ("anim.gif", .Image),
+        ("pic.webp", .Image), ("pic.bmp", .Image), ("app.ico", .Image),
+        ("doc.pdf", .Pdf), ("song.mp3", .Audio), ("album.flac", .Audio),
+        ("voice.m4a", .Audio), ("clip.mov", .Video), ("movie.mp4", .Video),
+        ("main.rs", .Text), ("app.ts", .Text), ("Makefile", .Text),
+        ("notes.txt", .Text), ("data.json", .Text), ("LICENSE", .Text),
+        (".gitignore", .Text), ("photo.heic", .Other), ("photo.tiff", .Other),
+        ("photo.avif", .Other), ("icon.svg", .Other), ("archive.zip", .Other),
+        ("thing.bin", .Other),
+    ]
+    for (name, kind) in cases {
+        assert classify(name, false) == kind
+    }
+    assert classify("noextension", false) == .Other
+    assert classify("mystery.xyzzy", false) == .Text
+}
+
+test "image_names_include_quicklook_formats" {
+    for name in ["photo.png", "photo.JPG", "photo.heic", "scan.TIFF", "pic.avif"] {
+        assert is_image(name)
+    }
+    for name in ["notes.txt", "report.docx", "song.mp3", "clip.mp4", "noextension"] {
+        assert !is_image(name)
+    }
+}
+
+test "language_for_text_files" {
+    assert language("/tmp/main.rs") == .Some("rust")
+    assert language("notes.txt") is .None
+    assert language("/tmp/app.ts") == .Some("typescript")
+    assert language("/tmp/Makefile") == .Some("makefile")
+    assert language("/tmp/mystery.xyzzy") == .Some("auto")
+}
