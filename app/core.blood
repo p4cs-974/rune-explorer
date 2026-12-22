@@ -177,6 +177,9 @@ pub struct Tx {
     priv last: u64 = 0
 }
 
+/// A fresh turn with no effects and time zero.
+pub fn Tx.new() -> Tx { Tx {} }
+
 /// A number no other task, Pane or window has.
 pub fn Tx.fresh(mut tx: Tx) -> u64 { tx.last += 1; tx.last }
 
