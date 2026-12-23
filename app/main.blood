@@ -1,64 +1,694 @@
+/// Rune Explorer: the multi-window desktop entry point.
+///
+/// One `ui.app.Runner<u64, app.ui_msg.UiMsg>` drives every window from `app.state.State`.
+/// Work runs as jobs on scoped worker threads; each worker sends `app.Event`s through a channel,
+/// rings the wake pipe and posts `blood_ui_post_event` so the UI thread drains them promptly.
 namespace app
 
-const ITEMS: [str; 4] = [
-    "Tests pass", "Changelog written", "Version updated", "Docs reviewed",
-]
+priv const SMOKE_FLAG: str = "--smoke-exit-ms"
+priv const SMOKE_PREFIX: str = "--smoke-exit-ms="
 
-@derive(Copy, Eq) enum Msg { Toggle(u64), Publish }
-@derive(Copy) struct State {
-    done: [bool; 4] = [true, true, true, false]
-    published: bool = false
+/// Thread-safe wake entry from a background worker (the same call as `apps/bterm`).
+priv shareable extern service WakeSys {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event";
 }
 
-fn draw(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let done: u64 = 0
-    for ok in s.done { if ok { done += 1 } }
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(28.0) })
-    let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    let pill = ui.Style { corners: .Capsule, bg: .Some(t.border), clip_children: true }
-    let fill = v.style(ui.Style { bg: .Some(t.accent), ..pill })
-    let card = v.style(ui.Style {
-        radius: 12.0, corners: .Squircle, bg: .Some(t.surface)
-        border_w: 1.0, border: .Some(t.border), clip_children: true
-    })
-    let btn = ui.kit.ButtonStyle {
-        kind: .Primary, size: .Lg, radius: 10.0, fill: true
-        disabled: done < 4 || s.published
+struct TaskEntry {
+    task: app.TaskId
+    gauges: Shared<app.Gauges>
+}
+
+/// One job and its context, transferred from the UI thread to its worker through a channel.
+struct WorkItem {
+    job: app.Job
+    ctx: app.Ctx
+}
+
+/// Everything the UI loop owns across turns.
+pub struct Runtime {
+    pub state: app.state.State
+    pub tx: app.Tx
+    pub dark: bool
+    pub wake_fd: i32
+    settings: app.settings.Settings
+    sessions: app.windows.SessionStore
+    started_ns: u64
+    smoke_ms: Option<u64>
+    pending_focus: Option<str>
+    pending_blur: bool
+    pending_after: Option<u64>
+    quitting: bool
+}
+
+/// No terminal access is needed by the app, and workers may reach every world service.
+priv layer AppTty: std.sys.Tty {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        let _ = fd
+        fail std.sys.io_of(std.os.ENOSYS, "")
     }
-    let label = if s.published { "Published" } else { "Publish" }
-    let bar_w = 344.0 * done.to_f32() / 4.0
-    v.col("root", ui.Box { h: .Fill, gap: 20.0, style: root }) { mut v =>
-        v.col("top", ui.Box { gap: 10.0 }) { mut v =>
-            v.row("head", ui.Box { align: .Center }) { mut v =>
-                v.text("title", "Release checklist", title)
-                v.space()
-                v.text("count", "${done} of 4", muted)
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        let _ = fd
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } {
+        let _ = fd
+        let _ = mode
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arguments and persisted preferences
+
+priv fn parse_ms(text: str) -> Option<u64> {
+    let trimmed: str = text.trim()
+    try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses the command line: an optional folder, `--smoke-exit-ms N`, and any other `-` flags
+/// ignored. Returns the starting folder and the optional smoke-test lifetime in milliseconds.
+pub fn parse_args(args: Vec<str>, home: str) -> (str, Option<u64>) {
+    let start: str = ""
+    let smoke: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == SMOKE_FLAG {
+            if i + 1u64 < args.len() {
+                smoke = parse_ms(args[i + 1u64])
+                i += 2u64
+            } else {
+                i += 1u64
             }
-            v.col("bar", ui.Box { h: .Fixed(6.0), style: v.style(pill) }) { mut v =>
-                v.rect("fill", ui.Box { w: .Fixed(bar_w), h: .Fill, style: fill })
-                v.spring_size()
+            continue
+        }
+        if arg.starts_with(SMOKE_PREFIX) {
+            smoke = parse_ms(arg[SMOKE_PREFIX.len()..arg.len()])
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-") {
+            i += 1u64
+            continue
+        }
+        if start.len() == 0u64 { start = arg.clone() }
+        i += 1u64
+    }
+    if start.len() == 0u64 { start = home.clone() }
+    (start, smoke)
+}
+
+/// The saved shortcut `(action id, chord)` pairs under the `shortcuts` key.
+fn saved_shortcuts(s: app.settings.Settings) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let .Some(value) = s.get("shortcuts") else { return out }
+    let n: u64 = value.len()
+    let i: u64 = 0u64
+    while i < n {
+        if value.at_view(i) is .Some(row) {
+            if row.at_view(0u64) is .Some(a) && row.at_view(1u64) is .Some(b) {
+                if a.as_str() is .Some(id) && b.as_str() is .Some(chord) {
+                    out.push((id, chord))
+                }
             }
         }
-        v.col("card", ui.Box { style: card }) { mut v =>
-            for i in 0..4u64 {
-                if i > 0 { ui.kit.divider_h(mut v, "d${i}", .Dark) }
-                ui.kit.switch(mut v, ITEMS[i], ITEMS[i], s.done[i], .Toggle(i), .Dark)
+        i += 1u64
+    }
+    out
+}
+
+/// The JSON value for `Shortcuts.saved`.
+fn shortcuts_value(s: app.shortcuts.Shortcuts) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let saved = app.shortcuts.Shortcuts.saved(s)
+    for (id, chord) in move saved {
+        let row: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        row.push(.Str { value: id.clone() })
+        row.push(.Str { value: chord.clone() })
+        items.push(.List { items: move row })
+    }
+    let value: std.json.Value = .List { items: move items }
+    value
+}
+
+// ---------------------------------------------------------------------------
+// Wake pipe
+
+/// Creates the wake pipe with both ends non-blocking and returns `(read_fd, write_fd)`.
+pub fn open_wake_pipe() -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys } {
+    let p = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let ok = try { std.sys.ProcSys.pipe(mut p)? } catch { std.os.Errno { .. } => -1i32 }
+    if ok != 0i32 { return (-1i32, -1i32) }
+    let bad = false
+    try { std.os.fcntl_nonblocking(p.read, true)? } catch { std.os.Errno { .. } => { bad = true } }
+    try { std.os.fcntl_nonblocking(p.write, true)? } catch { std.os.Errno { .. } => { bad = true } }
+    if bad { return (-1i32, -1i32) }
+    (p.read, p.write)
+}
+
+/// Drains all bytes currently readable from the non-blocking wake pipe.
+pub fn drain_pipe(read_fd: i32) -> u64 needs { std.os.Libc } {
+    let got: u64 = 0u64
+    if read_fd < 0i32 { return 0u64 }
+    let buf: buf<u8> = std.buf.filled<u8>(64u64, 0u8)
+    loop {
+        let view: [u8] = std.buf.slice_mut<u8>(mut buf, 0u64, 64u64)
+        let r = std.os.Libc.read(read_fd, mut view) catch { std.os.Errno { .. } => break 0i64 }
+        if r <= 0i64 { break 0i64 }
+        got += r.to_u64()
+    }
+    got
+}
+
+priv fn wake_pipe(fd: i32) needs { std.os.Libc } {
+    if fd < 0i32 { return }
+    let one: buf<u8> = std.buf.one<u8>(1u8)
+    let _ = std.os.Libc.write(fd, std.buf.view_of<u8>(one)) catch { std.os.Errno { .. } => 0i64 }
+}
+
+priv fn close_fd(fd: i32) needs { std.os.Libc } {
+    if fd < 0i32 { return }
+    std.os.close_quiet(std.os.from_raw(fd))
+}
+
+// ---------------------------------------------------------------------------
+// Worker jobs
+
+/// Runs one `app.Job` on the calling thread, releasing its `app.Ctx` on every branch.
+pub fn run_job(move job: app.Job, move ctx: app.Ctx) needs { app.World } {
+    match move job {
+        .Preview { path } => {
+            app.preview.load.run(path, ctx)
+            ctx.send(.Ended)
+            ctx.wake.ring()
+            app.Ctx.release(move ctx)
+        }
+        other => { run_non_preview(move other, move ctx) }
+    }
+}
+
+/// The worker-thread half of `run_job`: every job except `Preview`, whose standard-library
+/// fallback decode reaches a detail only the UI thread provides.
+fn run_non_preview(move job: app.Job, move ctx: app.Ctx) needs { app.World } {
+    match move job {
+        .Read { path } => {
+            app.reader.run(path, ctx)
+            ctx.wake.ring()
+            app.Ctx.release(move ctx)
+        }
+        .Search { query, blood } => {
+            let tools: Option<app.search.ToolsOrWhy> = if blood {
+                match app.blood_tools.installed(app.blood_tools.folder()) {
+                    .Some((installed, _)) => .Some(.Tools(installed)),
+                    .None => .Some(.Missing("They aren’t installed.")),
+                }
+            } else {
+                .None
+            }
+            app.search.run(query, tools, move ctx)
+        }
+        .Operation(request) => {
+            let _ = app.ops.job.run(move request, move ctx)
+        }
+        .Preview { .. } => {
+            ctx.send(.Ended)
+            app.Ctx.release(move ctx)
+        }
+        .Blood(task) => {
+            app.blood_tools.run(task, ctx)
+            ctx.send(.Ended)
+            ctx.wake.ring()
+            app.Ctx.release(move ctx)
+        }
+        .FoldersThere { paths } => {
+            app.windows.check_folders(paths, move ctx)
+        }
+        .Open { path } => {
+            let _ = try {
+                app.file_viewer.open_path(path)?
+            } catch {
+                app.Fault { message, .. } => {
+                    ctx.send(.Notice { text: message })
+                }
+            }
+            ctx.send(.Ended)
+            ctx.wake.ring()
+            app.Ctx.release(move ctx)
+        }
+        .Viewer { set } => {
+            let news: app.News = match set {
+                .Some(on) => app.file_viewer.set_viewer(on)
+                .None => app.file_viewer.read_viewer()
+            }
+            ctx.send(move news)
+            ctx.send(.Ended)
+            ctx.wake.ring()
+            app.Ctx.release(move ctx)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State and effect helpers
+
+fn window_index(s: app.state.State, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.windows.len() {
+        if s.windows[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn active_window_id(s: app.state.State) -> Option<u64> {
+    if s.windows.len() == 0u64 { return .None }
+    let idx: u64 = if s.active_window < s.windows.len() { s.active_window } else { 0u64 }
+    .Some(s.windows[idx].id)
+}
+
+fn elapsed_ns(rt: Runtime) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= rt.started_ns { now - rt.started_ns } else { 0u64 }
+}
+
+fn elapsed_seconds(rt: Runtime) -> f64 needs { std.sys.Clock } {
+    elapsed_ns(rt).to_f64() / 1_000_000_000.0
+}
+
+fn cancel_gauge(gauges: Vec<TaskEntry>, task: app.TaskId) {
+    let entries = gauges.view_linear()
+    let i: u64 = 0u64
+    while i < entries.len {
+        if entries[i].task == task {
+            Shared.with<app.Gauges, ()>(entries[i].gauges) { g =>
+                g.stop.store(true, .Relaxed)
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+fn answer_gauge(gauges: Vec<TaskEntry>, task: app.TaskId, answer: app.ops.Answer) {
+    let packed: u8 = answer.pack()
+    let entries = gauges.view_linear()
+    let i: u64 = 0u64
+    while i < entries.len {
+        if entries[i].task == task {
+            Shared.with<app.Gauges, ()>(entries[i].gauges) { g =>
+                g.answer.store(packed, .Relaxed)
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+fn copy_text(mut r: ui.app.Runner<u64, app.ui_msg.UiMsg>, s: app.state.State, text: str) needs { ui.WindowHost } {
+    if active_window_id(s) is .Some(id) {
+        let _ = r.with_window(id, |mut w| {
+            let _ = w.clipboard_write(text)
+        })
+    }
+}
+
+fn copy_files(mut r: ui.app.Runner<u64, app.ui_msg.UiMsg>, s: app.state.State, paths: Vec<str>) needs { ui.WindowHost } {
+    if active_window_id(s) is .Some(id) {
+        let _ = r.with_window(id, |mut w| {
+            let _ = w.clipboard_write_files(paths.view_of(), false)
+        })
+    }
+}
+
+fn publish_host(mut rt: Runtime, hosts: Shared<std.sync.Atomic<u64>>, r: ui.app.Runner<u64, app.ui_msg.UiMsg>) {
+    let host: u64 = 0u64
+    if rt.state.windows.len() > 0u64 {
+        let idx: u64 = if rt.state.active_window < rt.state.windows.len() {
+            rt.state.active_window
+        } else {
+            0u64
+        }
+        let id: u64 = rt.state.windows[idx].id
+        if r.is_open(id) { host = r.window_handle(id) }
+        if host == 0u64 {
+            for w in rt.state.windows {
+                if r.is_open(w.id) {
+                    host = r.window_handle(w.id)
+                    break
+                }
             }
         }
-        ui.kit.button(mut v, "publish", label, btn, .Dark, .Publish)
+    }
+    Shared.with<std.sync.Atomic<u64>, ()>(hosts) { a => a.store(host, .Relaxed) }
+}
+
+fn flush_pending(mut rt: Runtime, mut cmds: ui.Cmds<app.ui_msg.UiMsg>) {
+    if rt.pending_blur {
+        rt.pending_blur = false
+        cmds.focus(ui.Id.none())
+    }
+    let focus: Option<str> = std.mem.replace(mut rt.pending_focus, .None)
+    if focus is .Some(key) {
+        cmds.focus(ui.key(key))
+    }
+    let after: Option<u64> = std.mem.replace(mut rt.pending_after, .None)
+    if after is .Some(ms) {
+        cmds.after(std.time.millis(ms.to_i64()), .Wake)
     }
 }
 
-fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match msg {
-        .Toggle(i) => { s.done[i] = !s.done[i]; s.published = false }
-        .Publish => s.published = true
+/// Applies the UI-thread effects that belong to this `Cmds` turn, leaving async job effects
+/// (`Start`, `Cancel`, `Answer`, `Copy`, `CopyFiles`) for the main loop after `r.next`.
+fn drain_ui_effects(mut rt: Runtime, mut cmds: ui.Cmds<app.ui_msg.UiMsg>) {
+    let pending: Vec<app.Effect> = std.mem.replace(mut rt.tx.effects, [])
+    let keep: Vec<app.Effect> = Vec.new()
+    for e in move pending {
+        match move e {
+            .Focus { key } => { cmds.focus(ui.key(key)) }
+            .Blur => { cmds.focus(ui.Id.none()) }
+            .WakeAfter { ms } => { cmds.after(std.time.millis(ms.to_i64()), .Wake) }
+            .Quit => {
+                rt.quitting = true
+                cmds.quit()
+            }
+            .Reveal { .. } => {}
+            .ScrollTo { .. } => {}
+            other => { keep.push(move other) }
+        }
     }
-    move cmds
+    rt.tx.effects = move keep
 }
 
-pub fn main() -> u8 { provide { ui.WindowHost } {
-    ui.run("Release checklist", 400.0, 350.0, State {}, draw, on)
-} }
+// ---------------------------------------------------------------------------
+// Runner callbacks
+
+fn shell(rt: Runtime, mut sh: ui.app.Shell<u64, app.ui_msg.UiMsg>) {
+    if rt.wake_fd >= 0i32 {
+        sh.fd(rt.wake_fd, .Wake)
+    }
+    for w in rt.state.windows {
+        let id: u64 = w.id
+        sh.window_with(id, w.title, ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(1120.0, 720.0)
+                min: .Some(ui.app.Size.new(600.0, 400.0))
+                close: .Close
+                visible: true
+            }
+            theme: if rt.dark { .Dark } else { .Light }
+        })
+        sh.on_close(.CloseWindow(id))
+        sh.on_change { info => .WindowInfo { win: id, info } }
+    }
+    sh.every("tick", std.time.millis(100i64), .Tick)
+    sh.on_quit(.Quit)
+}
+
+fn draw(win_id: u64, rt: Runtime, mut v: ui.View<app.ui_msg.UiMsg>) {
+    app.view.draw(win_id, rt.state, rt.dark, mut v)
+}
+
+fn on(mut rt: Runtime, move msg: app.ui_msg.UiMsg, mut cmds: ui.Cmds<app.ui_msg.UiMsg>) needs { app.World } {
+    let now: f64 = elapsed_seconds(rt)
+    rt.tx.now = now
+    flush_pending(mut rt, mut cmds)
+    match move msg {
+        .Win { win, msg: inner } => {
+            match window_index(rt.state, win) {
+                .Some(idx) => { rt.state.on_msg(idx, move inner, mut rt.tx) }
+                .None => {}
+            }
+        }
+        .CloseWindow(win) => {
+            match window_index(rt.state, win) {
+                .Some(idx) => { rt.state.on_msg(idx, .CloseWindow, mut rt.tx) }
+                .None => {}
+            }
+        }
+        .WindowInfo { win, info } => {
+            if info.focused {
+                match window_index(rt.state, win) {
+                    .Some(idx) => { rt.state.active_window = idx }
+                    .None => {}
+                }
+            }
+        }
+        .ThemeChanged(dark) => { rt.dark = dark }
+        .Tick => {}
+        .Wake => {}
+        .Quit => {
+            rt.quitting = true
+            cmds.quit()
+        }
+    }
+    drain_ui_effects(mut rt, mut cmds)
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown
+
+fn finish_runtime(
+    move rt: Runtime,
+    move events: std.sync.Channel<app.Event>,
+    move gauges: Vec<TaskEntry>,
+    move hosts: Shared<std.sync.Atomic<u64>>,
+    wake_write: i32,
+) needs { app.World } {
+    let session = rt.state.to_session()
+    rt.settings.save(rt.state.prefs)
+    rt.settings.set("shortcuts", shortcuts_value(rt.state.shortcuts))
+    let settings_ok: bool = try {
+        rt.settings.write()?
+        true
+    } catch {
+        app.Fault { message, .. } => {
+            std.sys.Stdio.eprintln("Could not save settings: ${message}")
+            false
+        }
+    }
+    let _ = settings_ok
+    let session_ok: bool = try {
+        rt.sessions.save(session)?
+        true
+    } catch {
+        app.Fault { message, .. } => {
+            std.sys.Stdio.eprintln("Could not save session: ${message}")
+            false
+        }
+    }
+    let _ = session_ok
+
+    for entry in move gauges {
+        let TaskEntry { gauges: task_gauges, .. } = move entry
+        Shared.release<app.Gauges>(move task_gauges)
+    }
+    Shared.release_atomic<u64>(move hosts)
+    std.sync.Channel.release<app.Event>(move events)
+    close_fd(rt.wake_fd)
+    close_fd(wake_write)
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost
+        std.sys.SystemFs
+        std.sys.Clock.Live
+        std.sys.SystemProcess
+        std.sys.Net.Live
+        std.sys.Unix.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Signals.Live
+        std.sys.Env.Snapshot
+        std.sys.SystemStdio
+        AppTty
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        std.os.Libc
+        std.tasks.PoolTasks
+        app.native.Native
+        app.reader.ReaderSys
+        app.ops.fs.FsNative
+        app.ops.zip.ZipNative
+        app.search.SearchMacSys
+        std.sys.ProcSys
+        WakeSys
+    } {
+        let args: Vec<str> = std.os.args()
+        let home: str = app.path_bar.home()
+        let (start_path, smoke_ms) = parse_args(args, home)
+
+        let work = std.sync.Channel.unbounded<WorkItem>()
+        let work_sink = work.sink()
+        work.with_receiver(|rx| {
+            let settings = app.settings.Settings.open()
+            let prefs = settings.load()
+            let shortcuts = app.shortcuts.Shortcuts.load(saved_shortcuts(settings))
+
+            let boot_tx = app.Tx.new()
+            let state = app.state.State.new(start_path, prefs, shortcuts, mut boot_tx)
+
+            let (rfd, wfd) = open_wake_pipe()
+            let r = ui.app.Runner.open<u64, app.ui_msg.UiMsg>()
+            defer r.close()
+            r.set_quit_policy(.Explicit)
+            r.set_idle_wait_ms(16u64)
+
+            let rt = Runtime {
+                state,
+                tx: boot_tx,
+                dark: ui.system_dark() ?? true,
+                wake_fd: rfd,
+                settings,
+                sessions: app.windows.SessionStore.open(),
+                started_ns: std.sys.Clock.now(),
+                smoke_ms,
+                pending_focus: .None,
+                pending_blur: false,
+                pending_after: .None,
+                quitting: false,
+            }
+            let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>()
+            let gauges: Vec<TaskEntry> = Vec.new_linear<TaskEntry>()
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let hosts: Shared<std.sync.Atomic<u64>> = Shared.new_atomic<u64>(0u64)
+
+            scope {
+                let keep = true
+                while keep {
+                    let cont: bool = r.next(
+                        mut rt,
+                        |s, mut sh| { shell(s, mut sh) },
+                        |id, s, mut v| { draw(id, s, mut v) },
+                        |mut s, move msg, mut cmds| { on(mut s, move msg, mut cmds) },
+                    )
+                    let _ = drain_pipe(rt.wake_fd)
+                    publish_host(mut rt, hosts, r)
+
+                    let changed: bool = false
+                    loop {
+                        match events.try_recv() {
+                            .Ok(event) => {
+                                rt.tx.now = elapsed_seconds(rt)
+                                rt.state.on_event(move event, mut rt.tx)
+                                changed = true
+                            }
+                            .Err(_) => break
+                        }
+                    }
+                    if changed { r.invalidate_all() }
+
+                    let effects: Vec<app.Effect> = std.mem.replace(mut rt.tx.effects, [])
+                    for e in move effects {
+                        match move e {
+                            .Start { task, job } => {
+                                let task_gauges = app.Gauges.new()
+                                let ctx = app.Ctx {
+                                    id: task,
+                                    gauges: task_gauges.share(),
+                                    out: events.sink(),
+                                    wake: app.Wake { fd: wfd },
+                                }
+                                gauges.push_linear(TaskEntry { task, gauges: task_gauges })
+                                match move job {
+                                    .Preview { path } => {
+                                        run_job(.Preview { path }, move ctx)
+                                    }
+                                    other => {
+                                        match work_sink.send(WorkItem { job: move other, ctx: move ctx }) {
+                                            .Ok(_) => {
+                                                let handle = fork {
+                                                    let recv = rx.share()
+                                                    defer std.sync.Receiver.release<WorkItem>(move recv)
+                                                    let h = hosts.share()
+                                                    defer Shared.release_atomic<u64>(move h)
+                                                    let got: Option<WorkItem> = try {
+                                                        .Some(recv.recv()?)
+                                                    } catch {
+                                                        std.sync.ChannelClosed { .. } => .None
+                                                    }
+                                                    match move got {
+                                                        .Some(item) => {
+                                                            let WorkItem { job, ctx } = move item
+                                                            run_non_preview(move job, move ctx)
+                                                            let host: u64 = Shared.with<std.sync.Atomic<u64>, u64>(h) { a =>
+                                                                a.load(.Relaxed)
+                                                            }
+                                                            wake_pipe(wfd)
+                                                            if host != 0u64 && wfd >= 0i32 {
+                                                                let _ = WakeSys.post_event(
+                                                                    host,
+                                                                    ui.app.FD_WAKE_EVENT_KIND.to_u64(),
+                                                                    0u64,
+                                                                    wfd.to_i64(),
+                                                                    0i64,
+                                                                )
+                                                            }
+                                                        }
+                                                        .None => {}
+                                                    }
+                                                }
+                                                tasks.push_linear(move handle)
+                                            }
+                                            .Err(err) => {
+                                                let held = match move err {
+                                                    .Full { item } => item
+                                                    .Closed { item } => item
+                                                }
+                                                let WorkItem { job, ctx } = move held
+                                                let _ = job
+                                                app.Ctx.release(move ctx)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .Cancel(task) => { cancel_gauge(gauges, task) }
+                            .Answer { task, answer } => { answer_gauge(gauges, task, answer) }
+                            .Copy { text } => { copy_text(mut r, rt.state, text) }
+                            .CopyFiles { paths } => { copy_files(mut r, rt.state, paths) }
+                            .Quit => { rt.quitting = true }
+                            .Focus { key } => { rt.pending_focus = .Some(key) }
+                            .Blur => { rt.pending_blur = true }
+                            .WakeAfter { ms } => { rt.pending_after = .Some(ms) }
+                            .Reveal { .. } => {}
+                            .ScrollTo { .. } => {}
+                        }
+                    }
+
+                    if !cont || rt.quitting { keep = false }
+                    if rt.smoke_ms is .Some(limit) {
+                        if elapsed_ns(rt) / 1_000_000u64 >= limit {
+                            keep = false
+                            rt.quitting = true
+                        }
+                    }
+                }
+                for entry in gauges.view_linear() {
+                    Shared.with<app.Gauges, ()>(entry.gauges) { g =>
+                        g.stop.store(true, .Relaxed)
+                    }
+                }
+                for t in move tasks {
+                    let _ = std.tasks.Task.join_ok(move t)
+                }
+            }
+            finish_runtime(move rt, move events, move gauges, move hosts, wfd)
+        })
+        std.sync.Sink.release<WorkItem>(move work_sink)
+        std.sync.Channel.close_drain<WorkItem>(move work, |move item| {
+            let WorkItem { job, ctx } = move item
+            let _ = job
+            app.Ctx.release(move ctx)
+        })
+        0u8
+    }
+}
