@@ -375,7 +375,7 @@ pub fn run(query: app.search.Query, move blood: Option<app.search.ToolsOrWhy>, m
         .Some(.Missing(why)) => blood_failed = .Some(why),
         .Some(.Tools(tools)) => {
             let ran: Result<app.search.Summary, str> = try {
-                .Ok(app.search.blood.run(query, tools, ctx.share())?)
+                .Ok(app.search.blood.run(query, tools, ctx)?)
             } catch {
                 app.Fault { message, .. } => .Err(message),
             }

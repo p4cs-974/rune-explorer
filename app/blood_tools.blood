@@ -4,13 +4,6 @@
 /// In the folder, `bfd` is a symlink to `bfd-<sha256>`: renaming a new link over it is the swap.
 namespace app.blood_tools
 
-/// The installed Blood Tools: absolute paths.
-@derive(Eq, Show)
-pub struct Tools {
-    pub bfd: str
-    pub bgrep: str
-}
-
 /// The sha256 of each tool's build: what the tap offers, or what is installed.
 @derive(Eq, Show)
 pub struct Builds {
