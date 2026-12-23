@@ -205,6 +205,16 @@ pub fn Tx.blur(mut tx: Tx) {
 
 pub fn Tx.copy_text(mut tx: Tx, text: str) { tx.effects.push(.Copy { text: text.clone() }) }
 
+/// Scrolls the list `key` to `y` points from its top.
+pub fn Tx.scroll_to_y(mut tx: Tx, key: str, y: f32) {
+    tx.effects.push(.ScrollTo { key: key.clone(), y })
+}
+
+/// Scrolls the list `key` just enough to show `row`.
+pub fn Tx.reveal(mut tx: Tx, key: str, row: u64) {
+    tx.effects.push(.Reveal { key: key.clone(), row })
+}
+
 pub fn Tx.wake_after(mut tx: Tx, ms: u64) { tx.effects.push(.WakeAfter { ms }) }
 
 /// The last part of `path`, or "/" for the root.

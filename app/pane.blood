@@ -1,0 +1,1639 @@
+/// One Pane: a folder listing, or a search of it, with its own Location, back/forward history,
+/// selection, search bar, inline rename field and reader task.
+///
+/// Pure UI-thread state: no locks, channels or threads. Reading and operations are requested
+/// through `app.Tx`; folder and search updates arrive through `on_update`.
+namespace app.pane
+
+/// Names one Pane for the process's life; element keys and click handlers carry it.
+@derive(Copy, Eq, Show)
+pub struct PaneId {
+    priv n: u64
+}
+
+/// A fresh id no other Pane has.
+pub fn PaneId.next() -> PaneId { PaneId { n: std.sync.next_unique_id() } }
+
+pub fn PaneId.value(id: PaneId) -> u64 { id.n }
+
+/// Text being edited in a field, with its selection as byte offsets.
+@derive(Eq, Show)
+pub struct Edit {
+    pub text: str = ""
+    /// The fixed end of the selection.
+    pub anchor: u64 = 0
+    /// The moving end of the selection.
+    pub focus: u64 = 0
+}
+
+pub fn Edit.new(text: str) -> Edit {
+    let end: u64 = text.len()
+    Edit { text: text.clone(), anchor: end, focus: end }
+}
+
+pub fn Edit.with_selection(text: str, anchor: u64, focus: u64) -> Edit {
+    Edit { text: text.clone(), anchor, focus }
+}
+
+/// The field with all its text selected.
+pub fn Edit.select_all(mut e: Edit) {
+    e.anchor = 0u64
+    e.focus = e.text.len()
+}
+
+/// Replaces the text and puts the cursor at its end.
+pub fn Edit.replace(mut e: Edit, move text: str) {
+    let end: u64 = text.len()
+    e.text = move text
+    e.anchor = end
+    e.focus = end
+}
+
+/// The selected range as `(start, end)`, in either direction.
+pub fn Edit.selection(e: Edit) -> (u64, u64) {
+    if e.anchor <= e.focus { (e.anchor, e.focus) } else { (e.focus, e.anchor) }
+}
+
+/// A search open in a Pane. While its text is blank the folder still shows.
+pub struct Search {
+    pub edit: Edit
+    pub what: app.search.What
+    /// What the finished search left out.
+    pub summary: Option<app.search.Summary> = .None
+}
+
+/// The inline name field open on a selected row.
+pub struct Rename {
+    pub item: str
+    /// Its row's name in the listing (a path for a search result).
+    pub name: str
+    pub edit: Edit
+    /// Why the last try was refused; the field stays open.
+    pub refused: Option<str> = .None
+    /// The operation task that will rename it, once committed.
+    pub job: Option<app.TaskId> = .None
+}
+
+/// What one update did: whether anything visible changed, and whether more work remains.
+@derive(Copy, Eq, Show)
+pub struct Polled {
+    pub changed: bool
+    pub more: bool
+}
+
+/// The key of the inline rename field.
+pub const RENAME_FIELD: str = "rename-field"
+
+/// Key of the search field for Pane `id`.
+pub fn search_field_key(id: PaneId) -> str { "search-field-${id.n}" }
+
+/// Rows moved by PageUp and PageDown.
+pub const PAGE_ROWS: i64 = 20i64
+
+pub struct Pane {
+    pub id: PaneId
+    pub history: app.history.History
+    pub listing: app.listing.Listing
+    pub today: app.format.Today
+    pub search: Option<Search>
+    pub rename: Option<Rename>
+    /// Searches use the Blood Tools (the user's setting).
+    priv blood: bool
+    /// The folder's own listing while search results take its place, and how far it was scrolled.
+    priv folder: Option<app.listing.Listing>
+    priv folder_scroll: f32
+    /// The read or search task whose updates this Pane accepts.
+    priv task: Option<app.TaskId>
+    /// Private listing filled by a refresh read; swapped in when the read finishes, or, for
+    /// the results of a new search, with its first ones (`swap_early`).
+    priv refresh: Option<app.listing.Listing>
+    priv swap_early: bool
+    /// Names to select (those that exist) on the next refresh swap.
+    priv select_after_refresh: Option<Vec<str>>
+    priv typeahead: str
+    priv typeahead_at: f64
+    /// Where each visited folder was last scrolled to.
+    priv scrolls: Map<str, f32>
+}
+
+/// A Pane at `path`, not yet reading (`start_load` or `load` starts it).
+pub fn Pane.new_at(path: str, prefs: app.settings.Saved, today: app.format.Today) -> Pane {
+    Pane {
+        id: PaneId.next()
+        history: app.history.History.new(path)
+        listing: app.listing.Listing.new(prefs.show_hidden, prefs.sort)
+        today,
+        search: .None,
+        rename: .None,
+        blood: prefs.blood,
+        folder: .None,
+        folder_scroll: 0.0,
+        task: .None,
+        refresh: .None,
+        swap_early: false,
+        select_after_refresh: .None,
+        typeahead: "",
+        typeahead_at: 0.0,
+        scrolls: Map.new<str, f32>(),
+    }
+}
+
+/// A Pane at `path` with today's date.
+pub fn Pane.new(path: str, prefs: app.settings.Saved) -> Pane needs { app.World } {
+    Pane.new_at(path, prefs, app.format.Today.now())
+}
+
+/// A fresh Pane at this one's Location with its listing settings and blood switch.
+pub fn Pane.duplicate(p: Pane) -> Pane {
+    let prefs = app.settings.Saved {
+        show_hidden: p.listing.show_hidden()
+        sort: p.listing.sort()
+        blood: p.blood
+        ..app.settings.Saved {}
+    }
+    Pane.new_at(p.location(), prefs, p.today)
+}
+
+/// The folder this Pane shows, spelled the way the user got there.
+pub fn Pane.location(p: Pane) -> str { p.history.current() }
+
+/// Key of this Pane's panel (unique in the window).
+pub fn Pane.panel_key(p: Pane) -> str { "pane-${p.id.n}" }
+
+/// Key of this Pane's scrolling list (unique in the window).
+pub fn Pane.list_key(p: Pane) -> str { "list-${p.id.n}" }
+
+/// Whether updates from task `task` belong to this Pane's current read.
+pub fn Pane.is_task(p: Pane, task: app.TaskId) -> bool { p.task == .Some(task) }
+
+pub fn Pane.task_id(p: Pane) -> Option<app.TaskId> { p.task }
+
+/// Where this folder was last scrolled to, if it has been visited.
+pub fn Pane.scroll_for(p: Pane, path: str) -> Option<f32> { p.scrolls.lookup(path) }
+
+/// Remembers how far the current folder is scrolled.
+pub fn Pane.set_scroll(mut p: Pane, y: f32) {
+    let _ = p.scrolls.insert(p.location(), y)
+    if p.search.is_some() && p.folder.is_none() {
+        p.folder_scroll = y
+    }
+}
+
+pub fn Pane.navigate(mut p: Pane, move to: str, mut tx: app.Tx) {
+    p.leave_search()
+    p.history.go(to)
+    p.load(mut tx)
+}
+
+pub fn Pane.back(mut p: Pane, mut tx: app.Tx) {
+    if p.history.can_back() {
+        p.leave_search()
+        let _ = p.history.back()
+        p.arrive(mut tx)
+    }
+}
+
+pub fn Pane.forward(mut p: Pane, mut tx: app.Tx) {
+    if p.history.can_forward() {
+        p.leave_search()
+        let _ = p.history.forward()
+        p.arrive(mut tx)
+    }
+}
+
+/// Closes the search on the way to another place, noting it for the way back.
+priv fn Pane.leave_search(mut p: Pane) {
+    let shown: bool = p.results_shown()
+    let held: Option<Search> = std.mem.replace(mut p.search, .None)
+    let past: Option<app.history.PastSearch> = .None
+    if shown {
+        if held is .Some(search) {
+            past = .Some(app.history.PastSearch {
+                text: search.edit.text.clone()
+                what: search.what
+                selected: p.listing.selected_names()
+            })
+        }
+    }
+    p.folder = .None
+    p.folder_scroll = 0.0
+    p.history.keep_search(move past)
+}
+
+/// Shows the place the history now points at, with the search it was left with.
+priv fn Pane.arrive(mut p: Pane, mut tx: app.Tx) {
+    p.load(mut tx)
+    let past: Option<app.history.PastSearch> = p.history.take_search()
+    if past is .Some(back) {
+        p.folder_scroll = 0.0
+        p.open_search(back.what)
+        let .Some(search) = std.mem.replace(mut p.search, .None) else { return }
+        search.edit = Edit.new(back.text)
+        p.search = .Some(search)
+        p.run_search(mut tx)
+        p.select_after_refresh = .Some(back.selected.clone())
+    }
+}
+
+/// Whether the rows are a search's results rather than the folder's items.
+pub fn Pane.results_shown(p: Pane) -> bool { p.search.is_some() && p.folder.is_some() }
+
+/// Whether a search is still finding results.
+pub fn Pane.is_searching(p: Pane) -> bool {
+    let reading: bool = p.refresh.is_some() || p.listing.load_state() is .Loading
+    p.results_shown() && reading
+}
+
+/// Opens the search bar, or switches an open one to `what`, keeping its text.
+pub fn Pane.open_search(mut p: Pane, what: app.search.What) {
+    let held: Option<Search> = std.mem.replace(mut p.search, .None)
+    match move held {
+        .Some(search) => {
+            search.what = what
+            p.search = .Some(search)
+        }
+        .None => {
+            p.folder = .None
+            p.folder_scroll = 0.0
+            p.search = .Some(Search {
+                edit: Edit { text: "", anchor: 0u64, focus: 0u64 }
+                what
+            })
+        }
+    }
+}
+
+/// The search field's text, if the bar is open.
+pub fn Pane.search_text(p: Pane) -> Option<str> {
+    match p.search {
+        .Some(search) => .Some(search.edit.text.clone()),
+        .None => .None,
+    }
+}
+
+/// Replaces the search field's text. The caller runs the search.
+pub fn Pane.set_search_text(mut p: Pane, move text: str) {
+    let held: Option<Search> = std.mem.replace(mut p.search, .None)
+    match move held {
+        .Some(search) => {
+            search.edit = Edit.new(text)
+            p.search = .Some(search)
+        }
+        .None => {}
+    }
+}
+
+/// Searches for `text` in `what`, opening the bar if needed.
+pub fn Pane.search_for(mut p: Pane, what: app.search.What, move text: str, mut tx: app.Tx) {
+    p.open_search(what)
+    p.set_search_text(move text)
+    p.run_search(mut tx)
+}
+
+/// Where the folder was scrolled to when the search opened.
+pub fn Pane.set_folder_scroll(mut p: Pane, y: f32) {
+    if p.search.is_some() && p.folder.is_none() {
+        p.folder_scroll = y
+        let _ = p.scrolls.insert(p.location(), y)
+    }
+}
+
+/// Searches for what the field says now, dropping the search under way. The rows on screen
+/// stay until the first results arrive. A blank field shows the folder.
+pub fn Pane.run_search(mut p: Pane, mut tx: app.Tx) {
+    let held: Option<Search> = std.mem.replace(mut p.search, .None)
+    let .Some(search) = held else { return }
+    let text: str = search.edit.text.clone()
+    if std.text.trim(text).len() == 0u64 {
+        p.search = .Some(search)
+        p.show_folder(mut tx)
+        return
+    }
+    search.summary = .None
+    let (hidden, sort) = (p.listing.show_hidden(), p.listing.sort())
+    if p.folder.is_none() {
+        let results = app.listing.Listing.new(hidden, sort)
+        results.succeed(p.listing)
+        let old: app.listing.Listing = std.mem.replace(mut p.listing, results)
+        p.folder = .Some(old)
+        p.refresh = .None
+    } else {
+        p.refresh = .Some(app.listing.Listing.new(hidden, sort))
+        p.swap_early = true
+    }
+    p.search = .Some(search)
+    p.select_after_refresh = .None
+    tx.scroll_to_y(p.list_key(), 0.0)
+    p.read(mut tx)
+}
+
+/// Puts the folder's rows back where the results are, as they were, then re-reads them: a
+/// result may have been renamed or deleted meanwhile.
+priv fn Pane.show_folder(mut p: Pane, mut tx: app.Tx) {
+    let held: Option<app.listing.Listing> = std.mem.replace(mut p.folder, .None)
+    let .Some(folder) = held else { return }
+    let scroll: f32 = p.folder_scroll
+    folder.apply_settings(p.listing.show_hidden(), p.listing.sort())
+    folder.succeed(p.listing)
+    p.listing = folder
+    p.refresh = .None
+    let _ = p.scrolls.insert(p.location(), scroll)
+    p.refresh(mut tx)
+    tx.scroll_to_y(p.list_key(), scroll)
+}
+
+/// Closes the search: the folder is back as it was.
+pub fn Pane.close_search(mut p: Pane, mut tx: app.Tx) {
+    p.show_folder(mut tx)
+    p.search = .None
+    p.folder_scroll = 0.0
+}
+
+/// Whether searches use the Blood Tools; results on screen are searched for again.
+pub fn Pane.set_blood(mut p: Pane, on: bool, mut tx: app.Tx) {
+    p.blood = on
+    if p.results_shown() {
+        p.run_search(mut tx)
+    }
+}
+
+pub fn Pane.set_show_hidden(mut p: Pane, on: bool, mut tx: app.Tx) {
+    p.listing.set_show_hidden(on)
+    if p.results_shown() {
+        p.run_search(mut tx)
+    }
+}
+
+/// Changes the sort order, keeping the selection.
+pub fn Pane.set_sort(mut p: Pane, sort: app.listing.Sort) {
+    p.listing.set_sort(sort)
+}
+
+/// Changes the sort order and reveals the cursor.
+pub fn Pane.sort_by(mut p: Pane, sort: app.listing.Sort, mut tx: app.Tx) {
+    p.set_sort(sort)
+    p.reveal_selection(mut tx)
+}
+
+/// Starts reading what the Pane shows: its folder or its search.
+priv fn Pane.read(mut p: Pane, mut tx: app.Tx) {
+    if p.task is .Some(old) { tx.cancel(old) }
+    let root: str = p.location()
+    let next: app.TaskId = if p.search.is_some() && p.folder.is_some() {
+        let held: Option<Search> = std.mem.replace(mut p.search, .None)
+        let .Some(search) = held else {
+            let t = tx.start(.Read { path: root })
+            p.task = .Some(t)
+            return
+        }
+        let query = app.search.Query {
+            root: root
+            text: search.edit.text.clone()
+            what: search.what
+            hidden: p.listing.show_hidden()
+        }
+        p.search = .Some(search)
+        tx.start(.Search { query, blood: p.blood })
+    } else {
+        tx.start(.Read { path: root })
+    }
+    p.task = .Some(next)
+}
+
+pub fn Pane.parent(mut p: Pane, mut tx: app.Tx) {
+    let current: str = p.location()
+    let parent: str = app.parent(current)
+    if parent == current { return }
+    let came_from: str = app.leaf(current)
+    p.navigate(parent, mut tx)
+    p.listing.select_name(.Some(came_from))
+}
+
+/// Alias for `parent`: goes to the enclosing folder with the folder just left selected.
+pub fn Pane.up(mut p: Pane, mut tx: app.Tx) { p.parent(mut tx) }
+
+/// Opens a folder (or a symlink to one) in place; anything else goes to its default app.
+pub fn Pane.open(mut p: Pane, name: str, mut tx: app.Tx) {
+    let row: Option<u64> = p.listing.row_of(name)
+    let .Some(row) = row else { return }
+    let kind: app.reader.Kind = p.listing.get(row).kind
+    let path: str = app.join(p.location(), name)
+    if kind.is_folder() {
+        p.navigate(path, mut tx)
+    } else {
+        let _ = tx.start(.Open { path })
+    }
+}
+
+/// Opens the selected item; in a search's results with none selected, the first one.
+pub fn Pane.open_selected(mut p: Pane, mut tx: app.Tx) {
+    if p.results_shown() && p.listing.selected().is_none() {
+        p.listing.select_row(0u64)
+    }
+    let name: Option<str> = p.listing.selected()
+    if name is .Some(n) {
+        p.open(n, mut tx)
+    }
+}
+
+pub fn Pane.select(mut p: Pane, name: str) {
+    p.listing.select_name(.Some(name.clone()))
+}
+
+/// Click: replaces the selection with `name`.
+pub fn Pane.select_name(mut p: Pane, name: str) { p.select(name) }
+
+/// Command-click: adds `name` to the selection or takes it out.
+pub fn Pane.toggle_name(mut p: Pane, name: str) { p.listing.toggle_name(name) }
+
+/// Shift-click: selects from the anchor to `name`.
+pub fn Pane.extend_to_name(mut p: Pane, name: str) {
+    if p.listing.row_of(name) is .Some(row) {
+        p.listing.extend_to_row(row)
+    }
+}
+
+pub fn Pane.select_all(mut p: Pane) { p.listing.select_all() }
+
+/// The selected item's path, if an item is selected.
+pub fn Pane.selected_item(p: Pane) -> Option<str> {
+    let name: Option<str> = p.listing.selected()
+    if name is .Some(n) {
+        return .Some(app.join(p.location(), n))
+    }
+    .None
+}
+
+/// Every selected item's path, in display order. A result inside a folder that is selected
+/// too goes with that folder.
+pub fn Pane.selected_items(p: Pane) -> Vec<str> {
+    let location: str = p.location()
+    let names: Vec<str> = p.listing.selected_names()
+    if p.results_shown() {
+        let all: Set<str> = Set.new<str>()
+        for name in names {
+            let _ = all.insert(name.clone())
+        }
+        let kept: Vec<str> = Vec.with_capacity<str>(names.len())
+        for name in move names {
+            let inside: bool = false
+            let i: u64 = 0u64
+            while i < name.len() {
+                if name.byte(i) == 47u8 {
+                    let prefix: view str = name[0u64..i]
+                    if all.contains(prefix) {
+                        inside = true
+                        break
+                    }
+                }
+                i += 1u64
+            }
+            if !inside { kept.push(move name) }
+        }
+        names = move kept
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(names.len())
+    for name in move names {
+        out.push(app.join(location, name))
+    }
+    out
+}
+
+pub fn Pane.reveal_selection(mut p: Pane, mut tx: app.Tx) {
+    let row: Option<u64> = p.listing.selected_row()
+    if row is .Some(r) {
+        tx.reveal(p.list_key(), r)
+    }
+}
+
+/// Re-reads the Location while the current listing stays on screen; `on_update` swaps the new
+/// listing in when the read finishes.
+pub fn Pane.refresh(mut p: Pane, mut tx: app.Tx) {
+    let show_hidden: bool = p.listing.show_hidden()
+    let sort: app.listing.Sort = p.listing.sort()
+    if p.refresh.is_none() && p.listing.load_state() is .Loading {
+        // Restart a streaming first load into a fresh listing, carrying the selection by
+        // name; the result must be read after this request.
+        let fresh = app.listing.Listing.new(show_hidden, sort)
+        p.listing.transfer_selection(mut fresh)
+        fresh.succeed(p.listing)
+        p.listing = fresh
+        p.read(mut tx)
+        return
+    }
+    // Start (or restart) a hidden refresh read.
+    if p.refresh.is_none() {
+        p.swap_early = false
+    }
+    p.refresh = .Some(app.listing.Listing.new(show_hidden, sort))
+    p.read(mut tx)
+}
+
+/// Makes the next refresh swap select these names (those that exist) and reveal the cursor.
+pub fn Pane.select_after_refresh(mut p: Pane, move names: Vec<str>) {
+    p.select_after_refresh = .Some(move names)
+}
+
+/// Starts reading the Location into a fresh listing (keeping hidden files and sort).
+pub fn Pane.start_load(mut p: Pane, mut tx: app.Tx) {
+    p.refresh = .None
+    p.select_after_refresh = .None
+    let fresh = app.listing.Listing.new(p.listing.show_hidden(), p.listing.sort())
+    fresh.succeed(p.listing)
+    p.listing = fresh
+    std.text.clear(mut p.typeahead)
+    p.read(mut tx)
+}
+
+/// Sets `today` for date text, which a caller computes with the clock.
+pub fn Pane.set_today(mut p: Pane, today: app.format.Today) { p.today = today }
+
+pub fn Pane.load(mut p: Pane, mut tx: app.Tx) {
+    p.start_load(mut tx)
+    let y: f32 = p.scrolls.lookup(p.location()) ?? 0.0
+    tx.scroll_to_y(p.list_key(), y)
+}
+
+/// Takes one read update from `task`; stale task updates are ignored.
+pub fn Pane.on_update(
+    mut p: Pane, task: app.TaskId, move update: app.reader.Update, mut tx: app.Tx
+) -> Polled {
+    if p.task != .Some(task) {
+        return Polled { changed: false, more: false }
+    }
+    let changed: bool = false
+    let got_entries: bool = false
+    match move update {
+        .Entries(batch) => {
+            if p.swap_early && p.refresh.is_some() {
+                let held: Option<app.listing.Listing> =
+                    std.mem.replace(mut p.refresh, .None)
+                let .Some(results) = held else {
+                    return Polled { changed: false, more: false }
+                }
+                results.push(move batch)
+                results.succeed(p.listing)
+                p.listing = results
+                changed = true
+            } else if p.refresh.is_some() {
+                let held: Option<app.listing.Listing> =
+                    std.mem.replace(mut p.refresh, .None)
+                let .Some(refresh) = held else {
+                    return Polled { changed: false, more: false }
+                }
+                refresh.push(move batch)
+                p.refresh = .Some(refresh)
+            } else {
+                p.listing.push(move batch)
+                got_entries = true
+                changed = true
+            }
+        }
+        .Searched(summary) => {
+            let held: Option<Search> = std.mem.replace(mut p.search, .None)
+            if held is .Some(search) {
+                    search.summary = .Some(summary)
+                p.search = .Some(search)
+            }
+            changed = true
+        }
+        .Done => {
+            let held: Option<app.listing.Listing> =
+                std.mem.replace(mut p.refresh, .None)
+            match move held {
+                .Some(refresh) => {
+                    refresh.finish()
+                    let select: Option<Vec<str>> =
+                        std.mem.replace(mut p.select_after_refresh, .None)
+                    let chosen: Option<Vec<str>> = move select
+                    if chosen.is_none() && p.swap_early {
+                        chosen = .Some(Vec.new<str>())
+                    }
+                    let reveal: bool = chosen.is_some()
+                    p.listing.swap_in(move refresh, move chosen)
+                    changed = true
+                    if reveal {
+                        p.reveal_selection(mut tx)
+                    }
+                }
+                .None => {
+                    if p.listing.load_state() is .Loading {
+                        p.listing.finish()
+                        changed = true
+                        let want: Option<Vec<str>> =
+                            std.mem.replace(mut p.select_after_refresh, .None)
+                        match move want {
+                            .Some(names) => {
+                                if p.listing.selected().is_none() {
+                                    let existing: Vec<str> = Vec.new<str>()
+                                    for name in move names {
+                                        if p.listing.row_of(name) is .Some(_) {
+                                            existing.push(move name)
+                                        }
+                                    }
+                                    p.listing.select_names(move existing)
+                                    p.reveal_selection(mut tx)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            p.task = .None
+        }
+        .Failed(err) => {
+            let held: Option<app.listing.Listing> =
+                std.mem.replace(mut p.refresh, .None)
+            match move held {
+                .Some(_) => {
+                    if p.swap_early || folder_gone(err) {
+                        let failed = app.listing.Listing.new(
+                            p.listing.show_hidden(), p.listing.sort()
+                        )
+                        failed.fail(err)
+                        p.listing = failed
+                        changed = true
+                    }
+                }
+                .None => {
+                    p.listing.fail(err)
+                    changed = true
+                }
+            }
+            p.task = .None
+        }
+    }
+    if got_entries {
+        p.reveal_selection(mut tx)
+    }
+    Polled { changed, more: false }
+}
+
+/// Routes a worker event to the read update when it is a `Read` news for this Pane.
+pub fn Pane.on_event(
+    mut p: Pane, task: app.TaskId, move news: app.News, mut tx: app.Tx
+) -> Polled {
+    match move news {
+        .Read(update) => p.on_update(task, move update, mut tx),
+        _ => Polled { changed: false, more: false },
+    }
+}
+
+/// The list's own keys: arrows, Page keys, Home/End, shift-range and type-to-select.
+pub fn Pane.key(mut p: Pane, press: app.keys.Press, mut tx: app.Tx) -> bool {
+    let shifted: bool = press.mods.shift
+    match press.key {
+        .Up if shifted => p.listing.extend_selection(-1i64)
+        .Down if shifted => p.listing.extend_selection(1i64)
+        .PageUp if shifted => p.listing.extend_selection(-PAGE_ROWS)
+        .PageDown if shifted => p.listing.extend_selection(PAGE_ROWS)
+        .Home if shifted => p.listing.extend_to_row(0u64)
+        .End if shifted => p.listing.extend_to_row(p.listing.len().saturating_sub(1u64))
+        .Up => p.listing.move_selection(-1i64)
+        .Down => p.listing.move_selection(1i64)
+        .PageUp => p.listing.move_selection(-PAGE_ROWS)
+        .PageDown => p.listing.move_selection(PAGE_ROWS)
+        .Home => p.listing.select_row(0u64)
+        .End => p.listing.select_row(p.listing.len().saturating_sub(1u64))
+        _ => {
+            let text: Option<str> = typed_text(press)
+            let .Some(text) = text else { return false }
+            let now: f64 = tx.now
+            if now - p.typeahead_at > 1.0 {
+                std.text.clear(mut p.typeahead)
+            }
+            std.text.push(mut p.typeahead, text)
+            p.typeahead_at = now
+            match p.listing.find_prefix(p.typeahead) {
+                .Some(row) => p.listing.select_row(row),
+                .None => return true,
+            }
+        }
+    }
+    p.reveal_selection(mut tx)
+    true
+}
+
+/// Starts the inline name field on the selected item, selecting its stem.
+pub fn Pane.start_rename(mut p: Pane, mut tx: app.Tx) -> bool {
+    if p.listing.selection_len() > 1u64 { return false }
+    let name_opt: Option<str> = p.listing.selected()
+    let .Some(name) = name_opt else { return false }
+    let row_opt: Option<u64> = p.listing.selected_row()
+    let .Some(row) = row_opt else { return false }
+    let is_dir: bool = p.listing.get(row).kind.is_folder()
+    let leaf: str = app.leaf(name)
+    let (start, end) = app.ops.names.rename_selection(leaf, is_dir)
+    let edit = Edit.with_selection(leaf, start, end)
+    let item: str = app.join(p.location(), name)
+    p.rename = .Some(Rename { item, name, edit })
+    p.reveal_selection(mut tx)
+    tx.focus(RENAME_FIELD)
+    true
+}
+
+/// The inline rename field, if one is open.
+pub fn Pane.rename_text(p: Pane) -> Option<str> {
+    match p.rename {
+        .Some(rename) => .Some(rename.edit.text.clone()),
+        .None => .None,
+    }
+}
+
+/// The byte range the inline rename field currently selects.
+pub fn Pane.rename_selection(p: Pane) -> Option<(u64, u64)> {
+    match p.rename {
+        .Some(rename) => .Some(Edit.selection(rename.edit)),
+        .None => .None,
+    }
+}
+
+/// Replaces the inline rename field's text, cursor at its end.
+pub fn Pane.set_rename_text(mut p: Pane, move text: str) {
+    let held: Option<Rename> = std.mem.replace(mut p.rename, .None)
+    match move held {
+        .Some(rename) => {
+            rename.edit = Edit.new(text)
+            rename.refused = .None
+            p.rename = .Some(rename)
+        }
+        .None => {}
+    }
+}
+
+/// Commits the name field. An unchanged name just closes it; otherwise starts the Rename
+/// operation and returns its task id.
+pub fn Pane.commit_rename(mut p: Pane, mut tx: app.Tx) -> Option<app.TaskId> {
+    let held: Option<Rename> = std.mem.replace(mut p.rename, .None)
+    let .Some(rename) = held else { return .None }
+    if rename.job.is_some() {
+        p.rename = .Some(rename)
+        return .None
+    }
+    let to: str = rename.edit.text.clone()
+    let original: str = app.leaf(rename.name)
+    if to == original {
+        tx.blur()
+        return .None
+    }
+    let item: str = rename.item.clone()
+    let task: app.TaskId = tx.start(.Operation(.Rename { item, to }))
+    rename.job = .Some(task)
+    rename.refused = .None
+    p.rename = .Some(rename)
+    .Some(task)
+}
+
+/// Escape: closes the name field without renaming.
+pub fn Pane.cancel_rename(mut p: Pane, mut tx: app.Tx) {
+    let held: Option<Rename> = std.mem.replace(mut p.rename, .None)
+    if held is .Some(_) {
+        tx.blur()
+    }
+}
+
+/// Takes in a Rename job's answer: a refusal leaves the field open with the reason; success
+/// closes it. True when anything visible changed.
+pub fn Pane.finish_rename(
+    mut p: Pane, task: app.TaskId, move refused: Option<str>, mut tx: app.Tx
+) -> bool {
+    let held: Option<Rename> = std.mem.replace(mut p.rename, .None)
+    let .Some(rename) = held else { return false }
+    if rename.job != .Some(task) {
+        p.rename = .Some(rename)
+        return false
+    }
+    match move refused {
+        .Some(why) => {
+            rename.job = .None
+            rename.refused = .Some(why)
+            p.rename = .Some(rename)
+            tx.focus(RENAME_FIELD)
+            true
+        }
+        .None => {
+            tx.blur()
+            true
+        }
+    }
+}
+/// Whether a typed character or string should run type-to-select.
+priv fn typed_text(press: app.keys.Press) -> Option<str> {
+    if press.mods.cmd || press.mods.ctrl || press.mods.alt { return .None }
+    if press.text.len() > 0u64 {
+        if press.text == " " { return .None }
+        return .Some(press.text.clone())
+    }
+    match press.key {
+        .Char(cp) if cp >= 32u32 && cp != 32u32 => .Some(std.text.from_scalar(cp)),
+        _ => .None,
+    }
+}
+
+/// Whether a directory read error means the folder itself is gone (as opposed to an existing
+/// folder that couldn't be read this time).
+priv fn folder_gone(err: str) -> bool {
+    err.contains("No such file or directory")
+        || err.contains("Not a directory")
+        || err.contains("os error 2)")
+        || err.contains("os error 20)")
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+priv fn test_pane(path: str) -> Pane needs { app.World } {
+    Pane.new(path, app.settings.Saved {})
+}
+
+priv fn test_entry(name: str, kind: app.reader.Kind) -> app.reader.Entry {
+    app.reader.Entry {
+        ty: app.file_types.classify(name, kind)
+        name: name.clone()
+        kind
+        hidden: name.starts_with(".")
+    }
+}
+
+priv fn test_file(name: str) -> app.reader.Entry { test_entry(name, .File) }
+
+priv fn test_dir(name: str) -> app.reader.Entry { test_entry(name, .Dir) }
+
+priv fn test_task(p: Pane) -> app.TaskId { Pane.task_id(p) ?? app.TaskId { n: 0u64 } }
+
+priv fn test_start_count(tx: app.Tx) -> u64 {
+    let count: u64 = 0u64
+    for e in tx.effects {
+        if e is .Start { .. } { count += 1u64 }
+    }
+    count
+}
+
+priv fn test_cancelled(tx: app.Tx, task: app.TaskId) -> bool {
+    for e in tx.effects {
+        if e is .Cancel(t) && t == task { return true }
+    }
+    false
+}
+
+priv fn test_last_read_path(tx: app.Tx) -> Option<str> {
+    let i: i64 = tx.effects.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let e = tx.effects[i.to_u64()]
+        if e is .Start { job, .. } {
+            if job is .Read { path } {
+                return .Some(path.clone())
+            }
+            if job is .Search { .. } { return .None }
+        }
+        i -= 1i64
+    }
+    .None
+}
+
+priv fn test_last_search(tx: app.Tx) -> Option<app.search.Query> {
+    let i: i64 = tx.effects.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let e = tx.effects[i.to_u64()]
+        if e is .Start { job, .. } {
+            if job is .Search { query, .. } {
+                return .Some(query.clone())
+            }
+            if job is .Read { .. } { return .None }
+        }
+        i -= 1i64
+    }
+    .None
+}
+
+priv fn test_last_records_blood(tx: app.Tx) -> Option<bool> {
+    let i: i64 = tx.effects.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let e = tx.effects[i.to_u64()]
+        if e is .Start { job, .. } {
+            if job is .Search { blood, .. } { return .Some(blood) }
+        }
+        i -= 1i64
+    }
+    .None
+}
+
+priv fn test_load(mut p: Pane, mut tx: app.Tx, entries: Vec<app.reader.Entry>) {
+    p.start_load(mut tx)
+    let task = test_task(p)
+    let _ = p.on_update(task, .Entries(entries.clone()), mut tx)
+    let _ = p.on_update(task, .Done, mut tx)
+}
+
+priv fn test_names(p: Pane) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(p.listing.len())
+    let i: u64 = 0u64
+    while i < p.listing.len() {
+        out.push(p.listing.get(i).name.clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn test_names_are(got: Vec<str>, want: Vec<str>) {
+    assert got.len() == want.len()
+    let i: u64 = 0u64
+    while i < got.len() {
+        assert got[i] == want[i]
+        i += 1u64
+    }
+}
+
+test "pane navigation open back forward up refresh and open file" {
+    provide { app.World } {
+        let p = test_pane("/root")
+        let tx = app.Tx.new()
+        test_load(mut p, mut tx, [test_dir("sub"), test_file("a.txt")])
+        assert Pane.location(p) == "/root"
+        assert !p.history.can_back()
+        assert test_names(p) == ["sub", "a.txt"]
+        assert p.listing.load_state() is .Done
+
+        p.select("sub")
+        p.open("sub", mut tx)
+        assert Pane.location(p) == "/root/sub"
+        assert p.history.can_back()
+        assert test_cancelled(tx, test_task(p)) == false
+        assert test_last_read_path(tx) == .Some("/root/sub")
+        let sub_task = test_task(p)
+        let _ = p.on_update(sub_task, .Entries([test_file("inner.txt")]), mut tx)
+        let _ = p.on_update(sub_task, .Done, mut tx)
+        assert test_names(p) == ["inner.txt"]
+
+        p.back(mut tx)
+        assert Pane.location(p) == "/root"
+        assert p.history.can_forward()
+        let back_task = test_task(p)
+        let _ = p.on_update(back_task, .Entries([test_dir("sub"), test_file("a.txt")]), mut tx)
+        let _ = p.on_update(back_task, .Done, mut tx)
+
+        p.forward(mut tx)
+        assert Pane.location(p) == "/root/sub"
+        let fwd_task = test_task(p)
+        let _ = p.on_update(fwd_task, .Entries([test_file("inner.txt")]), mut tx)
+        let _ = p.on_update(fwd_task, .Done, mut tx)
+
+        p.parent(mut tx)
+        assert Pane.location(p) == "/root"
+        assert p.history.can_back()
+        assert p.listing.selected() == .Some("sub")
+        let up_task = test_task(p)
+        let _ = p.on_update(up_task, .Entries([test_dir("sub"), test_file("a.txt")]), mut tx)
+        let _ = p.on_update(up_task, .Done, mut tx)
+        // Parent selection survives the read completing.
+        assert p.listing.selected() == .Some("sub")
+
+        // Refresh keeps the old rows on screen until the read finishes.
+        p.refresh(mut tx)
+        assert p.listing.len() == 2u64
+        assert p.listing.load_state() is .Done
+        let refresh_task = test_task(p)
+        assert test_last_read_path(tx) == .Some("/root")
+        let _ = p.on_update(refresh_task, .Entries([
+            test_dir("sub"), test_file("a.txt"), test_file("b.txt")
+        ]), mut tx)
+        let _ = p.on_update(refresh_task, .Done, mut tx)
+        assert test_names(p) == ["sub", "a.txt", "b.txt"]
+        assert p.listing.load_state() is .Done
+
+        // Opening a file asks for it to be opened instead of navigating.
+        p.select("b.txt")
+        p.open("b.txt", mut tx)
+        assert Pane.location(p) == "/root"
+        let opened = false
+        for e in tx.effects {
+            if e is .Start { job, .. } && job is .Open { path } && path == "/root/b.txt" {
+                opened = true
+            }
+        }
+        assert opened
+    }
+}
+
+test "reading a folder streams entries, finishes, fails and ignores stale tasks" {
+    provide { app.World } {
+        let p = test_pane("/root")
+        let tx = app.Tx.new()
+        p.start_load(mut tx)
+        assert p.listing.load_state() is .Loading
+        let first = test_task(p)
+        assert test_last_read_path(tx) == .Some("/root")
+
+        let polled = p.on_update(first, .Entries([test_file("a.txt")]), mut tx)
+        assert polled.changed
+        assert p.listing.len() == 1u64
+        assert p.listing.load_state() is .Loading
+        assert p.listing.selected().is_none()
+
+        let polled = p.on_update(first, .Entries([test_file("b.txt")]), mut tx)
+        assert polled.changed
+        assert p.listing.len() == 2u64
+        let polled = p.on_update(first, .Done, mut tx)
+        assert polled.changed
+        assert p.listing.load_state() is .Done
+        assert Pane.task_id(p).is_none()
+        test_names_are(test_names(p), ["a.txt", "b.txt"])
+
+        // Stale task updates are ignored.
+        let before = p.listing.len()
+        let stale = p.on_update(app.TaskId { n: 99999u64 }, .Entries([test_file("z.txt")]), mut tx)
+        assert !stale.changed
+        assert p.listing.len() == before
+
+        // A failed read marks the listing failed.
+        p.start_load(mut tx)
+        let failed_task = test_task(p)
+        let polled = p.on_update(failed_task, .Failed("Permission denied (os error 13)"), mut tx
+        )
+        assert polled.changed
+        assert p.listing.load_state() is .Failed(_)
+        assert Pane.task_id(p).is_none()
+    }
+}
+
+test "refresh keeps selection applies settings and handles vanished items" {
+    provide { app.World } {
+        let prefs = app.settings.Saved {}
+        let p = Pane.new("/root", prefs)
+        let tx = app.Tx.new()
+        test_load(mut p, mut tx, [test_file("a.txt"), test_file("b.txt"), test_file("c.txt")])
+        p.select("b.txt")
+        assert p.listing.selected_row() == .Some(1u64)
+
+        // Add a file while refreshing: selection follows its name.
+        p.refresh(mut tx)
+        let task = test_task(p)
+        let _ = p.on_update(task,
+            .Entries([test_file("a.txt"), test_file("b.txt"), test_file("c.txt"), test_file("d.txt")]),
+            mut tx
+        )
+        let _ = p.on_update(task, .Done, mut tx)
+        assert test_names(p) == ["a.txt", "b.txt", "c.txt", "d.txt"]
+        assert p.listing.selected() == .Some("b.txt")
+        assert p.listing.selected_row() == .Some(1u64)
+
+        // Remove the selected file: the cursor stays at its old row and selects what is there.
+        p.refresh(mut tx)
+        let task2 = test_task(p)
+        let _ = p.on_update(task2,
+            .Entries([test_file("a.txt"), test_file("c.txt"), test_file("d.txt")]),
+            mut tx
+        )
+        let _ = p.on_update(task2, .Done, mut tx)
+        assert p.listing.selected() == .Some("c.txt")
+        assert p.listing.selected_row() == .Some(1u64)
+
+        // A settings change while a refresh is pending applies to the swapped listing.
+        p.refresh(mut tx)
+        p.listing.set_show_hidden(true)
+        let task3 = test_task(p)
+        let _ = p.on_update(task3,
+            .Entries([test_file("a.txt"), test_file(".hidden"), test_file("c.txt")]),
+            mut tx
+        )
+        let _ = p.on_update(task3, .Done, mut tx)
+        assert p.listing.show_hidden()
+        assert test_names(p) == [".hidden", "a.txt", "c.txt"]
+
+        // A refresh that finds the folder gone shows failure.
+        p.refresh(mut tx)
+        let task4 = test_task(p)
+        let _ = p.on_update(task4, .Failed("No such file or directory (os error 2)"), mut tx
+        )
+        assert p.listing.load_state() is .Failed(_)
+
+        // A non-gone error during a hidden refresh leaves the listing alone.
+        let p2 = Pane.new("/other", prefs)
+        test_load(mut p2, mut tx, [test_file("x.txt")])
+        p2.refresh(mut tx)
+        let task5 = test_task(p2)
+        let polled = p2.on_update(task5, .Failed("Permission denied (os error 13)"), mut tx)
+        assert !polled.changed
+        assert p2.listing.load_state() is .Done
+        assert test_names(p2) == ["x.txt"]
+    }
+}
+
+test "select after refresh and refresh during first load" {
+    provide { app.World } {
+        let p = test_pane("/root")
+        let tx = app.Tx.new()
+        test_load(mut p, mut tx, [test_file("a.txt"), test_file("b.txt")])
+        p.select("a.txt")
+        p.refresh(mut tx)
+        p.select_after_refresh(["missing", "d.txt", "c.txt"])
+        let task = test_task(p)
+        let _ = p.on_update(task,
+            .Entries([test_file("a.txt"), test_file("b.txt"), test_file("c.txt"), test_file("d.txt")]),
+            mut tx
+        )
+        let _ = p.on_update(task, .Done, mut tx)
+        let selected = p.listing.selected_names()
+        test_names_are(selected, ["c.txt", "d.txt"])
+        assert p.listing.selected() == .Some("d.txt")
+        assert p.listing.selected_row() == .Some(3u64)
+        // Revealed cursor.
+        {
+            let revealed = false
+            for e in tx.effects {
+                if e is .Reveal { key, row } && key == Pane.list_key(p) && row == 3u64 {
+                    revealed = true
+                }
+            }
+            assert revealed
+        }
+
+        // Refresh during a still-loading first load restarts the streaming load, carrying selection.
+        let p2 = test_pane("/root2")
+        let tx2 = app.Tx.new()
+        p2.start_load(mut tx2)
+        let first_task = test_task(p2)
+        p2.select_name("b.txt")
+        p2.refresh(mut tx2)
+        assert p2.listing.load_state() is .Loading
+        assert p2.listing.len() == 0u64
+        let second_task = test_task(p2)
+        assert second_task != first_task
+        assert test_cancelled(tx2, first_task)
+        let _ = p2.on_update(first_task, .Entries([test_file("stale.txt")]), mut tx2)
+        assert p2.listing.len() == 0u64
+        let _ = p2.on_update(second_task, .Entries([test_file("a.txt"), test_file("b.txt")]), mut tx2)
+        let _ = p2.on_update(second_task, .Done, mut tx2)
+        assert p2.listing.load_state() is .Done
+        assert test_names(p2) == ["a.txt", "b.txt"]
+        assert p2.listing.selected() == .Some("b.txt")
+    }
+}
+
+test "search opens runs switches modes edits and closes" {
+    provide { app.World } {
+        let p = test_pane("/root")
+        let tx = app.Tx.new()
+        test_load(mut p, mut tx, [test_file("a.txt"), test_file("notes.txt")])
+        p.select("a.txt")
+
+        p.search_for(.Names, "note", mut tx)
+        assert Pane.search_text(p) == .Some("note")
+        assert Pane.results_shown(p)
+        assert Pane.is_searching(p)
+        let query = test_last_search(tx) ?? app.search.Query { root: "", text: "" }
+        assert query.root == "/root"
+        assert query.text == "note"
+        assert query.what == .Names
+        assert !query.hidden
+        assert p.listing.len() == 0u64
+        let search_task = test_task(p)
+        let result = test_entry("src/notes.txt", .File)
+        let _ = p.on_update(search_task, .Entries([result]), mut tx)
+        assert Pane.is_searching(p)
+        let summary = app.search.Summary { unreadable: 2u64, capped: true }
+        let _ = p.on_update(search_task, .Searched(summary.clone()), mut tx)
+        let _ = p.on_update(search_task, .Done, mut tx)
+        assert !Pane.is_searching(p)
+        assert Pane.results_shown(p)
+        assert test_names(p) == ["src/notes.txt"]
+        assert p.search is .Some(search) && search.summary == .Some(summary)
+
+        // Switch the search to Contents: same field text, new query and swapped results.
+        p.search_for(.Contents, "note", mut tx)
+        assert (p.search is .Some(search) && search.what == .Contents)
+        let query2 = test_last_search(tx) ?? app.search.Query { root: "", text: "" }
+        assert query2.what == .Contents
+        assert query2.text == "note"
+        let task2 = test_task(p)
+        assert p.refresh.is_some()
+        let _ = p.on_update(task2, .Entries([test_entry("text/notes.txt", .File)]), mut tx)
+        let _ = p.on_update(task2, .Done, mut tx)
+        assert test_names(p) == ["text/notes.txt"]
+        assert Pane.results_shown(p)
+
+        // Editing to blank puts the folder back while leaving the bar open.
+        p.set_search_text("")
+        p.run_search(mut tx)
+        assert !Pane.results_shown(p)
+        assert Pane.search_text(p) == .Some("")
+        assert test_names(p) == ["a.txt", "notes.txt"]
+        assert p.listing.selected() == .Some("a.txt")
+
+        // Search again, then close: the folder is back and no search remains.
+        p.set_search_text("note")
+        p.run_search(mut tx)
+        let task3 = test_task(p)
+        let _ = p.on_update(task3, .Entries([test_entry("src/notes.txt", .File)]), mut tx)
+        let _ = p.on_update(task3, .Done, mut tx)
+        assert Pane.results_shown(p)
+        p.close_search(mut tx)
+        assert p.search.is_none()
+        assert !Pane.results_shown(p)
+        assert test_names(p) == ["a.txt", "notes.txt"]
+    }
+}
+
+test "search records past search on navigation and restores it on back" {
+    provide { app.World } {
+        let p = test_pane("/root")
+        let tx = app.Tx.new()
+        test_load(mut p, mut tx, [test_dir("sub"), test_file("notes.txt")])
+        p.search_for(.Contents, "note", mut tx)
+        let task = test_task(p)
+        let _ = p.on_update(task, .Entries([test_entry("notes.txt", .File)]), mut tx)
+        let _ = p.on_update(task, .Done, mut tx)
+        p.select("notes.txt")
+        assert Pane.results_shown(p)
+
+        p.navigate("/other", mut tx)
+        assert Pane.location(p) == "/other"
+        assert p.search.is_none()
+        let other_task = test_task(p)
+        let _ = p.on_update(other_task, .Entries([test_file("o.txt")]), mut tx)
+        let _ = p.on_update(other_task, .Done, mut tx)
+
+        p.back(mut tx)
+        assert Pane.location(p) == "/root"
+        assert p.search is .Some(search) && search.what == .Contents && search.edit.text == "note"
+        assert Pane.results_shown(p)
+        let back_task = test_task(p)
+        let _ = p.on_update(back_task, .Entries([test_entry("notes.txt", .File)]), mut tx)
+        let _ = p.on_update(back_task, .Done, mut tx)
+        // The selected result comes back after the restored search completes.
+        assert p.listing.selected() == .Some("notes.txt")
+    }
+}
+
+test "blood switch and hidden toggle rerun an open search" {
+    provide { app.World } {
+        let prefs = app.settings.Saved { blood: false }
+        let p = Pane.new("/root", prefs)
+        let tx = app.Tx.new()
+        test_load(mut p, mut tx, [test_file("notes.txt"), test_file(".hidden")])
+        p.search_for(.Names, "note", mut tx)
+        let task = test_task(p)
+        let _ = p.on_update(task, .Entries([test_entry("notes.txt", .File)]), mut tx)
+        let _ = p.on_update(task, .Done, mut tx)
+        assert test_last_records_blood(tx) == .Some(false)
+
+        let tx2 = app.Tx.new()
+        p.set_blood(true, mut tx2)
+        assert test_last_records_blood(tx2) == .Some(true)
+        assert test_cancelled(tx2, task) == false
+        let task2 = test_task(p)
+        let _ = p.on_update(task2, .Entries([test_entry("notes.txt", .File)]), mut tx2)
+        let _ = p.on_update(task2, .Done, mut tx2)
+
+        let tx3 = app.Tx.new()
+        p.set_show_hidden(true, mut tx3)
+        assert p.listing.show_hidden()
+        let query = test_last_search(tx3) ?? app.search.Query { root: "", text: "" }
+        assert query.hidden
+        assert Pane.results_shown(p)
+    }
+}
+
+test "selection clicks toggle shift range select all and item paths" {
+    provide { app.World } {
+        let p = test_pane("/root")
+        let tx = app.Tx.new()
+        test_load(mut p, mut tx, [
+            test_file("alpha.txt"), test_file("bravo.txt"), test_file("charlie.txt"),
+            test_file("delta.txt")
+        ])
+        p.select_name("bravo.txt")
+        assert p.listing.selected() == .Some("bravo.txt")
+        p.toggle_name("delta.txt")
+        test_names_are(p.listing.selected_names(), ["bravo.txt", "delta.txt"])
+        p.toggle_name("delta.txt")
+        test_names_are(p.listing.selected_names(), ["bravo.txt"])
+        p.select_name("bravo.txt")
+
+        p.extend_to_name("delta.txt")
+        test_names_are(
+            p.listing.selected_names(),
+            ["bravo.txt", "charlie.txt", "delta.txt"]
+        )
+        assert Pane.selected_item(p) == .Some("/root/delta.txt")
+        let items = Pane.selected_items(p)
+        test_names_are(items, ["/root/bravo.txt", "/root/charlie.txt", "/root/delta.txt"])
+
+        p.select_all()
+        assert p.listing.selection_len() == 4u64
+        assert p.listing.selected_names().len() == 4u64
+
+        // Search results nested under a selected folder travel with the folder.
+        let p2 = test_pane("/root")
+        test_load(mut p2, mut tx, [test_file("keep.txt")])
+        p2.search_for(.Names, "src", mut tx)
+        let task = test_task(p2)
+        let _ = p2.on_update(task,
+            .Entries([
+                test_dir("src"), test_entry("src/a.rs", .File),
+                test_entry("src/inner/b.rs", .File), test_entry("other.txt", .File)
+            ]),
+            mut tx
+        )
+        let _ = p2.on_update(task, .Done, mut tx)
+        p2.listing.select_all()
+        let selected = Pane.selected_items(p2)
+        test_names_are(selected, ["/root/src", "/root/other.txt"])
+    }
+}
+
+test "keyboard arrows page home end shift ranges and typeahead" {
+    provide { app.World } {
+        let p = test_pane("/root")
+        let tx = app.Tx.new()
+        let entries: Vec<app.reader.Entry> = Vec.with_capacity<app.reader.Entry>(30u64)
+        for i in 0..30u64 {
+            let name = if i == 1u64 { "beta.txt" }
+                else if i == 2u64 { "blue.txt" }
+                else if i == 3u64 { "bravo.txt" }
+                else if i == 10u64 { "bravo.txt.dup" }
+                else { "f-${i}.txt" }
+            entries.push(test_file(name))
+        }
+        test_load(mut p, mut tx, entries)
+        let shift = app.keys.Mods { shift: true }
+
+        // Arrows, Home and End.
+        assert p.key(app.keys.Press { key: .Home }, mut tx)
+        let first_name = p.listing.get(0u64).name.clone();
+        assert p.listing.selected() == .Some(first_name)
+        assert p.key(app.keys.Press { key: .Down }, mut tx)
+        assert p.listing.selected_row() == .Some(1u64)
+        assert p.key(app.keys.Press { key: .Up }, mut tx)
+        assert p.listing.selected_row() == .Some(0u64)
+        assert p.key(app.keys.Press { key: .End }, mut tx)
+        assert p.listing.selected_row() == .Some(29u64)
+
+        // Page keys move and extend by PAGE_ROWS.
+        assert p.key(app.keys.Press { key: .Home }, mut tx)
+        assert p.key(app.keys.Press { key: .PageDown }, mut tx)
+        assert p.listing.selected_row() == .Some(PAGE_ROWS.to_u64())
+        assert p.key(app.keys.Press { key: .PageUp }, mut tx)
+        assert p.listing.selected_row() == .Some(0u64)
+        assert p.key(app.keys.Press { key: .PageDown, mods: shift }, mut tx)
+        assert p.listing.selection_len() == PAGE_ROWS.to_u64() + 1u64
+
+        // Shift arrows and shift Home/End extend from the anchor.
+        assert p.key(app.keys.Press { key: .Home }, mut tx)
+        assert p.key(app.keys.Press { key: .Down, mods: shift }, mut tx)
+        let first_name = p.listing.get(0u64).name.clone();
+        test_names_are(p.listing.selected_names(), [first_name, "blue.txt"])
+        assert p.key(app.keys.Press { key: .End, mods: shift }, mut tx)
+        assert p.listing.selection_len() == 30u64
+        assert p.key(app.keys.Press { key: .Home, mods: shift }, mut tx)
+        assert p.listing.selection_len() == 1u64
+
+        // Typeahead accumulates within one second and resets after.
+        tx.now = 5.0
+        assert p.key(app.keys.Press { key: .Char(98u32), text: "b" }, mut tx
+        )
+        let first = p.listing.selected() ?? ""
+        assert first == "beta.txt"
+        tx.now = 5.3
+        assert p.key(app.keys.Press { key: .Char(108u32), text: "l" }, mut tx
+        )
+        assert p.listing.selected() == .Some("blue.txt")
+        tx.now = 7.0
+        assert p.key(app.keys.Press { key: .Char(66u32), mods: shift, text: "B" }, mut tx
+        )
+        assert p.listing.selected() == .Some("beta.txt")
+
+        // Space and modified letters do not run type-to-select.
+        let before = p.listing.selected_row()
+        assert !p.key(app.keys.Press { key: .Char(32u32), text: " " }, mut tx
+        )
+        assert !p.key(app.keys.Press { key: .Char(97u32), mods: app.keys.Mods { cmd: true }, text: "a" }, mut tx
+        )
+        assert p.listing.selected_row() == before
+    }
+}
+
+test "sorting hidden files and failed key handling" {
+    provide { app.World } {
+        let p = test_pane("/root")
+        let tx = app.Tx.new()
+        let big = app.reader.Entry {
+            ty: app.file_types.classify("big.txt", .File)
+            name: "big.txt"
+            kind: .File
+            size: 100u64
+        }
+        let small = app.reader.Entry {
+            ty: app.file_types.classify("small.txt", .File)
+            name: "small.txt"
+            kind: .File
+            size: 1u64
+        }
+        test_load(mut p, mut tx, [test_dir("zdir"), big, small, test_file(".hidden")])
+        assert test_names(p) == ["zdir", "big.txt", "small.txt"]
+
+        p.set_show_hidden(true, mut tx)
+        assert test_names(p) == ["zdir", ".hidden", "big.txt", "small.txt"]
+        p.set_show_hidden(false, mut tx)
+        assert test_names(p) == ["zdir", "big.txt", "small.txt"]
+
+        p.select("small.txt")
+        p.set_sort(app.listing.Sort { column: .Size, descending: true })
+        assert p.listing.sort().column == .Size
+        assert p.listing.sort().descending
+        assert p.listing.selected() == .Some("small.txt")
+        assert test_names(p) == ["zdir", "big.txt", "small.txt"]
+
+        // A shifted click range plus Space key not handled by list.
+        assert !p.key(app.keys.Press { key: .Char(32u32), text: " " }, mut tx)
+    }
+}
+
+test "inline rename selects stem commits refuses and cancels" {
+    provide { app.World } {
+        let p = test_pane("/root")
+        let tx = app.Tx.new()
+        test_load(mut p, mut tx, [test_file("photo.jpeg"), test_dir("Foo.app"), test_file("README")])
+        p.select("photo.jpeg")
+        assert p.start_rename(mut tx)
+        assert Pane.rename_text(p) == .Some("photo.jpeg")
+        assert Pane.rename_selection(p) == .Some((0u64, 5u64))
+        assert test_last_focus(tx) == .Some(RENAME_FIELD)
+
+        // Typing a new name and committing starts the Rename operation.
+        p.set_rename_text("sunset.jpeg")
+        let tx_commit = app.Tx.new()
+        let job = p.commit_rename(mut tx_commit)
+        assert job.is_some()
+        let task = job ?? app.TaskId { n: 0u64 }
+        let found = false
+        for e in tx_commit.effects {
+            if e is .Start { job: .Operation(.Rename { item, to }), .. } {
+                if item == "/root/photo.jpeg" && to == "sunset.jpeg" { found = true }
+            }
+        }
+        assert found
+        assert Pane.rename_text(p) == .Some("sunset.jpeg")
+
+        // While the job runs a second commit does nothing.
+        let tx_busy = app.Tx.new()
+        assert p.commit_rename(mut tx_busy).is_none()
+        assert test_start_count(tx_busy) == 0u64
+
+        // A refused name leaves the field open with the reason and refocuses it.
+        let tx_ref = app.Tx.new()
+        assert p.finish_rename(task, .Some("This name is taken."), mut tx_ref)
+        assert Pane.rename_text(p) == .Some("sunset.jpeg")
+        assert p.rename is .Some(rename) && rename.refused == .Some("This name is taken.")
+        assert test_last_focus(tx_ref) == .Some(RENAME_FIELD)
+
+        // After a refusal the field can commit again; success closes it and blurs it.
+        p.set_rename_text("final.jpeg")
+        let tx_retry = app.Tx.new()
+        let retry_job = p.commit_rename(mut tx_retry)
+        assert retry_job.is_some()
+        let retry_task = retry_job ?? app.TaskId { n: 0u64 }
+        let tx_done = app.Tx.new()
+        assert p.finish_rename(retry_task, .None, mut tx_done)
+        assert p.rename.is_none()
+        let blurred = false
+        for e in tx_done.effects {
+            if e is .Blur { blurred = true }
+        }
+        assert blurred
+
+        // Unchanged name just cancels.
+        p.select("README")
+        assert p.start_rename(mut tx)
+        assert Pane.rename_text(p) == .Some("README")
+        assert Pane.rename_selection(p) == .Some((0u64, 6u64))
+        let tx_same = app.Tx.new()
+        assert p.commit_rename(mut tx_same).is_none()
+        assert p.rename.is_none()
+        assert test_start_count(tx_same) == 0u64
+
+        // Folder stem excludes the .app suffix; escape cancels.
+        p.select("Foo.app")
+        assert p.start_rename(mut tx)
+        assert Pane.rename_selection(p) == .Some((0u64, 3u64))
+        let tx_cancel = app.Tx.new()
+        p.cancel_rename(mut tx_cancel)
+        assert p.rename.is_none()
+
+        // Multiple selected items do not use the single inline rename field.
+        p.listing.select_names(["README", "photo.jpeg"])
+        let tx_multi = app.Tx.new()
+        assert !p.start_rename(mut tx_multi)
+        assert p.rename.is_none()
+    }
+}
+
+priv fn test_last_focus(tx: app.Tx) -> Option<str> {
+    let i: i64 = tx.effects.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let e = tx.effects[i.to_u64()]
+        if e is .Focus { key } { return .Some(key.clone()) }
+        i -= 1i64
+    }
+    .None
+}
+
+test "scroll memory per visited folder and folder scroll around search" {
+    provide { app.World } {
+        let p = test_pane("/root")
+        let tx = app.Tx.new()
+        test_load(mut p, mut tx, [test_dir("sub"), test_file("a.txt")])
+        p.set_scroll(120.0)
+        assert p.scroll_for("/root") == .Some(120.0)
+
+        let tx_nav = app.Tx.new()
+        p.navigate("/root/sub", mut tx_nav)
+        assert p.history.can_back()
+        assert test_last_scroll_y(tx_nav, Pane.list_key(p)) == .Some(0.0)
+        let task = test_task(p)
+        let _ = p.on_update(task, .Entries([test_file("inner.txt")]), mut tx_nav)
+        let _ = p.on_update(task, .Done, mut tx_nav)
+        p.set_scroll(45.0)
+        assert p.scroll_for("/root/sub") == .Some(45.0)
+
+        let tx_back = app.Tx.new()
+        p.back(mut tx_back)
+        assert test_last_scroll_y(tx_back, Pane.list_key(p)) == .Some(120.0)
+        let task2 = test_task(p)
+        let _ = p.on_update(task2, .Entries([test_dir("sub"), test_file("a.txt")]), mut tx_back)
+        let _ = p.on_update(task2, .Done, mut tx_back)
+
+        let tx_fwd = app.Tx.new()
+        p.forward(mut tx_fwd)
+        assert test_last_scroll_y(tx_fwd, Pane.list_key(p)) == .Some(45.0)
+
+        // Opening a search remembers the folder scroll; closing brings it back.
+        let p2 = test_pane("/root")
+        test_load(mut p2, mut tx, [test_file("a.txt")])
+        p2.open_search(.Names)
+        p2.set_folder_scroll(88.0)
+        p2.set_search_text("a")
+        p2.run_search(mut tx)
+        let search_task = test_task(p2)
+        let _ = p2.on_update(search_task, .Entries([test_entry("a.txt", .File)]), mut tx)
+        let _ = p2.on_update(search_task, .Done, mut tx)
+        let tx_close = app.Tx.new()
+        p2.close_search(mut tx_close)
+        assert test_last_scroll_y(tx_close, Pane.list_key(p2)) == .Some(88.0)
+    }
+}
+
+priv fn test_last_scroll_y(tx: app.Tx, list_key: str) -> Option<f32> {
+    let i: i64 = tx.effects.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let e = tx.effects[i.to_u64()]
+        if e is .ScrollTo { key, y } {
+            if key == list_key { return .Some(y) }
+        }
+        i -= 1i64
+    }
+    .None
+}
+
+test "duplicate pane keeps location settings and gets a fresh id" {
+    provide { app.World } {
+        let prefs = app.settings.Saved {
+            show_hidden: true
+            sort: app.listing.Sort { column: .Kind, descending: true }
+            blood: true
+        }
+        let p = Pane.new("/root/work", prefs)
+        let tx = app.Tx.new()
+        test_load(mut p, mut tx, [test_file("a.txt")])
+        p.select("a.txt")
+        let copy = Pane.duplicate(p)
+        assert copy.id != p.id
+        assert Pane.location(copy) == "/root/work"
+        assert copy.listing.show_hidden() == p.listing.show_hidden()
+        assert copy.listing.sort() == p.listing.sort()
+        assert Pane.panel_key(copy) != Pane.panel_key(p)
+        assert Pane.list_key(copy) != Pane.list_key(p)
+        assert !copy.history.can_back()
+        assert copy.rename.is_none()
+        assert copy.search.is_none()
+        assert copy.listing.len() == 0u64
+    }
+}
+
+test "on_event routes read news and ignores other news" {
+    provide { app.World } {
+        let p = test_pane("/root")
+        let tx = app.Tx.new()
+        p.start_load(mut tx)
+        let task = test_task(p)
+        let polled = p.on_event(task, .Read(.Entries([test_file("a.txt")])), mut tx)
+        assert polled.changed
+        assert p.listing.len() == 1u64
+        let ignored = p.on_event(task, .Notice { text: "hi" }, mut tx)
+        assert !ignored.changed
+        let done = p.on_event(task, .Read(.Done), mut tx)
+        assert done.changed
+        assert p.listing.load_state() is .Done
+    }
+}
