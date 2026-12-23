@@ -113,6 +113,78 @@ test "score prefers prefix and word starts" {
     assert (score("hid", "Show or Hide Hidden Files") ?? 0) > (score("hid", "Archived") ?? 0)
 }
 
+/// A window's open command palette: what is typed and which row is picked.
+pub struct Palette {
+    pub query: str = ""
+    pub picked: u64 = 0
+}
+
+pub fn Palette.new() -> Palette { Palette {} }
+
+/// Replaces the query and puts the pick back on the first row.
+pub fn Palette.set_query(mut p: Palette, text: str) {
+    p.query = text.clone()
+    p.picked = 0u64
+}
+
+/// How many actions the query matches.
+pub fn Palette.len(p: Palette) -> u64 { matches(p.query).len() }
+
+/// Moves the picked row by `delta`, stopping at the first and last row.
+pub fn Palette.move_by(mut p: Palette, delta: i64) {
+    let n: u64 = matches(p.query).len()
+    if n == 0u64 {
+        p.picked = 0u64
+        return
+    }
+    let last: u64 = n - 1u64
+    let cur: i64 = p.picked.to_i64() + delta
+    p.picked = if cur < 0i64 {
+        0u64
+    } else if cur > last.to_i64() {
+        last
+    } else {
+        cur.to_u64()
+    }
+}
+
+/// The action on the picked row, if any.
+pub fn Palette.picked_action(p: Palette) -> Option<app.actions.Action> {
+    let list: Vec<app.actions.Action> = matches(p.query)
+    if list.len() == 0u64 { return .None }
+    let i: u64 = if p.picked < list.len() { p.picked } else { list.len() - 1u64 }
+    list.get_cloned(i)
+}
+
+/// The action on row `index`, if the query has that many matches.
+pub fn Palette.action_at(p: Palette, index: u64) -> Option<app.actions.Action> {
+    let list: Vec<app.actions.Action> = matches(p.query)
+    list.get_cloned(index)
+}
+
+test "palette query picks moves and clamps" {
+    let p = Palette.new()
+    assert p.len() == app.actions.ALL.len()
+    assert p.picked == 0u64
+    assert p.picked_action() is .Some(app.actions.Action.Settings)
+    p.move_by(-3i64)
+    assert p.picked == 0u64
+    p.move_by(5i64)
+    assert p.picked == 5u64
+    p.move_by(10000i64)
+    assert p.picked == app.actions.ALL.len() - 1u64
+    p.set_query("gtf")
+    assert p.picked == 0u64
+    assert p.picked_action() is .Some(app.actions.Action.GoToFolder)
+    assert p.action_at(0u64) is .Some(app.actions.Action.GoToFolder)
+    assert p.action_at(99u64) is .None
+    p.set_query("zzzzzz")
+    assert p.len() == 0u64
+    assert p.picked_action() is .None
+    p.move_by(1i64)
+    assert p.picked == 0u64
+}
+
 test "matches ranks expected top actions and blank lists all" {
     let empty = matches("")
     assert empty.len() == app.actions.ALL.len()

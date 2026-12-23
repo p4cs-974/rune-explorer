@@ -12,7 +12,7 @@ pub enum Side {
 pub struct Tab {
     pub left: app.pane.Pane
     /// The right Pane while split: 0 or 1 entries. A Vec lets callers borrow it as a `view`.
-    priv right: Vec<app.pane.Pane>
+    pub right: Vec<app.pane.Pane>
     pub focus: Side
     pub pinned: bool
     pub title: str
