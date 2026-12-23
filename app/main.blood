@@ -557,6 +557,7 @@ pub fn main() -> u8 {
                 quitting: false,
             }
             let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>()
+            let events_sink: std.sync.Sink<app.Event> = events.sink()
             let gauges: Vec<TaskEntry> = Vec.new_linear<TaskEntry>()
             let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             let hosts: Shared<std.sync.Atomic<u64>> = Shared.new_atomic<u64>(0u64)
@@ -594,13 +595,25 @@ pub fn main() -> u8 {
                                 let ctx = app.Ctx {
                                     id: task,
                                     gauges: task_gauges.share(),
-                                    out: events.sink(),
+                                    out: events_sink.share(),
                                     wake: app.Wake { fd: wfd },
                                 }
                                 gauges.push_linear(TaskEntry { task, gauges: task_gauges })
                                 match move job {
                                     .Preview { path } => {
                                         run_job(.Preview { path }, move ctx)
+                                        let preview_changed: bool = false
+                                        loop {
+                                            match events.try_recv() {
+                                                .Ok(event) => {
+                                                    rt.tx.now = elapsed_seconds(rt)
+                                                    rt.state.on_event(move event, mut rt.tx)
+                                                    preview_changed = true
+                                                }
+                                                .Err(_) => break
+                                            }
+                                        }
+                                        if preview_changed { r.invalidate_all() }
                                     }
                                     other => {
                                         match work_sink.send(WorkItem { job: move other, ctx: move ctx }) {
@@ -623,12 +636,12 @@ pub fn main() -> u8 {
                                                                 a.load(.Relaxed)
                                                             }
                                                             wake_pipe(wfd)
-                                                            if host != 0u64 && wfd >= 0i32 {
+                                                            if host != 0u64 && rfd >= 0i32 {
                                                                 let _ = WakeSys.post_event(
                                                                     host,
                                                                     ui.app.FD_WAKE_EVENT_KIND.to_u64(),
                                                                     0u64,
-                                                                    wfd.to_i64(),
+                                                                    rfd.to_i64(),
                                                                     0i64,
                                                                 )
                                                             }
@@ -681,6 +694,7 @@ pub fn main() -> u8 {
                     let _ = std.tasks.Task.join_ok(move t)
                 }
             }
+            std.sync.Sink.release<app.Event>(move events_sink)
             finish_runtime(move rt, move events, move gauges, move hosts, wfd)
         })
         std.sync.Sink.release<WorkItem>(move work_sink)
