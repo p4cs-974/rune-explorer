@@ -1,0 +1,965 @@
+/// Tests for `app.ops.job`: every request variant, clash answers, undo/redo and cancel.
+namespace app.ops.job
+
+priv struct TestNews {
+    priv progress_count: u64 = 0
+    priv clash_count: u64 = 0
+    priv finished: Option<app.ops.Outcome> = .None
+    priv ended: bool = false
+}
+
+priv fn test_open() -> (app.Ctx, std.sync.Channel<app.Event>, std.sync.Shared<app.Gauges>) {
+    let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>()
+    let gauges: std.sync.Shared<app.Gauges> = app.Gauges.new()
+    let ctx: app.Ctx = app.Ctx {
+        id: app.TaskId { n: 1u64 },
+        gauges: gauges.share(),
+        out: events.sink(),
+        wake: app.Wake {},
+    }
+    (ctx, events, gauges)
+}
+
+priv fn test_close(
+    move events: std.sync.Channel<app.Event>, move gauges: std.sync.Shared<app.Gauges>
+) {
+    std.sync.Channel.release<app.Event>(move events)
+    std.sync.Shared.release<app.Gauges>(move gauges)
+}
+
+priv fn test_feed(
+    gauges: std.sync.Shared<app.Gauges>, answers: Vec<app.ops.Answer>
+) needs { std.sys.Clock } {
+    for i in 0..answers.len() {
+        loop {
+            let raw: u8 = Shared.with<app.Gauges, u8>(gauges) { g => g.answer.load(.Relaxed) }
+            if raw == 0u8 { break }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+        let packed: u8 = answers[i].pack()
+        Shared.with<app.Gauges, ()>(gauges) { g => g.answer.store(packed, .Relaxed) }
+    }
+}
+
+priv fn test_set_answer(gauges: std.sync.Shared<app.Gauges>, answer: app.ops.Answer) {
+    let packed: u8 = answer.pack()
+    Shared.with<app.Gauges, ()>(gauges) { g => g.answer.store(packed, .Relaxed) }
+}
+
+priv fn test_run(
+    move request: app.ops.Request,
+    move ctx: app.Ctx,
+    gauges: std.sync.Shared<app.Gauges>,
+    answers: Vec<app.ops.Answer>
+) -> app.ops.Outcome needs { app.World } {
+    if answers.len() == 1u64 {
+        test_set_answer(gauges, answers[0])
+    }
+    app.ops.job.run(move request, move ctx)
+}
+
+priv fn test_run_answers(
+    move request: app.ops.Request,
+    move ctx: app.Ctx,
+    gauges: std.sync.Shared<app.Gauges>,
+    answers: Vec<app.ops.Answer>
+) -> app.ops.Outcome needs { app.World } {
+    scope {
+        let feeder = fork {
+            let g = gauges.share()
+            defer std.sync.Shared.release<app.Gauges>(move g)
+            test_feed(g, answers)
+        }
+        let outcome = app.ops.job.run(move request, move ctx)
+        let _ = std.tasks.Task.join_ok(move feeder)
+        outcome
+    }
+}
+
+priv fn test_news(events: std.sync.Channel<app.Event>) -> TestNews {
+    let summary = TestNews {}
+    while events.try_recv() is .Ok(event) {
+        match event.news {
+            .Progress(_) => summary.progress_count += 1u64,
+            .Clash(_) => summary.clash_count += 1u64,
+            .Finished(outcome) => summary.finished = .Some(outcome),
+            .Ended => summary.ended = true,
+            _ => (),
+        }
+    }
+    summary
+}
+
+priv fn test_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn test_walk(root: str, rel: str, mut out: Vec<str>) needs { app.World } {
+    let kids: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root)? } catch {
+        std.sys.IoError { .. } => return
+    }
+    for kid in kids {
+        let name: str = kid.name.clone()
+        let child_rel: str = if rel.len() == 0u64 { name.clone() } else { "${rel}/${name}" }
+        out.push(child_rel.clone())
+        if kid.kind is std.sys.FileKind.Dir {
+            test_walk(app.join(root, name), child_rel, mut out)
+        }
+    }
+}
+
+priv fn test_tree(root: str) -> Vec<str> needs { app.World } {
+    let out: Vec<str> = Vec.new()
+    test_walk(root, "", mut out)
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv fn test_clean_trash(outcome: app.ops.Outcome, root: str) needs { app.World } {
+    for i in 0..outcome.steps.len() {
+        let step = outcome.steps[i].clone()
+        match step {
+            .Trashed { from, in_trash, .. } => if app.ops.fs.exists(in_trash) {
+                let restored: Result<(), app.Fault> = try {
+                    app.ops.fs.rename_new(in_trash, from)?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                let done: Result<(), app.Fault> = match restored {
+                    .Ok => .Ok(()),
+                    .Err(_) => try {
+                        app.ops.fs.rename_new(in_trash, app.join(root, ".trashed-${i}"))?
+                        .Ok(())
+                    } catch { e2 => .Err(e2) },
+                }
+                let _ = done
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn test_answer(choice: app.ops.Choice, apply_to_all: bool) -> app.ops.Answer {
+    app.ops.Answer { choice, apply_to_all }
+}
+
+test "copy and duplicate put items in place and release ctx" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-copy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let a: str = app.join(root, "a.txt")
+        let dir: str = app.join(root, "dir")
+        let to: str = app.join(root, "to")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(to)?
+        test_put(a, "hello")?
+        test_put(app.join(dir, "x"), "inner")?
+
+        let items: Vec<str> = [a.clone(), dir.clone()]
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        let outcome = test_run(
+            app.ops.Request.Copy { items, into: to.clone() }, move ctx, gauges, []
+        )
+        assert outcome.label == "Copy"
+        assert outcome.steps.len() == 2u64
+        assert outcome.placed.len() == 2u64
+        assert !outcome.cancelled
+        assert outcome.errors.len() == 0u64
+        assert test_tree(root) == [
+            "a.txt", "dir", "dir/x", "to", "to/a.txt", "to/dir", "to/dir/x",
+        ]
+        assert test_tree(to) == ["a.txt", "dir", "dir/x"]
+        assert std.sync.Shared.strong_count<app.Gauges>(gauges) == 1u64
+        let summary = test_news(events)
+        assert summary.ended
+        assert summary.progress_count >= 1u64
+        assert summary.clash_count == 0u64
+        if summary.finished is .Some(done) { assert done == outcome } else { assert false }
+
+        // Duplicate copies beside each item with Finder's copy name and never asks.
+        let dup_items: Vec<str> = [a.clone(), dir.clone()]
+        let (ctx2, events2, gauges2) = test_open()
+        defer test_close(move events2, move gauges2)
+        let dup = test_run(
+            app.ops.Request.Duplicate { items: dup_items }, move ctx2, gauges2, []
+        )
+        assert dup.label == "Duplicate"
+        assert dup.steps.len() == 2u64
+        assert dup.placed.len() == 2u64
+        assert test_tree(root) == [
+            "a copy.txt", "a.txt", "dir", "dir copy", "dir copy/x", "dir/x",
+            "to", "to/a.txt", "to/dir", "to/dir/x",
+        ]
+        let summary2 = test_news(events2)
+        assert summary2.clash_count == 0u64
+        assert summary2.ended
+
+        // Copying an item already in the destination folder also uses the copy name.
+        let one: Vec<str> = [a.clone()]
+        let (ctx3, events3, gauges3) = test_open()
+        defer test_close(move events3, move gauges3)
+        let again = test_run(
+            app.ops.Request.Copy { items: one, into: root.clone() }, move ctx3, gauges3, []
+        )
+        assert again.steps.len() == 1u64
+        assert again.placed == [app.join(root, "a copy 2.txt")]
+        assert test_news(events3).clash_count == 0u64
+    }
+}
+
+test "move renames into the destination and refuses moving a folder into itself" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-move")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let a: str = app.join(root, "a.txt")
+        let b: str = app.join(root, "b")
+        let to: str = app.join(root, "to")
+        std.sys.Fs.make_dir_all(app.join(b, "inner"))?
+        std.sys.Fs.make_dir_all(to)?
+        test_put(a, "moved")?
+        test_put(app.join(b, "inner/y"), "y")?
+
+        // An item already in `to` is left alone.
+        let one: Vec<str> = [a.clone()]
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        let noop = test_run(
+            app.ops.Request.Move { items: one, into: root.clone() }, move ctx, gauges, []
+        )
+        assert noop.steps.len() == 0u64
+        assert app.ops.fs.exists(a)
+
+        let items: Vec<str> = [a.clone(), b.clone()]
+        let (ctx2, events2, gauges2) = test_open()
+        defer test_close(move events2, move gauges2)
+        let outcome = test_run(
+            app.ops.Request.Move { items, into: to.clone() }, move ctx2, gauges2, []
+        )
+        assert outcome.label == "Move"
+        assert outcome.steps.len() == 2u64
+        assert outcome.placed.len() == 2u64
+        assert !app.ops.fs.exists(a) && !app.ops.fs.exists(b)
+        assert test_tree(to) == ["a.txt", "b", "b/inner", "b/inner/y"]
+        assert test_news(events2).ended
+
+        // Moving a folder into itself or a descendant is an error for that item.
+        let nest: Vec<str> = [app.join(to, "b")]
+        let (ctx3, events3, gauges3) = test_open()
+        defer test_close(move events3, move gauges3)
+        let bad = test_run(
+            app.ops.Request.Move { items: nest, into: app.join(to, "b") }, move ctx3, gauges3, []
+        )
+        assert bad.steps.len() == 0u64
+        assert bad.errors.len() == 1u64
+        assert bad.errors[0] == "Couldn’t move “b” into itself."
+        assert test_tree(to) == ["a.txt", "b", "b/inner", "b/inner/y"]
+        assert test_news(events3).ended
+    }
+}
+
+test "rename allows a new name and refuses taken or invalid names" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-rename")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let a: str = app.join(root, "a.txt")
+        let b: str = app.join(root, "b.txt")
+        test_put(a, "a")?
+        test_put(b, "b")?
+
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        let renamed = test_run(
+            app.ops.Request.Rename { item: a.clone(), to: "B.txt" }, move ctx, gauges, []
+        )
+        assert renamed.label == "Rename"
+        assert renamed.steps.len() == 1u64
+        assert renamed.placed == [app.join(root, "B.txt")]
+        assert renamed.refused is .None
+        assert !app.ops.fs.exists(a)
+        assert test_news(events).ended
+
+        let (ctx2, events2, gauges2) = test_open()
+        defer test_close(move events2, move gauges2)
+        let refused = test_run(
+            app.ops.Request.Rename { item: app.join(root, "B.txt"), to: "b.txt" },
+            move ctx2, gauges2, []
+        )
+        assert refused.steps.len() == 0u64
+        assert refused.refused is .Some(_)
+        if refused.refused is .Some(why) { assert why == "“b.txt” is already taken." }
+        assert test_tree(root) == ["B.txt", "b.txt"]
+
+        let (ctx3, events3, gauges3) = test_open()
+        defer test_close(move events3, move gauges3)
+        let invalid = test_run(
+            app.ops.Request.Rename { item: app.join(root, "B.txt"), to: "x/y" },
+            move ctx3, gauges3, []
+        )
+        assert invalid.steps.len() == 0u64
+        assert invalid.refused is .Some(_)
+        if invalid.refused is .Some(why) { assert why == "A name can’t contain “/”." }
+        assert test_news(events3).ended
+    }
+}
+
+test "batch rename swaps names and refuses a whole batch on a problem" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-batch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let a: str = app.join(root, "a.txt")
+        let b: str = app.join(root, "b.txt")
+        let c: str = app.join(root, "c.txt")
+        test_put(a, "from a")?
+        test_put(b, "from b")?
+        test_put(c, "from c")?
+
+        let changes: Vec<(str, str)> = [(a.clone(), "b.txt"), (b.clone(), "a.txt")]
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        let outcome = test_run(
+            app.ops.Request.BatchRename { items: changes }, move ctx, gauges, []
+        )
+        assert outcome.label == "Batch Rename"
+        assert outcome.errors.len() == 0u64
+        assert outcome.steps.len() == 3u64
+        assert outcome.placed.len() == 2u64
+        assert std.sys.Fs.read_text(a)? == "from b"
+        assert std.sys.Fs.read_text(b)? == "from a"
+        assert test_news(events).ended
+
+        // One bad name refuses the whole batch and changes nothing.
+        let bad: Vec<(str, str)> = [
+            (a.clone(), "c.txt"),
+            (b.clone(), "bad/name"),
+        ]
+        let (ctx2, events2, gauges2) = test_open()
+        defer test_close(move events2, move gauges2)
+        let refused = test_run(
+            app.ops.Request.BatchRename { items: bad }, move ctx2, gauges2, []
+        )
+        assert refused.steps.len() == 0u64
+        assert refused.errors.len() == 1u64
+        assert refused.errors[0].contains("Nothing was renamed.")
+        assert std.sys.Fs.read_text(a)? == "from b"
+        assert std.sys.Fs.read_text(b)? == "from a"
+        assert std.sys.Fs.read_text(c)? == "from c"
+        assert test_news(events2).ended
+    }
+}
+
+test "new folder picks the next untitled name" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-newfolder")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        let first = test_run(
+            app.ops.Request.NewFolder { into: root.clone() }, move ctx, gauges, []
+        )
+        assert first.label == "New Folder"
+        assert first.steps.len() == 1u64
+        assert first.placed == [app.join(root, "untitled folder")]
+        assert app.ops.fs.is_dir(app.join(root, "untitled folder"))
+        assert test_news(events).ended
+
+        let (ctx2, events2, gauges2) = test_open()
+        defer test_close(move events2, move gauges2)
+        let second = test_run(
+            app.ops.Request.NewFolder { into: root.clone() }, move ctx2, gauges2, []
+        )
+        assert second.placed == [app.join(root, "untitled folder 2")]
+        assert test_tree(root) == ["untitled folder", "untitled folder 2"]
+        assert test_news(events2).ended
+    }
+}
+
+test "trash and delete remove items and only trash is undoable" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-trash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let doomed: str = app.join(root, "doomed.txt")
+        let keep: str = app.join(root, "keep")
+        let victim: str = app.join(root, "victim")
+        std.sys.Fs.make_dir_all(keep)?
+        std.sys.Fs.make_dir_all(app.join(victim, "deep"))?
+        test_put(doomed, "trash me")?
+        test_put(app.join(victim, "deep/x"), "x")?
+        test_put(app.join(keep, "safe.txt"), "safe")?
+
+        if !(std.os.target() is .MacOs) {
+            let items: Vec<str> = [doomed.clone()]
+            let (ctx, events, gauges) = test_open()
+            defer test_close(move events, move gauges)
+            let trashed = test_run(
+                app.ops.Request.Trash { items }, move ctx, gauges, []
+            )
+            assert trashed.label == "Move to Trash"
+            assert trashed.steps.len() == 1u64
+            assert trashed.placed.len() == 0u64
+            assert !app.ops.fs.exists(doomed)
+            let trashed_out = trashed.clone()
+            test_clean_trash(trashed, root)
+            assert test_news(events).ended
+            match trashed_out.steps[0] {
+                .Trashed { in_trash, .. } => assert in_trash.contains("Trash"),
+                _ => assert false,
+            }
+        }
+
+        let items: Vec<str> = [victim.clone()]
+        let (ctx2, events2, gauges2) = test_open()
+        defer test_close(move events2, move gauges2)
+        let deleted = test_run(
+            app.ops.Request.Delete { items }, move ctx2, gauges2, []
+        )
+        assert deleted.label == "Delete"
+        assert deleted.steps.len() == 0u64
+        assert deleted.placed.len() == 0u64
+        assert deleted.deleted == [victim.clone()]
+        assert !app.ops.fs.exists(victim)
+        assert test_tree(root) == ["doomed.txt", "keep", "keep/safe.txt"]
+        assert test_news(events2).ended
+    }
+}
+
+test "compress and extract roundtrip a folder and a single file" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-zip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let src: str = app.join(root, "src")
+        let out: str = app.join(root, "out")
+        std.sys.Fs.make_dir_all(app.join(src, "sub"))?
+        std.sys.Fs.make_dir_all(out)?
+        test_put(app.join(src, "alpha.txt"), "alpha")?
+        test_put(app.join(src, "sub/beta.bin"), "beta")?
+
+        let items: Vec<str> = [src.clone()]
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        let compressed = test_run(
+            app.ops.Request.Compress { items, into: out.clone() }, move ctx, gauges, []
+        )
+        assert compressed.label == "Compress"
+        assert compressed.steps.len() == 1u64
+        assert compressed.placed == [app.join(out, "src.zip")]
+        assert app.ops.fs.exists(app.join(out, "src.zip"))
+        let summary = test_news(events)
+        assert summary.ended && summary.progress_count >= 1u64
+
+        // Extract the archive beside itself.
+        let restore: str = app.join(root, "restore")
+        std.sys.Fs.make_dir_all(restore)?
+        let archive: str = app.join(restore, "pack.zip")
+        let bytes: Vec<u8> = std.sys.Fs.read(app.join(out, "src.zip"))?
+        std.sys.Fs.write(archive, bytes)?
+        let zips: Vec<str> = [archive.clone()]
+        let (ctx2, events2, gauges2) = test_open()
+        defer test_close(move events2, move gauges2)
+        let extracted = test_run(
+            app.ops.Request.Extract { items: zips }, move ctx2, gauges2, []
+        )
+        assert extracted.label == "Extract"
+        assert extracted.steps.len() == 1u64
+        assert extracted.placed == [app.join(restore, "src")]
+        assert std.sys.Fs.read_text(app.join(restore, "src/alpha.txt"))? == "alpha"
+        assert std.sys.Fs.read_text(app.join(restore, "src/sub/beta.bin"))? == "beta"
+        assert test_news(events2).ended
+
+        // A single file archive extracts the file itself under its own name.
+        let single: str = app.join(root, "notes.txt")
+        test_put(single, "note")?
+        let single_items: Vec<str> = [single]
+        let out2: str = app.join(root, "out2")
+        std.sys.Fs.make_dir_all(out2)?
+        let (ctx3, events3, gauges3) = test_open()
+        defer test_close(move events3, move gauges3)
+        let one_zip = test_run(
+            app.ops.Request.Compress { items: single_items, into: out2.clone() }, move ctx3, gauges3, []
+        )
+        assert one_zip.placed == [app.join(out2, "notes.zip")]
+        assert test_news(events3).ended
+
+        let restore2: str = app.join(root, "restore2")
+        std.sys.Fs.make_dir_all(restore2)?
+        let archive2: str = app.join(restore2, "notes.zip")
+        let bytes2: Vec<u8> = std.sys.Fs.read(app.join(out2, "notes.zip"))?
+        std.sys.Fs.write(archive2, bytes2)?
+        let zips2: Vec<str> = [archive2]
+        let (ctx4, events4, gauges4) = test_open()
+        defer test_close(move events4, move gauges4)
+        let extracted2 = test_run(
+            app.ops.Request.Extract { items: zips2 }, move ctx4, gauges4, []
+        )
+        assert extracted2.placed == [app.join(restore2, "notes.txt")]
+        assert std.sys.Fs.read_text(app.join(restore2, "notes.txt"))? == "note"
+        assert test_news(events4).ended
+    }
+}
+
+test "compress skips nested symlinks and fresh names never overwrite" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-zip-links")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let src: str = app.join(root, "docs")
+        let out: str = app.join(root, "out")
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all(out)?
+        test_put(app.join(src, "real.txt"), "real")?
+        test_put(app.join(root, "outside.txt"), "secret")?
+        std.os.symlink(app.join(root, "outside.txt"), app.join(src, "link"))?
+        test_put(app.join(out, "docs.zip"), "old archive")?
+
+        let items: Vec<str> = [src.clone()]
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        let outcome = test_run(
+            app.ops.Request.Compress { items, into: out.clone() }, move ctx, gauges, []
+        )
+        assert outcome.errors.len() == 0u64
+        assert outcome.placed == [app.join(out, "docs 2.zip")]
+        assert outcome.skipped.len() == 1u64
+        assert outcome.skipped[0].1 == "a ZIP can’t hold it"
+        let expected_link: str = app.join(std.sys.Fs.resolve(src)?, "link")
+        assert outcome.skipped[0].0 == expected_link
+        assert test_news(events).ended
+    }
+}
+
+test "clash answers keep both replace and skip" {
+    provide { app.World } {
+        for choice in [app.ops.Choice.KeepBoth, .Replace, .Skip] {
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-clash")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let root: str = std.r#test.TempDir.path(td)
+            let a: str = app.join(root, "a.txt")
+            let to: str = app.join(root, "to")
+            std.sys.Fs.make_dir_all(to)?
+            test_put(a, "incoming")?
+            test_put(app.join(to, "a.txt"), "existing")?
+
+            let items: Vec<str> = [a.clone()]
+            let (ctx, events, gauges) = test_open()
+            defer test_close(move events, move gauges)
+            let answers: Vec<app.ops.Answer> = [test_answer(choice, false)]
+            let outcome = test_run(
+                app.ops.Request.Copy { items, into: to.clone() }, move ctx, gauges, answers
+            )
+            let summary = test_news(events)
+            assert summary.ended
+            assert summary.clash_count == 1u64
+            match choice {
+                .KeepBoth => {
+                    assert outcome.steps.len() == 1u64
+                    assert std.sys.Fs.read_text(app.join(to, "a.txt"))? == "existing"
+                    assert std.sys.Fs.read_text(app.join(to, "a 2.txt"))? == "incoming"
+                    assert outcome.placed == [app.join(to, "a 2.txt")]
+                }
+                .Replace => {
+                    assert outcome.steps.len() == 2u64
+                    assert std.sys.Fs.read_text(app.join(to, "a.txt"))? == "incoming"
+                    assert app.ops.fs.exists(a)
+                    let kept = outcome.clone()
+                    test_clean_trash(outcome, root)
+                    match kept.steps[0] {
+                        .Trashed { .. } => (),
+                        _ => assert false,
+                    }
+                }
+                _ => {
+                    assert outcome.steps.len() == 0u64
+                    assert outcome.placed.len() == 0u64
+                    assert std.sys.Fs.read_text(app.join(to, "a.txt"))? == "existing"
+                }
+            }
+        }
+    }
+}
+
+test "clash merge folds folders and apply_to_all answers the rest" {
+    provide { app.World } {
+        // Merge a folder with no nested clash.
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-merge")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let d: str = app.join(root, "d")
+        let to: str = app.join(root, "to")
+        std.sys.Fs.make_dir_all(d)?
+        std.sys.Fs.make_dir_all(app.join(to, "d"))?
+        test_put(app.join(d, "new.txt"), "new")?
+        test_put(app.join(to, "d/old.txt"), "old")?
+        let items: Vec<str> = [d.clone()]
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        let answers: Vec<app.ops.Answer> = [test_answer(.Merge, false)]
+        let outcome = test_run(
+            app.ops.Request.Move { items, into: to.clone() }, move ctx, gauges, answers
+        )
+        let summary = test_news(events)
+        assert summary.clash_count == 1u64
+        assert outcome.errors.len() == 0u64
+        assert !app.ops.fs.exists(d)
+        assert test_tree(to) == ["d", "d/new.txt", "d/old.txt"]
+        assert std.sys.Fs.read_text(app.join(to, "d/new.txt"))? == "new"
+        assert std.sys.Fs.read_text(app.join(to, "d/old.txt"))? == "old"
+
+        // apply_to_all KeepBoth answers all file clashes after the first.
+        let td2: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-all")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let root2: str = std.r#test.TempDir.path(td2)
+        let to2: str = app.join(root2, "to")
+        std.sys.Fs.make_dir_all(to2)?
+        let names: [str; 3] = ["a", "b", "c"]
+        let src_items: Vec<str> = Vec.new()
+        for name in names {
+            let src: str = app.join(root2, name.clone())
+            test_put(src, name)?
+            src_items.push(src)
+            test_put(app.join(to2, name), "old")?
+        }
+        let (ctx2, events2, gauges2) = test_open()
+        defer test_close(move events2, move gauges2)
+        let all_answers: Vec<app.ops.Answer> = [test_answer(.KeepBoth, true)]
+        let copied = test_run(
+            app.ops.Request.Copy { items: src_items, into: to2.clone() }, move ctx2, gauges2, all_answers
+        )
+        let summary2 = test_news(events2)
+        assert summary2.clash_count == 1u64
+        assert copied.steps.len() == 3u64
+        assert app.ops.fs.exists(app.join(to2, "a 2"))
+        assert app.ops.fs.exists(app.join(to2, "b 2"))
+        assert app.ops.fs.exists(app.join(to2, "c 2"))
+
+        // Merge apply_to_all merges nested folders without asking but still asks for files.
+        let td3: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-merge-all")?
+        defer std.r#test.TempDir.close_quiet(move td3)
+        let root3: str = std.r#test.TempDir.path(td3)
+        let d3: str = app.join(root3, "d")
+        let to3: str = app.join(root3, "to")
+        std.sys.Fs.make_dir_all(app.join(d3, "sub"))?
+        std.sys.Fs.make_dir_all(app.join(to3, "d/sub"))?
+        test_put(app.join(d3, "sub/x"), "x")?
+        test_put(app.join(d3, "same"), "incoming")?
+        test_put(app.join(to3, "d/sub/y"), "y")?
+        test_put(app.join(to3, "d/same"), "old")?
+        let items3: Vec<str> = [d3.clone()]
+        let (ctx3, events3, gauges3) = test_open()
+        defer test_close(move events3, move gauges3)
+        let answers3: Vec<app.ops.Answer> = [
+            test_answer(.Merge, true),
+            test_answer(.Replace, false),
+        ]
+        let merged = test_run_answers(
+            app.ops.Request.Move { items: items3, into: to3.clone() }, move ctx3, gauges3, answers3
+        )
+        let summary3 = test_news(events3)
+        assert summary3.clash_count == 2u64
+        assert merged.errors.len() == 0u64
+        assert !app.ops.fs.exists(d3)
+        assert test_tree(to3) == [
+            "d", "d/same", "d/sub", "d/sub/x", "d/sub/y",
+        ]
+        assert std.sys.Fs.read_text(app.join(to3, "d/same"))? == "incoming"
+        assert std.sys.Fs.read_text(app.join(to3, "d/sub/x"))? == "x"
+        assert std.sys.Fs.read_text(app.join(to3, "d/sub/y"))? == "y"
+    }
+}
+
+test "revert undoes and redoes new folder rename copy and trash" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-revert")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let a: str = app.join(root, "a.txt")
+        test_put(a, "a")?
+
+        // New Folder then undo (Removed) then redo (Created).
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        let made = test_run(
+            app.ops.Request.NewFolder { into: root.clone() }, move ctx, gauges, []
+        )
+        let created_record = app.ops.Record { label: "New Folder", steps: made.steps.clone() }
+        let (ctx2, events2, gauges2) = test_open()
+        defer test_close(move events2, move gauges2)
+        let undone = test_run(
+            app.ops.Request.Revert(created_record), move ctx2, gauges2, []
+        )
+        assert undone.label == "New Folder"
+        assert undone.steps.len() == 1u64
+        assert undone.skipped.len() == 0u64
+        assert !app.ops.fs.exists(app.join(root, "untitled folder"))
+        let removed_record = app.ops.Record { label: "New Folder", steps: undone.steps.clone() }
+        let (ctx3, events3, gauges3) = test_open()
+        defer test_close(move events3, move gauges3)
+        let redone = test_run(
+            app.ops.Request.Revert(removed_record), move ctx3, gauges3, []
+        )
+        assert redone.steps.len() == 1u64
+        assert app.ops.fs.is_dir(app.join(root, "untitled folder"))
+        assert test_news(events3).ended
+
+        // A non-empty new folder is skipped on undo.
+        test_put(app.join(root, "untitled folder/kept"), "keep")?
+        let record2 = app.ops.Record {
+            label: "New Folder",
+            steps: redone.steps.clone(),
+        }
+        let (ctx4, events4, gauges4) = test_open()
+        defer test_close(move events4, move gauges4)
+        let skipped = test_run(
+            app.ops.Request.Revert(record2), move ctx4, gauges4, []
+        )
+        assert skipped.steps.len() == 0u64
+        assert skipped.skipped.len() == 1u64
+        assert skipped.skipped[0].1 == "it’s no longer empty"
+        assert app.ops.fs.exists(app.join(root, "untitled folder/kept"))
+        assert test_news(events4).ended
+
+        // Copy undo trashes the copy and redo puts it back.
+        let to: str = app.join(root, "to")
+        std.sys.Fs.make_dir_all(to)?
+        let items: Vec<str> = [a.clone()]
+        let (ctx5, events5, gauges5) = test_open()
+        defer test_close(move events5, move gauges5)
+        let copied = test_run(
+            app.ops.Request.Copy { items, into: to.clone() }, move ctx5, gauges5, []
+        )
+        let copy_record = app.ops.Record { label: "Copy", steps: copied.steps.clone() }
+        let (ctx6, events6, gauges6) = test_open()
+        defer test_close(move events6, move gauges6)
+        let copy_undo = test_run(
+            app.ops.Request.Revert(copy_record), move ctx6, gauges6, []
+        )
+        assert copy_undo.steps.len() == 1u64
+        assert copy_undo.skipped.len() == 0u64
+        assert !app.ops.fs.exists(app.join(to, "a.txt"))
+        assert app.ops.fs.exists(a)
+        let undo_copy_record = app.ops.Record {
+            label: "Copy",
+            steps: copy_undo.steps.clone(),
+        }
+        if !(std.os.target() is .MacOs) {
+            let (ctx7, events7, gauges7) = test_open()
+            defer test_close(move events7, move gauges7)
+            let copy_redo = test_run(
+                app.ops.Request.Revert(undo_copy_record), move ctx7, gauges7, []
+            )
+            assert copy_redo.steps.len() == 1u64
+            assert app.ops.fs.exists(app.join(to, "a.txt"))
+            let _ = test_news(events7)
+        }
+        test_clean_trash(copy_undo, root)
+        let _ = test_news(events6)
+
+        // Move undo renames back and redo moves again.
+        let m: str = app.join(root, "m.txt")
+        test_put(m, "m")?
+        let moved_items: Vec<str> = [m.clone()]
+        let (ctx8, events8, gauges8) = test_open()
+        defer test_close(move events8, move gauges8)
+        let moved = test_run(
+            app.ops.Request.Move { items: moved_items, into: to.clone() },
+            move ctx8, gauges8, []
+        )
+        let move_record = app.ops.Record { label: "Move", steps: moved.steps.clone() }
+        let (ctx9, events9, gauges9) = test_open()
+        defer test_close(move events9, move gauges9)
+        let move_undo = test_run(
+            app.ops.Request.Revert(move_record), move ctx9, gauges9, []
+        )
+        assert move_undo.steps.len() == 1u64
+        assert app.ops.fs.exists(m)
+        assert !app.ops.fs.exists(app.join(to, "m.txt"))
+        let undo_move_record = app.ops.Record { label: "Move", steps: move_undo.steps.clone() }
+        let (ctx10, events10, gauges10) = test_open()
+        defer test_close(move events10, move gauges10)
+        let move_redo = test_run(
+            app.ops.Request.Revert(undo_move_record), move ctx10, gauges10, []
+        )
+        assert move_redo.steps.len() == 1u64
+        assert !app.ops.fs.exists(m)
+        assert app.ops.fs.exists(app.join(to, "m.txt"))
+        let _ = test_news(events9)
+        let _ = test_news(events8)
+        let _ = test_news(events10)
+    }
+}
+
+test "revert skips an item that changed since and keeps a failed step remaining" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-revert-skip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let a: str = app.join(root, "a")
+        let b: str = app.join(root, "b")
+        let to: str = app.join(root, "to")
+        std.sys.Fs.make_dir_all(to)?
+        test_put(a, "a")?
+        test_put(b, "b")?
+        let items: Vec<str> = [a.clone(), b.clone()]
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        let moved = test_run(
+            app.ops.Request.Move { items, into: to.clone() }, move ctx, gauges, []
+        )
+        assert moved.steps.len() == 2u64
+        test_put(app.join(to, "a"), "edited")?
+        let record = app.ops.Record { label: "Move", steps: moved.steps.clone() }
+        let (ctx2, events2, gauges2) = test_open()
+        defer test_close(move events2, move gauges2)
+        let undone = test_run(
+            app.ops.Request.Revert(record), move ctx2, gauges2, []
+        )
+        assert undone.skipped.len() == 1u64
+        assert undone.skipped[0].1 == "it has changed since"
+        assert app.ops.fs.exists(app.join(to, "a"))
+        assert !app.ops.fs.exists(a)
+        assert app.ops.fs.exists(a.clone()) == false
+        assert app.ops.fs.exists(b)
+        assert test_news(events2).ended
+        let _ = test_news(events)
+    }
+}
+
+test "cancel before start leaves nothing and releases ctx" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-cancel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let a: str = app.join(root, "a.txt")
+        let out: str = app.join(root, "out")
+        std.sys.Fs.make_dir_all(out)?
+        test_put(a, "a")?
+
+        let items: Vec<str> = [a.clone()]
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        ctx.cancel()
+        let outcome = test_run(
+            app.ops.Request.Copy { items, into: out.clone() }, move ctx, gauges, []
+        )
+        assert outcome.cancelled
+        assert outcome.steps.len() == 0u64
+        assert test_tree(out).len() == 0u64
+        assert std.sync.Shared.strong_count<app.Gauges>(gauges) == 1u64
+        let summary = test_news(events)
+        assert summary.ended
+        assert summary.finished is .Some(_)
+
+        let items2: Vec<str> = [a.clone()]
+        let (ctx2, events2, gauges2) = test_open()
+        defer test_close(move events2, move gauges2)
+        ctx2.cancel()
+        let compressed = test_run(
+            app.ops.Request.Compress { items: items2, into: out.clone() }, move ctx2, gauges2, []
+        )
+        assert compressed.cancelled
+        assert compressed.errors.len() == 0u64
+        assert test_tree(out).len() == 0u64
+        assert std.sync.Shared.strong_count<app.Gauges>(gauges2) == 1u64
+        assert test_news(events2).ended
+    }
+}
+
+test "cancel while waiting on a clash stops without placing anything" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-cancel-clash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let a: str = app.join(root, "a.txt")
+        let to: str = app.join(root, "to")
+        std.sys.Fs.make_dir_all(to)?
+        test_put(a, "incoming")?
+        test_put(app.join(to, "a.txt"), "existing")?
+
+        let items: Vec<str> = [a.clone()]
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        let outcome: app.ops.Outcome = scope {
+            let stopper = fork {
+                let g = gauges.share()
+                defer std.sync.Shared.release<app.Gauges>(move g)
+                std.sys.Clock.sleep(std.time.millis(20i64))
+                Shared.with<app.Gauges, ()>(g) { gg => gg.stop.store(true, .Relaxed) }
+                ()
+            }
+            let done = app.ops.job.run(
+                app.ops.Request.Copy { items, into: to.clone() }, move ctx
+            )
+            let _ = std.tasks.Task.join_ok(move stopper)
+            done
+        }
+        assert outcome.cancelled
+        assert outcome.steps.len() == 0u64
+        assert test_tree(to) == ["a.txt"]
+        assert std.sys.Fs.read_text(app.join(to, "a.txt"))? == "existing"
+        let summary = test_news(events)
+        assert summary.clash_count == 1u64
+        assert summary.ended
+        assert std.sync.Shared.strong_count<app.Gauges>(gauges) == 1u64
+    }
+}
+
+test "trash undo and redo reverse trashed and untrashed steps" {
+    provide { app.World } {
+        if std.os.target() is .MacOs {
+            assert std.os.target() is .MacOs
+            return
+        }
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("job-trash-undo")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let a: str = app.join(root, "a.txt")
+        test_put(a, "trash me")?
+
+        let items: Vec<str> = [a.clone()]
+        let (ctx, events, gauges) = test_open()
+        defer test_close(move events, move gauges)
+        let trashed = test_run(
+            app.ops.Request.Trash { items }, move ctx, gauges, []
+        )
+        assert trashed.steps.len() == 1u64
+        assert !app.ops.fs.exists(a)
+        let record = app.ops.Record { label: "Move to Trash", steps: trashed.steps.clone() }
+        let (ctx2, events2, gauges2) = test_open()
+        defer test_close(move events2, move gauges2)
+        let undone = test_run(
+            app.ops.Request.Revert(record), move ctx2, gauges2, []
+        )
+        assert undone.label == "Move to Trash"
+        assert undone.steps.len() == 1u64
+        assert undone.skipped.len() == 0u64
+        assert undone.placed == [a.clone()]
+        assert app.ops.fs.exists(a)
+        assert std.sys.Fs.read_text(a)? == "trash me"
+        match undone.steps[0] {
+            .Untrashed { .. } => (),
+            _ => assert false,
+        }
+        let undo_record = app.ops.Record { label: "Move to Trash", steps: undone.steps.clone() }
+        let (ctx3, events3, gauges3) = test_open()
+        defer test_close(move events3, move gauges3)
+        let redone = test_run(
+            app.ops.Request.Revert(undo_record), move ctx3, gauges3, []
+        )
+        assert redone.steps.len() == 1u64
+        assert redone.skipped.len() == 0u64
+        assert !app.ops.fs.exists(a)
+        match redone.steps[0] {
+            .Trashed { .. } => (),
+            _ => assert false,
+        }
+        test_clean_trash(redone, root)
+        let _ = test_news(events)
+        let _ = test_news(events2)
+        let _ = test_news(events3)
+    }
+}

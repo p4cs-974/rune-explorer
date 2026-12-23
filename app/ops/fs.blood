@@ -6,7 +6,7 @@
 namespace app.ops.fs
 
 /// Calls that exist on only one system, plus the small C shims the systems need.
-extern service FsNative {
+shareable extern service FsNative {
     @target(os: "linux")
     fn renameat2(
         olddirfd: i32,
