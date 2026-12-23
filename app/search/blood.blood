@@ -1,0 +1,1052 @@
+/// The Blood backend: runs `bfd` (names) or `bgrep` (contents) and turns their output into the
+/// same results as the built-in one.
+namespace app.search.blood
+
+/// `<sys/stat.h>`: a hidden item on macOS.
+priv const UF_HIDDEN: u32 = 0x8000u32
+/// `<sys/stat.h>`: an iCloud item whose contents aren't on this Mac.
+priv const SF_DATALESS: u32 = 0x4000_0000u32
+/// How often results are handed to the UI.
+priv const EVERY_NS: u64 = 16_000_000u64
+/// How long one read waits before checking cancellation.
+priv const READ_SLICE_NS: u64 = 16_000_000u64
+
+/// Streams `query`'s results and returns what was left out, or why the tool failed before any
+/// result was sent. Never leaves a process behind: a cancel kills it.
+pub fn run(query: app.search.Query, tools: app.blood_tools.Tools, ctx: app.Ctx)
+    -> app.search.Summary needs { app.World } fails { app.Fault } {
+    // Reading an iCloud item that isn't here fails instead of downloading it. A process keeps
+    // that policy over exec.
+    if std.os.target() is .MacOs {
+        let _ = app.native.Native.setiopolicy_np(3, 0, 1)
+    }
+    let names: bool = query.what is .Names
+    let delim: u8 = if names { 0u8 } else { '\n' }
+    let child: std.sys.IoChild = spawn(query, tools)?
+    let folders: Folders = Folders {
+        root: query.root.clone(),
+        what: query.what,
+        include_hidden: query.hidden,
+        hidden_cache: Map.new<str, bool>(),
+    }
+    let pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 * 1024u64)
+    let batch: Vec<app.reader.Entry> = Vec.new()
+    let sent_count: u64 = 0
+    let sent_any: bool = false
+    let last_sent_ns: Option<u64> = .None
+    let capped: bool = false
+    let garbled: bool = false
+    let force_abort: bool = false
+    let exited_eof: bool = false
+    let stopped_cancel: bool = false
+
+    while true {
+        if ctx.cancelled() {
+            stopped_cancel = true
+            force_abort = true
+            break
+        }
+        let read_result: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stdout_within(mut child, mut pending, READ_SLICE_NS)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move read_result {
+            .Ok(n) => {
+                if n == 0u64 {
+                    exited_eof = true
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.TimedOut) {
+                    garbled = true
+                    force_abort = true
+                    break
+                }
+            },
+        }
+
+        loop {
+            let plen: u64 = pending.len()
+            let view: [u8] = pending.view_of()
+            let found: u64 = std.bytes.find_byte(view, 0u64, plen, delim)
+            if found >= plen { break }
+            if names {
+                let path: str = std.text.from_utf8_lossy(view[0u64..found])
+                pending.consume(found + 1u64)
+                if folders.entry(path, .None) is .Some(entry) {
+                    batch.push(entry)
+                    if maybe_send(ctx, mut batch, mut sent_count, mut sent_any, mut last_sent_ns) {
+                        capped = true
+                        force_abort = true
+                        break
+                    }
+                }
+            } else {
+                let parsed: MatchParse = parse_match(view[0u64..found])
+                pending.consume(found + 1u64)
+                match parsed {
+                    .Garbled => {
+                        garbled = true
+                        force_abort = true
+                        break
+                    },
+                    .Ignore => (),
+                    .Match { path, found: line } => {
+                        if folders.entry(path, .Some(line)) is .Some(entry) {
+                            batch.push(entry)
+                            if maybe_send(ctx, mut batch, mut sent_count, mut sent_any, mut last_sent_ns) {
+                                capped = true
+                                force_abort = true
+                                break
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        if capped || garbled || force_abort { break }
+        if exited_eof { break }
+        if ctx.cancelled() {
+            stopped_cancel = true
+            force_abort = true
+            break
+        }
+        if batch.len() > 0 && due_to_send(last_sent_ns) {
+            send_batch(ctx, mut batch, mut sent_count, mut sent_any, mut last_sent_ns)
+        }
+    }
+
+    if exited_eof && pending.len() > 0 {
+        // The tool stopped in the middle of a record.
+        garbled = true
+    }
+    if !stopped_cancel && !capped && batch.len() > 0 {
+        // On a cap the last batch already carried the cap; on a cancel the UI is done with it.
+        let remaining: u64 = app.search.MAX_RESULTS - sent_count
+        if batch.len() >= remaining {
+            // Keep exactly MAX_RESULTS results across all batches.
+            let limited: Vec<app.reader.Entry> = Vec.with_capacity(remaining)
+            for i in 0..remaining {
+                limited.push(batch[i].clone())
+            }
+            batch = limited
+            capped = true
+        }
+        send_batch(ctx, mut batch, mut sent_count, mut sent_any, mut last_sent_ns)
+    }
+
+    let stderr_text: str = ""
+    let exit_code: i32 = -1
+    if exited_eof && !force_abort && !stopped_cancel && !ctx.cancelled() {
+        let closed: Result<std.sys.Output, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.close(move child)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move closed {
+            .Ok(out) => {
+                stderr_text = out.stderr
+                exit_code = match out.status {
+                    std.sys.Exit.Code { code } => code.to_i32(),
+                    _ => -1,
+                }
+            },
+            .Err(_) => (),
+        }
+    } else {
+        std.sys.IoChild.abort(move child)
+    }
+    let (unreadable, not_downloaded): (u64, u64) = left_out(stderr_text, folders.root)
+    let finished: bool = if names {
+        exit_code == 0
+    } else {
+        // 1: nothing found. 2: something couldn't be read, or a real failure.
+        exit_code == 0 || exit_code == 1 || (exit_code == 2 && unreadable + not_downloaded > 0)
+    }
+    let cancelled_now: bool = ctx.cancelled() || stopped_cancel
+    let stopped_early: bool = !capped && !cancelled_now && (!finished || garbled)
+    if stopped_early && !sent_any {
+        fail app.Fault.other("The Blood Tools search failed.")
+    }
+    app.search.Summary {
+        unreadable,
+        not_downloaded,
+        capped,
+        stopped_early,
+        blood_failed: .None,
+    }
+}
+
+priv fn due_to_send(last_sent_ns: Option<u64>) -> bool needs { app.World } {
+    match last_sent_ns {
+        .None => true,
+        .Some(at) => std.sys.Clock.now() - at >= EVERY_NS,
+    }
+}
+
+/// Adds the pushed entry to the batch and sends it when its time has come or the cap is reached.
+/// Returns whether the cap was reached.
+priv fn maybe_send(ctx: app.Ctx, mut batch: Vec<app.reader.Entry>, mut sent_count: u64,
+    mut sent_any: bool, mut last_sent_ns: Option<u64>) -> bool needs { app.World } {
+    let hit_cap: bool = sent_count + batch.len() >= app.search.MAX_RESULTS
+    if hit_cap || due_to_send(last_sent_ns) {
+        send_batch(ctx, mut batch, mut sent_count, mut sent_any, mut last_sent_ns)
+    }
+    hit_cap
+}
+
+priv fn send_batch(ctx: app.Ctx, mut batch: Vec<app.reader.Entry>, mut sent_count: u64,
+    mut sent_any: bool, mut last_sent_ns: Option<u64>) needs { app.World } {
+    if batch.len() == 0 { return }
+    let out: Vec<app.reader.Entry> = std.mem.replace<Vec<app.reader.Entry>>(mut batch, Vec.new())
+    sent_count += out.len()
+    sent_any = true
+    last_sent_ns = .Some(std.sys.Clock.now())
+    ctx.send(.Read(.Entries(move out)))
+}
+
+priv fn spawn(query: app.search.Query, tools: app.blood_tools.Tools) -> std.sys.IoChild
+    needs { app.World } fails { app.Fault } {
+    let program: str = if query.what is .Names { tools.bfd } else { tools.bgrep }
+    let cmd: std.sys.Command = std.sys.command(program)
+    for arg in arguments(query) {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.cwd = query.root.clone()
+    let empty_env: Vec<str> = Vec.new()
+    cmd.env = Option.Some { value: empty_env }
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        _ => fail app.Fault.other("The Blood Tools couldn't start."),
+    }
+}
+
+priv fn root_skips() -> [str; 4] {
+    if std.os.target() is .MacOs {
+        ["System/Volumes/Data", ".vol", "dev", "net"]
+    } else {
+        ["proc", "sys", "dev", "run"]
+    }
+}
+
+priv fn arguments(query: app.search.Query) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    let raw_pattern: str = pattern(query.text)
+    let pattern_text: str = raw_pattern.replace("\u{0}", "\\x00")
+    let skipped: [str; 4] = root_skips()
+    let at_root: bool = query.root == "/"
+    if query.what is .Names {
+        for arg in ["-I", "-i", "-c", "never", "-0", "--show-errors"] {
+            args.push(arg.clone())
+        }
+        if query.hidden { args.push("-H") }
+        if at_root {
+            for path in skipped {
+                args.push("-E")
+                args.push("/${path}")
+            }
+        }
+        // bfd refuses a pattern with a path separator, and no name has one.
+        let slash_pattern: str = pattern_text.replace("/", "\\x2f")
+        args.push("--")
+        args.push(slash_pattern)
+        args.push(".")
+    } else {
+        for arg in ["--no-config", "--no-ignore", "-i", "--json", "-m", "1"] {
+            args.push(arg.clone())
+        }
+        if query.hidden { args.push("--hidden") }
+        if at_root {
+            for path in skipped {
+                args.push("--glob")
+                args.push("!/${path}")
+            }
+        }
+        args.push("--")
+        args.push(pattern_text)
+        args.push(".")
+    }
+    args
+}
+
+/// `text` as a regular expression matching it literally, for an engine that folds case itself.
+/// Each other letter becomes every spelling of it: either case, composed or decomposed. A disk
+/// may hold `é` both ways, and typing gives only one.
+priv fn pattern(text: str) -> str {
+    let normalized: str = app.text.nfc(text)
+    let out: str = std.text.with_capacity(normalized.len() + 8u64)
+    for c: u32 in normalized.chars() {
+        if c < 128u32 {
+            let b: u8 = c.to_u8()
+            if is_regex_meta(b) { std.text.push_byte(mut out, '\\') }
+            std.text.push_byte(mut out, b)
+            continue
+        }
+        let spellings: Vec<str> = Vec.new<str>()
+        let base: str = std.text.from_scalar(c)
+        let lower: str = std.text.lower(base)
+        let upper: str = std.text.upper(base)
+        for variant in [base, lower, upper] {
+            let composed: str = app.text.nfc(variant)
+            let decomposed: str = app.text.nfd(variant)
+            for spelling in [composed, decomposed] {
+                if !spellings.contains(spelling) {
+                    spellings.push(spelling.clone())
+                }
+            }
+        }
+        out.push("(?:")
+        let i: u64 = 0
+        for spelling in spellings {
+            if i > 0 { out.push("|") }
+            push_escaped(mut out, spelling)
+            i += 1
+        }
+        out.push(")")
+    }
+    out
+}
+
+priv fn push_escaped(mut out: str, text: str) {
+    for c: u32 in text.chars() {
+        if c < 128u32 {
+            let b: u8 = c.to_u8()
+            if is_regex_meta(b) { std.text.push_byte(mut out, '\\') }
+            std.text.push_byte(mut out, b)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+}
+
+priv fn is_regex_meta(b: u8) -> bool {
+    b == '^' || b == '$' || b == '.' || b == '*' || b == '+' || b == '?' || b == '('
+        || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '|' || b == '\\'
+}
+
+/// The rule the tools don't know: the hidden flag (and, on Linux, a leading dot).
+priv enum MatchParse {
+    Ignore
+    Garbled
+    Match { path: str, found: app.reader.Found }
+}
+
+priv enum MatchData {
+    Other
+    Match { path: str, found: app.reader.Found }
+}
+
+/// A line of `bgrep --json`: a match, or the other kinds it prints.
+priv fn parse_match(record: [u8]) -> MatchParse {
+    let outcome: Option<MatchData> = try {
+        .Some(decode_match(record)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match move outcome {
+        .None => .Garbled,
+        .Some(.Other) => .Ignore,
+        .Some(.Match { path, found }) => .Match { path, found },
+    }
+}
+
+priv fn decode_match(record: [u8]) -> MatchData fails { std.json.Bad, std.Malformed } {
+    let _text: str = std.text.from_utf8_slice(record)?
+    let root: std.json.Cursor = std.json.Cursor.new(record)
+    let kind: str = root.field("type")?.as_str()?
+    if kind != "match" { return .Other }
+    let data: std.json.Cursor = root.field("data")?
+    let path_node: std.json.Cursor = data.field("path")?
+    let path: str = match text_of_cursor(path_node)? {
+        .Some(value) => value,
+        .None => fail bad_field("path"),
+    }
+    let line_number: u64 = data.field("line_number")?.as_u64()?
+    let lines_node: std.json.Cursor = data.field("lines")?
+    let text: str = match text_of_cursor(lines_node)? {
+        .Some(value) => value,
+        .None => fail bad_field("lines"),
+    }
+    .Match { path, found: app.reader.Found { line: line_number, text: shown(text) } }
+}
+
+priv fn bad_field(name: str) -> std.json.Bad {
+    std.json.Bad { at: 0u64, field: .Some(name.clone()), expected: "text", found: .Missing }
+}
+
+/// `{"text": ...}`, or `{"bytes": <base64>}` for what isn't UTF-8.
+priv fn text_of_cursor(node: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match node.get_field("text")? {
+        .Some(text_node) => .Some(text_node.as_str()?),
+        .None => match node.get_field("bytes")? {
+            .Some(bytes_node) => {
+                let encoded: str = bytes_node.as_str()?
+                let decoded: Result<Vec<u8>, std.Malformed> = try {
+                    .Ok(std.enc.base64_decode_vec_with(encoded, .Standard, .Lenient)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match move decoded {
+                    .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes.view_of())),
+                    .Err(_) => .None,
+                }
+            },
+            .None => .None,
+        },
+    }
+}
+
+/// `line` as a row shows it: without a byte order mark, trimmed, and cut to a length no row
+/// exceeds.
+priv fn shown(line: str) -> str {
+    let body: str = line.clone()
+    while body.starts_with("\u{FEFF}") {
+        body = body[3..].clone()
+    }
+    let trimmed: str = body.trim()
+    let out: str = std.text.with_capacity(trimmed.len())
+    let count: u64 = 0
+    for c: u32 in trimmed.chars() {
+        if count >= 300u64 { break }
+        std.text.push_scalar(mut out, c)
+        count += 1
+    }
+    out
+}
+
+/// The rule the tools don't know: hidden items and folders, flagged or dot-named.
+priv struct Folders {
+    priv root: str
+    priv what: app.search.What
+    priv include_hidden: bool
+    priv hidden_cache: Map<str, bool>
+}
+
+priv fn Folders.entry(mut folders: Folders, path: str, found: Option<app.reader.Found>)
+    -> Option<app.reader.Entry> needs { app.World } {
+    let name: str = path.clone()
+    if name.starts_with("./") {
+        name = name[2..].clone()
+    }
+    while name.ends_with("/") && name.len > 0 {
+        name = name[0..name.len() - 1u64].clone()
+    }
+    if name.len == 0 || name == "." { return .None }
+    let full: str = std.path.join(folders.root, name)
+    let cst: std.sys.CStat = try {
+        std.os.lstat(full.clone())?
+    } catch {
+        std.os.Errno { .. } => return .None,
+    }
+    let st: std.sys.Stat = std.sys.stat_meta(cst)
+    let leaf: str = leaf_of(name)
+    let hidden_item: bool = leaf.starts_with(".") || flagged_hidden(cst)
+    if folders.what is .Contents && !(st.kind is std.sys.FileKind.File) { return .None }
+    if !folders.include_hidden {
+        if hidden_item { return .None }
+        if parent_of(name) is .Some(parent) && folders.hidden(parent) { return .None }
+    }
+    let kind: app.reader.Kind = kind_of(full, st.kind)
+    let size: u64 = if kind is .Dir { 0u64 } else { st.len }
+    .Some(app.reader.Entry {
+        name: name.clone(),
+        kind,
+        ty: app.file_types.classify(leaf, kind),
+        size,
+        modified: std.i64.div_floor(st.modified.ns, 1_000_000_000i64),
+        hidden: hidden_item,
+        found: found.clone(),
+    })
+}
+
+/// Whether a folder, or one above it, is hidden.
+priv fn Folders.hidden(mut folders: Folders, folder: str) -> bool needs { app.World } {
+    match folders.hidden_cache.lookup(folder) {
+        .Some(value) => return value,
+        .None => (),
+    }
+    let hidden: bool = match parent_of(folder) {
+        .Some(parent) => folders.hidden(parent),
+        .None => false,
+    }
+    if !hidden && has_dot_component(folder) { hidden = true }
+    if !hidden {
+        let full: str = std.path.join(folders.root, folder)
+        hidden = try {
+            let cst: std.sys.CStat = std.os.lstat(full)?
+            flagged_hidden(cst)
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+    folders.hidden_cache.insert(folder.clone(), hidden)
+    hidden
+}
+
+priv fn kind_of(path: str, kind: std.sys.FileKind) -> app.reader.Kind needs { app.World } {
+    match kind {
+        std.sys.FileKind.Dir => .Dir,
+        std.sys.FileKind.File => .File,
+        std.sys.FileKind.Symlink => {
+            let target_kind: std.sys.FileKind = try {
+                let target: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+                target.kind
+            } catch {
+                std.sys.IoError { .. } => return .Symlink,
+            }
+            if target_kind is std.sys.FileKind.Dir { .SymlinkDir } else { .Symlink }
+        },
+        _ => .Other,
+    }
+}
+
+priv fn flagged_hidden(cst: std.sys.CStat) -> bool {
+    if std.os.target() is .MacOs {
+        (std.sys.stat_flags(cst) & UF_HIDDEN) != 0u32
+    } else {
+        false
+    }
+}
+
+priv fn flagged_dataless(cst: std.sys.CStat) -> bool {
+    if std.os.target() is .MacOs {
+        (std.sys.stat_flags(cst) & SF_DATALESS) != 0u32
+    } else {
+        false
+    }
+}
+
+priv fn has_dot_component(name: str) -> bool {
+    let n: u64 = name.len
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || name.byte(i) == '/' {
+            if i > start && name.byte(start) == '.' { return true }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn leaf_of(name: str) -> str {
+    let n: u64 = name.len
+    let i: u64 = n
+    while i > 0 && name.byte(i - 1u64) != '/' { i -= 1u64 }
+    name[i..n].clone()
+}
+
+priv fn parent_of(name: str) -> Option<str> {
+    let n: u64 = name.len
+    let i: u64 = n
+    while i > 0 && name.byte(i - 1u64) != '/' { i -= 1u64 }
+    if i == 0 { return .None }
+    .Some(name[0..i - 1u64].clone())
+}
+
+/// Counts what the tool says it couldn't read, and what of that iCloud hasn't downloaded:
+/// `bfd: ./a could not be read`, `bgrep: ./a: Permission denied`.
+priv fn left_out(stderr: str, root: str) -> (u64, u64) needs { app.World } {
+    let unreadable: u64 = 0
+    let not_downloaded: u64 = 0
+    for line in stderr.lines() {
+        let text: str = line.trim_end()
+        let path: Option<str> = match parse_stderr_path(text) {
+            .Some(value) => .Some(value),
+            .None => continue,
+        }
+        let found_path: str = match path {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let full: str = std.path.join(root, found_path)
+        let dataless: bool = try {
+            let cst: std.sys.CStat = std.os.lstat(full)?
+            flagged_dataless(cst)
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        // What reading one gives, with the policy `spawn` sets (read(2), EDEADLK).
+        if text.ends_with("Resource deadlock avoided") || dataless {
+            not_downloaded += 1u64
+        } else {
+            unreadable += 1u64
+        }
+    }
+    (unreadable, not_downloaded)
+}
+
+priv fn parse_stderr_path(text: str) -> Option<str> {
+    let pair: (str, str) = match split_first(text, ": ") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if pair.0 == "bfd" {
+        let suffix: str = " could not be read"
+        if pair.1.ends_with(suffix) {
+            return .Some(pair.1[0..pair.1.len() - suffix.len()].clone())
+        }
+        return .None
+    }
+    if pair.0 == "bgrep" {
+        return match rsplit_once(pair.1, ": ") {
+            .Some(split) => .Some(split.0),
+            .None => .None,
+        }
+    }
+    .None
+}
+
+priv fn split_first(text: str, sep: str) -> Option<(str, str)> {
+    match std.text.find_sub_in(text, 0u64, text.len(), sep) {
+        .Some(at) => .Some((text[0..at].clone(), text[at + sep.len()..text.len()].clone())),
+        .None => .None,
+    }
+}
+
+priv fn rsplit_once(text: str, sep: str) -> Option<(str, str)> {
+    let at: u64 = try {
+        std.text.rfind(text, sep)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    .Some((text[0..at].clone(), text[at + sep.len()..text.len()].clone()))
+}
+
+// Tests
+
+priv fn fixture_root(prefix: str) -> std.r#test.TempDir needs { app.World } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix(prefix)?
+}
+
+priv fn write_script(path: str, body: str) needs { app.World } fails { std.sys.IoError } {
+    std.sys.write_text(path, "#!/bin/sh\n${body}\n")?
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+}
+
+priv fn make_script(root: str, name: str, body: str) -> str needs { app.World } fails { std.sys.IoError } {
+    let path: str = std.path.join(root, name)
+    write_script(path, body)?
+    path
+}
+
+priv fn query_for(root: str, text: str, what: app.search.What, hidden: bool) -> app.search.Query {
+    app.search.Query { root: root.clone(), text: text.clone(), what, hidden }
+}
+
+priv fn tools_for(bfd: str, bgrep: str) -> app.blood_tools.Tools {
+    app.blood_tools.Tools { bfd: bfd.clone(), bgrep: bgrep.clone() }
+}
+
+priv fn collect(query: app.search.Query, tools: app.blood_tools.Tools)
+    -> (Result<app.search.Summary, app.Fault>, Vec<app.reader.Entry>) needs { app.World } {
+    let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>()
+    let ctx: app.Ctx = app.Ctx {
+        id: app.TaskId { n: 1u64 },
+        gauges: app.Gauges.new(),
+        out: events.sink(),
+        wake: app.Wake {},
+    }
+    let result: Result<app.search.Summary, app.Fault> = try {
+        .Ok(run(query, tools, ctx)?)
+    } catch {
+        e => .Err(e),
+    }
+    let entries: Vec<app.reader.Entry> = Vec.new()
+    loop {
+        match events.try_recv() {
+            .Ok(event) => match move event.news {
+                .Read(.Entries(batch)) => {
+                    for entry in batch { entries.push(entry.clone()) }
+                },
+                _ => (),
+            },
+            .Err(_) => break,
+        }
+    }
+    app.Ctx.release(move ctx)
+    std.sync.Channel.release<app.Event>(move events)
+    (result, entries)
+}
+
+priv fn names_of(mut entries: Vec<app.reader.Entry>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for entry in entries { out.push(entry.name.clone()) }
+    out.sort()
+    out
+}
+
+priv fn expect_err(move result: Result<app.search.Summary, app.Fault>) -> app.Fault {
+    match move result {
+        .Ok(_) => { assert false; app.Fault.other("") },
+        .Err(e) => e,
+    }
+}
+
+priv fn make_fifo(path: str) needs { app.World } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(path)?
+        } catch {
+            std.Malformed { .. } => { assert false; return },
+        }
+        let rc: i32 = app.native.Native.mkfifo(c, 384u32)
+        assert rc == 0
+    }
+}
+
+priv fn read_pid(path: str) -> u64 needs { app.World } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+        std.Malformed { .. } => return 0u64,
+    }
+    std.num.parse_u64(text.trim()) ?? 0u64
+}
+
+priv fn pid_gone(pid: u64) -> bool needs { app.World } {
+    if pid == 0u64 { return false }
+    try {
+        let _ = std.sys.Process.kill(pid, 0)?
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.ESRCH,
+    }
+}
+
+priv fn chflags_hidden(path: str) needs { app.World } {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/chflags")
+    std.sys.arg(mut cmd, "hidden")
+    std.sys.arg(mut cmd, path.clone())
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        _ => { assert false; return },
+    }
+    let ok: bool = out.status is std.sys.Exit.Code { code } && code == 0u8
+    assert ok
+}
+
+priv fn request_cancel(gauges: std.sync.Shared<app.Gauges>) {
+    std.sync.Shared.with<app.Gauges, ()>(gauges) { g => g.stop.store(true, .Relaxed) }
+}
+
+priv fn run_cancel_case(query: app.search.Query, tools: app.blood_tools.Tools, pidfile: str,
+    cancel_on_entry: bool) -> (Result<app.search.Summary, app.Fault>, Vec<app.reader.Entry>, u64)
+    needs { app.World } {
+    let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>()
+    let gauges: std.sync.Shared<app.Gauges> = app.Gauges.new()
+    let rx: std.sync.Receiver<app.Event> = events.with_receiver { r => r.share() }
+    let ctx: app.Ctx = app.Ctx {
+        id: app.TaskId { n: 1u64 },
+        gauges: gauges.share(),
+        out: events.sink(),
+        wake: app.Wake {},
+    }
+    let started: u64 = std.sys.Clock.now()
+    let (result, entries) = scope {
+        let observer = fork {
+            let r: std.sync.Receiver<app.Event> = rx.share()
+            defer std.sync.Receiver.release<app.Event>(move r)
+            let got: Vec<app.reader.Entry> = Vec.new()
+            if cancel_on_entry {
+                let finished: bool = false
+                while !finished {
+                    match r.recv_timeout(5_000_000_000u64) {
+                        .Ok(event) => match move event.news {
+                            .Read(.Entries(batch)) => {
+                                for entry in batch { got.push(entry.clone()) }
+                                let g: std.sync.Shared<app.Gauges> = gauges.share()
+                                request_cancel(g)
+                                std.sync.Shared.release<app.Gauges>(move g)
+                                finished = true
+                            },
+                            _ => (),
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            } else {
+                let began: u64 = std.sys.Clock.now()
+                while true {
+                    let there: bool = std.sys.Fs.exists(pidfile) ?? false
+                    if there && std.sys.Clock.now() - began > 20_000_000u64 {
+                        let g: std.sync.Shared<app.Gauges> = gauges.share()
+                        request_cancel(g)
+                        std.sync.Shared.release<app.Gauges>(move g)
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                }
+            }
+            got
+        }
+        let res: Result<app.search.Summary, app.Fault> = try {
+            .Ok(run(query, tools, ctx)?)
+        } catch {
+            e => .Err(e),
+        }
+        let got: Vec<app.reader.Entry> = std.tasks.Task.join_ok(move observer)
+        (res, got)
+    }
+    let elapsed: u64 = std.sys.Clock.now() - started
+    app.Ctx.release(move ctx)
+    std.sync.Receiver.release<app.Event>(move rx)
+    std.sync.Channel.release<app.Event>(move events)
+    std.sync.Shared.release<app.Gauges>(move gauges)
+    (result, entries, elapsed)
+}
+
+test "missing_tool_is_an_error" {
+    provide { app.World } {
+        let d: std.r#test.TempDir = fixture_root("rex-sb-missing")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        let missing: str = std.path.join(root, "no-such-tool")
+        let (result, entries) = collect(query_for(root, "a", .Names, false), tools_for(missing, missing))
+        let error: app.Fault = expect_err(move result)
+        assert error.message.len > 0
+        assert !error.message.contains("\n")
+        assert error.message.ends_with(".")
+        assert entries.len() == 0
+    }
+}
+
+test "bad_exit_without_results_is_an_error" {
+    provide { app.World } {
+        let d: std.r#test.TempDir = fixture_root("rex-sb-badexit")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        let fake: str = make_script(root, "bfd", "exit 3")?
+        let (result, entries) = collect(query_for(root, "a", .Names, false), tools_for(fake.clone(), fake))
+        assert result.is_err()
+        assert entries.len() == 0
+    }
+}
+
+test "garbage_output_is_an_error" {
+    provide { app.World } {
+        let d: std.r#test.TempDir = fixture_root("rex-sb-garbage")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        let fake: str = make_script(root, "bgrep", r#"printf 'not json\n'"#)?
+        let (result, entries) = collect(query_for(root, "a", .Contents, false), tools_for(fake.clone(), fake))
+        assert result.is_err()
+        assert entries.len() == 0
+
+        let fake2: str = make_script(root, "bfd", r#"printf 'unterminated'"#)?
+        let (result2, entries2) = collect(query_for(root, "a", .Names, false), tools_for(fake2.clone(), fake2))
+        assert result2.is_err()
+        assert entries2.len() == 0
+    }
+}
+
+test "output_then_crash_keeps_results_and_marks_search_incomplete" {
+    provide { app.World } {
+        let d: std.r#test.TempDir = fixture_root("rex-sb-crash")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        std.sys.write_text(std.path.join(root, "a.txt"), "hello\n")?
+        let fake: str = make_script(root, "bfd", r#"printf './a.txt\000'
+exit 2"#)?
+        let (result, entries) = collect(query_for(root, "a", .Names, false), tools_for(fake.clone(), fake))
+        let summary: app.search.Summary = match move result {
+            .Ok(value) => value,
+            .Err(_) => { assert false; return },
+        }
+        assert entries.len() == 1
+        assert entries[0].name == "a.txt"
+        assert summary.stopped_early
+
+        let line: str = "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"./a.txt\"},\"lines\":{\"text\":\"hello\"},\"line_number\":1}}"
+        let body: str = "printf '%s\\n' '${line}'\nexit 9"
+        let fake2: str = make_script(root, "bgrep", body)?
+        let (result2, entries2) = collect(query_for(root, "hello", .Contents, false), tools_for(fake2.clone(), fake2))
+        let summary2: app.search.Summary = match move result2 {
+            .Ok(value) => value,
+            .Err(_) => { assert false; return },
+        }
+        assert entries2.len() == 1
+        let found: app.reader.Found = match entries2[0].found {
+            .Some(value) => value,
+            .None => { assert false; return },
+        }
+        assert found.line == 1
+        assert found.text == "hello"
+        assert summary2.stopped_early
+    }
+}
+
+test "cancel_kills_and_reaps_a_child_blocked_on_a_read" {
+    provide { app.World } {
+        let d: std.r#test.TempDir = fixture_root("rex-sb-cancel")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        std.sys.write_text(std.path.join(root, "a.txt"), "")?
+        let fifo: str = std.path.join(root, "fifo")
+        make_fifo(fifo)
+        let pidfile: str = std.path.join(root, "pid")
+        let body: str = "echo $$$$ > '${pidfile}'\nprintf './a.txt\\000'\nexec /bin/cat '${fifo}'"
+        let fake: str = make_script(root, "bfd", body)?
+        let (result, entries, elapsed) = run_cancel_case(
+            query_for(root, "a", .Names, false), tools_for(fake.clone(), fake), pidfile.clone(), true)
+        assert result.is_ok()
+        assert elapsed < 1_000_000_000u64
+        assert entries.len() == 1
+        let pid: u64 = read_pid(pidfile)
+        assert pid_gone(pid)
+
+        let pidfile2: str = std.path.join(root, "pid2")
+        let body2: str = "echo $$$$ > '${pidfile2}'\nexec /bin/cat '${fifo}'"
+        let fake2: str = make_script(root, "bfd2", body2)?
+        let (result2, entries2, elapsed2) = run_cancel_case(
+            query_for(root, "a", .Names, false), tools_for(fake2.clone(), fake2), pidfile2.clone(), false)
+        assert result2.is_ok()
+        assert elapsed2 < 1_000_000_000u64
+        assert entries2.len() == 0
+        let pid2: u64 = read_pid(pidfile2)
+        assert pid_gone(pid2)
+    }
+}
+
+test "stderr_flood_is_drained_and_counted" {
+    provide { app.World } {
+        let d: std.r#test.TempDir = fixture_root("rex-sb-flood")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        std.sys.write_text(std.path.join(root, "a.txt"), "")?
+        let body: str = r#"/usr/bin/yes 'bfd: ./x could not be read' | /usr/bin/head -n 20000 >&2
+printf './a.txt\000'"#
+        let fake: str = make_script(root, "bfd", body)?
+        let (result, entries) = collect(query_for(root, "a", .Names, false), tools_for(fake.clone(), fake))
+        let summary: app.search.Summary = match move result {
+            .Ok(value) => value,
+            .Err(_) => { assert false; return },
+        }
+        assert summary.unreadable == 20000u64
+        assert entries.len() == 1
+    }
+}
+
+test "unreadable_and_not_downloaded_stderr_are_told_apart" {
+    provide { app.World } {
+        let d: std.r#test.TempDir = fixture_root("rex-sb-stderr")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        std.sys.write_text(std.path.join(root, "a.txt"), "")?
+        let body: str = r#"printf '%s\n' '{"type":"match","data":{"path":{"text":"./a.txt"},"lines":{"text":"hit"},"line_number":1}}'
+printf 'bgrep: ./locked: Permission denied\n' >&2
+printf 'bgrep: ./cloud: Resource deadlock avoided\n' >&2
+exit 2"#
+        let fake: str = make_script(root, "bgrep", body)?
+        let (result, entries) = collect(query_for(root, "hit", .Contents, false), tools_for(fake.clone(), fake))
+        let summary: app.search.Summary = match move result {
+            .Ok(value) => value,
+            .Err(_) => { assert false; return },
+        }
+        assert entries.len() == 1
+        assert summary.unreadable == 1u64
+        assert summary.not_downloaded == 1u64
+
+        let fake2: str = make_script(root, "bgrep2", r#"printf 'bgrep: what is this\n' >&2
+exit 2"#)?
+        let (result2, entries2) = collect(query_for(root, "hit", .Contents, false), tools_for(fake2.clone(), fake2))
+        assert result2.is_err()
+        assert entries2.len() == 0
+    }
+}
+
+test "hidden_flag_items_and_their_children_are_filtered" {
+    provide { app.World } {
+        let d: std.r#test.TempDir = fixture_root("rex-sb-hidden")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        let mac: bool = std.os.target() is .MacOs
+        let hidden_file: str = if mac { "flagged.txt" } else { ".flagged.txt" }
+        let hidden_dir: str = if mac { "flagfolder" } else { ".flagfolder" }
+        std.sys.write_text(std.path.join(root, "a.txt"), "hit\n")?
+        std.sys.write_text(std.path.join(root, hidden_file), "hit\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, hidden_dir))?
+        std.sys.write_text(std.path.join(std.path.join(root, hidden_dir), "child.txt"), "hit\n")?
+        if mac {
+            chflags_hidden(std.path.join(root, hidden_file))
+            chflags_hidden(std.path.join(root, hidden_dir))
+        }
+        let names_body: str = "printf './a.txt\\000./${hidden_file}\\000./${hidden_dir}/\\000./${hidden_dir}/child.txt\\000'"
+        let fake_bfd: str = make_script(root, "bfd", names_body)?
+        let (result, entries) = collect(query_for(root, "x", .Names, false), tools_for(fake_bfd.clone(), fake_bfd))
+        let summary: app.search.Summary = match move result {
+            .Ok(value) => value,
+            .Err(_) => { assert false; return },
+        }
+        assert !summary.capped
+        assert names_of(mut entries) == ["a.txt"]
+        let (result_h, entries_h) = collect(query_for(root, "x", .Names, true), tools_for(fake_bfd.clone(), fake_bfd))
+        assert result_h.is_ok()
+        assert entries_h.len() == 4
+
+        let j_a: str = "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"./a.txt\"},\"lines\":{\"text\":\"hit\"},\"line_number\":1}}"
+        let j_f: str = "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"./${hidden_file}\"},\"lines\":{\"text\":\"hit\"},\"line_number\":1}}"
+        let j_c: str = "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"./${hidden_dir}/child.txt\"},\"lines\":{\"text\":\"hit\"},\"line_number\":1}}"
+        let contents_body: str = "printf '%s\\n' '${j_a}' '${j_f}' '${j_c}'"
+        let fake_bgrep: str = make_script(root, "bgrep", contents_body)?
+        let (result_c, entries_c) = collect(query_for(root, "hit", .Contents, false), tools_for(fake_bgrep.clone(), fake_bgrep))
+        assert result_c.is_ok()
+        assert names_of(mut entries_c) == ["a.txt"]
+        let (result_ch, entries_ch) = collect(query_for(root, "hit", .Contents, true), tools_for(fake_bgrep.clone(), fake_bgrep))
+        assert result_ch.is_ok()
+        assert entries_ch.len() == 3
+    }
+}
+
+test "cap_sends_exactly_max_results_and_kills_the_tool" {
+    provide { app.World } {
+        let d: std.r#test.TempDir = fixture_root("rex-sb-cap")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        std.sys.write_text(std.path.join(root, "a.txt"), "")?
+        let pidfile: str = std.path.join(root, "pid")
+        let body: str = "echo $$$$ > '${pidfile}'\nwhile :; do printf './a.txt\\000'; done"
+        let fake: str = make_script(root, "bfd", body)?
+        let started: u64 = std.sys.Clock.now()
+        let (result, entries) = collect(query_for(root, "a", .Names, false), tools_for(fake.clone(), fake))
+        let summary: app.search.Summary = match move result {
+            .Ok(value) => value,
+            .Err(_) => { assert false; return },
+        }
+        assert entries.len() == app.search.MAX_RESULTS
+        assert summary.capped
+        assert std.sys.Clock.now() - started < 10_000_000_000u64
+        let pid: u64 = read_pid(pidfile)
+        assert pid_gone(pid)
+    }
+}
+
+test "root_and_pattern_arguments_match_the_rules" {
+    let q: app.search.Query = query_for("/", "a/b", .Names, true)
+    let args: Vec<str> = arguments(q)
+    assert args.contains("-H")
+    assert args.contains("-E")
+    let skip0: str = root_skips()[0]
+    assert args.contains("/${skip0}")
+    assert args.contains("a\\x2fb")
+    let q2: app.search.Query = query_for("/", "hit", .Contents, false)
+    let args2: Vec<str> = arguments(q2)
+    assert !args2.contains("--hidden")
+    assert args2.contains("--glob")
+    assert args2.contains("!/${skip0}")
+}
