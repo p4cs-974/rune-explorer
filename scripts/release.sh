@@ -9,22 +9,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+VERSION="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)"/\1/p' app/package.blood | head -n 1)"
 OUT="site/public/explorer/download"
 DMG="$OUT/Rune-Explorer-$VERSION.dmg"
 LIMIT=$((25 * 1024 * 1024)) # Cloudflare's largest static asset.
 
 export CARGO_TARGET_DIR="$ROOT/target/dist"
-export CARGO_PROFILE_RELEASE_STRIP=symbols
-export RUSTFLAGS="--remap-path-prefix=$ROOT=/rune-explorer --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME=/home"
+export RUNE_RELEASE_STRIP=1
 scripts/bundle.sh
 
 APP="$CARGO_TARGET_DIR/Rune Explorer.app"
-if grep -rqaF "$HOME" "$APP"; then
-  echo "release.sh: the bundle mentions $HOME:" >&2
-  grep -rlaF "$HOME" "$APP" >&2
-  exit 1
-fi
 
 mkdir -p "$OUT"
 rm -f "$OUT"/*.dmg

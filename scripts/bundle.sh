@@ -61,9 +61,9 @@ if [ ! -f "$PASSWORD_FILE" ]; then
   exit 1
 fi
 
-VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+VERSION="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)"/\1/p' app/package.blood | head -n 1)"
 if [ -z "$VERSION" ]; then
-  echo "bundle.sh: could not read the package version from Cargo.toml" >&2
+  echo "bundle.sh: could not read the package version from app/package.blood" >&2
   exit 1
 fi
 
@@ -73,7 +73,12 @@ if [ -z "$swiftc_path" ]; then
   exit 1
 fi
 
-cargo build --release
+export PATH="$HOME/.blood/bin:$PATH"
+mkdir -p "$(dirname "$BIN")"
+blood build app -o "$BIN"
+if [ "${RUNE_RELEASE_STRIP:-0}" = 1 ]; then
+  strip -x "$BIN" || true
+fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
