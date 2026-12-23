@@ -1,0 +1,339 @@
+/// Headless render checks for the Rune Explorer views.
+namespace app.view
+
+priv struct TestApp {
+    s: app.state.State
+    win: u64
+    dark: bool = true
+}
+
+priv fn test_draw(m: TestApp, mut v: ui.View<app.ui_msg.UiMsg>) needs { app.World } {
+    app.view.draw(m.win, m.s, m.dark, mut v)
+}
+
+priv fn state_with_entries() -> app.state.State needs { app.World } {
+    let tx = app.Tx.new()
+    let s = app.state.State.new(
+        "/root",
+        app.settings.Saved { preview: true },
+        app.shortcuts.Shortcuts.new(),
+        mut tx
+    )
+    let pane = s.windows[0].tabs.focused()
+    let task: app.TaskId = pane.task_id() ?? app.TaskId { n: 0u64 }
+    let entries: Vec<app.reader.Entry> = [
+        app.reader.Entry.named("folder", .Dir),
+        app.reader.Entry.named("a.txt", .File),
+    ]
+    let tx1 = app.Tx.new()
+    app.state.State.on_event(
+        mut s, app.Event { task, news: .Read(.Entries(entries)) }, mut tx1
+    )
+    let tx2 = app.Tx.new()
+    app.state.State.on_event(
+        mut s, app.Event { task, news: .Read(.Done) }, mut tx2
+    )
+    s
+}
+
+priv fn contains(decl: ui.engine.Decl, needle: str) -> bool {
+    let bytes: [u8] = decl.bytes.view_of()
+    if needle.len() == 0u64 { return true }
+    if bytes.len() < needle.len() { return false }
+    let last: u64 = bytes.len() - needle.len()
+    for at in 0..=last {
+        let same: bool = true
+        for j in 0..needle.len() {
+            if bytes[at + j] != needle.byte(j) {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+priv fn render(move s: app.state.State, w: f32, h: f32) -> (ui.Scene<app.ui_msg.UiMsg>, ui.FakeShell) needs { app.World } {
+    let win_id: u64 = s.windows[0].id
+    let model = TestApp { s, win: win_id, dark: true }
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.open<app.ui_msg.UiMsg>(1024, w, h)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(model, mut shell, ui.OutlineText {}, test_draw)
+    (scene, shell)
+}
+
+test "main window renders titlebar panes list and preview" {
+    provide { app.World } {
+        let s = state_with_entries()
+        let (scene, _shell) = render(move s, 1000.0, 640.0)
+        let decl = scene.slab.v.decl
+        assert decl.len() > 20u64
+        for needle in [
+            "Back", "Forward", "Up", "Search", "Split", "Preview", "Settings",
+            "Name", "Kind", "Size", "Modified", "folder", "a.txt",
+        ] {
+            assert contains(decl, needle)
+        }
+        assert decl.keys.len() > 0u64
+    }
+}
+
+test "preview panel shows metadata and text lines" {
+    provide { app.World } {
+        let s = state_with_entries()
+        s.windows[0].preview_shown = true
+        s.windows[0].preview.path = .Some("/root/a.txt")
+        s.windows[0].preview.loading = false
+        s.windows[0].preview.loaded = .Some(app.preview.load.Loaded {
+            meta: app.preview.load.Meta {
+                kind_text: "Plain Text"
+                size: 42u64
+                created: 0i64
+                modified: 0i64
+                dimensions: .None
+            }
+            body: .Text { text: "hello preview line\nsecond line", truncated: false }
+        })
+        let (scene, _shell) = render(move s, 1000.0, 640.0)
+        let decl = scene.slab.v.decl
+        for needle in ["a.txt", "Plain Text", "42 bytes", "hello preview line", "second line"] {
+            assert contains(decl, needle)
+        }
+    }
+}
+
+test "palette overlay renders search field and actions" {
+    provide { app.World } {
+        let s = state_with_entries()
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .OpenPalette, mut tx)
+        let (scene, _shell) = render(move s, 900.0, 600.0)
+        assert contains(scene.slab.v.decl, "Search commands")
+        assert contains(scene.slab.v.decl, "Settings…")
+    }
+}
+
+test "batch overlay renders modes fields preview and buttons" {
+    provide { app.World } {
+        let s = state_with_entries()
+        let pid = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .SelectItem { pane: pid, name: "a.txt" }, mut tx)
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .OpenBatch, mut tx)
+        let (scene, _shell) = render(move s, 900.0, 600.0)
+        for needle in ["Rename 1 Items", "Replace", "Add", "Format", "Find", "Apply", "Cancel"] {
+            assert contains(scene.slab.v.decl, needle)
+        }
+    }
+}
+
+test "settings overlay renders groups and toggles" {
+    provide { app.World } {
+        let s = state_with_entries()
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .OpenSettings, mut tx)
+        let (scene, _shell) = render(move s, 900.0, 600.0)
+        for needle in [
+            "Settings", "Show hidden files", "Show Preview Panel",
+            "Ask before deleting immediately", "Default File Viewer", "Use the Blood Tools",
+        ] {
+            assert contains(scene.slab.v.decl, needle)
+        }
+    }
+}
+
+test "quick look overlay renders item name and close" {
+    provide { app.World } {
+        let s = state_with_entries()
+        let pid = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .SelectItem { pane: pid, name: "a.txt" }, mut tx)
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .OpenQuickLook, mut tx)
+        let (scene, _shell) = render(move s, 900.0, 600.0)
+        assert contains(scene.slab.v.decl, "a.txt")
+        assert contains(scene.slab.v.decl, "Close")
+    }
+}
+
+test "delete confirmation overlay renders prompt and buttons" {
+    provide { app.World } {
+        let s = state_with_entries()
+        let pid = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .SelectItem { pane: pid, name: "a.txt" }, mut tx)
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .AskDelete, mut tx)
+        let (scene, _shell) = render(move s, 900.0, 600.0)
+        for needle in ["Delete “a.txt” immediately?", "This skips the Trash", "Cancel", "Delete"] {
+            assert contains(scene.slab.v.decl, needle)
+        }
+    }
+}
+
+
+priv fn test_on(
+    mut m: TestApp,
+    move msg: app.ui_msg.UiMsg,
+    move cmds: ui.Cmds<app.ui_msg.UiMsg>
+) -> ui.Cmds<app.ui_msg.UiMsg> needs { app.World } {
+    match msg {
+        .Win { win, msg: inner } => {
+            let wi: u64 = win_index(m.s, win) ?? 0u64
+            let tx = app.Tx.new()
+            app.state.State.on_msg(mut m.s, wi, move inner, mut tx)
+        }
+        _ => ()
+    }
+    move cmds
+}
+
+test "clicking a row selects it and typing selects by name" {
+    provide { app.World } {
+        let s = state_with_entries()
+        let win_id: u64 = s.windows[0].id
+        let pane_id = s.windows[0].tabs.focused().id
+        let pane_n: u64 = app.pane.PaneId.value(pane_id)
+        let model = TestApp { s, win: win_id, dark: true }
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<app.ui_msg.UiMsg>(1024, 1000.0, 640.0)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(model, mut shell, ui.OutlineText {}, test_draw)
+        let row_id: ui.Id = ui.key("root")
+            .child("base")
+            .child("body")
+            .child("pane-${pane_n}")
+            .child("list-wrap")
+            .child("list-${pane_n}")
+            .child("rows")
+            .child("row")
+            .index(1u64)
+        let .Some(rect) = scene.rect_of(row_id) else { assert false; return }
+        let x: f32 = rect.x + rect.w * 0.5
+        let y: f32 = rect.y + rect.h * 0.5
+        scene.input_with(mut model, ui.Input.Down { x, y }, test_draw, test_on)
+        scene.input_with(mut model, ui.Input.Up { x, y }, test_draw, test_on)
+        assert model.s.windows[0].tabs.focused().listing.selected() == .Some("a.txt")
+        scene.input_with(
+            mut model,
+            ui.Input.Key { key: ui.KeyIn.Char { ch: 102u32 } },
+            test_draw,
+            test_on
+        )
+        assert model.s.windows[0].tabs.focused().listing.selected() == .Some("folder")
+    }
+}
+
+test "escape closes the settings overlay through the window key bindings" {
+    provide { app.World } {
+        let s = state_with_entries()
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .OpenSettings, mut tx)
+        let win_id: u64 = s.windows[0].id
+        let model = TestApp { s, win: win_id, dark: true }
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<app.ui_msg.UiMsg>(1024, 900.0, 600.0)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(model, mut shell, ui.OutlineText {}, test_draw)
+        scene.input_with(
+            mut model,
+            ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} },
+            test_draw,
+            test_on
+        )
+        assert model.s.windows[0].overlay is .None
+    }
+}
+
+test "window shortcuts open the palette and search and escape closes them" {
+    provide { app.World } {
+        let s = state_with_entries()
+        let win_id: u64 = s.windows[0].id
+        let model = TestApp { s, win: win_id, dark: true }
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<app.ui_msg.UiMsg>(1024, 1000.0, 640.0)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(model, mut shell, ui.OutlineText {}, test_draw)
+        scene.input_with(
+            mut model,
+            ui.Input.Key { key: ui.KeyIn.Char { ch: 107u32 }, mods: ui.Mods { cmd: true } },
+            test_draw,
+            test_on
+        )
+        assert model.s.windows[0].overlay is .Palette(_)
+        scene.input_with(
+            mut model,
+            ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} },
+            test_draw,
+            test_on
+        )
+        assert model.s.windows[0].overlay is .None
+        let _ = scene.step_with(model, mut shell, ui.OutlineText {}, test_draw)
+        scene.input_with(
+            mut model,
+            ui.Input.Key { key: ui.KeyIn.Char { ch: 102u32 }, mods: ui.Mods { cmd: true } },
+            test_draw,
+            test_on
+        )
+        assert model.s.windows[0].tabs.focused().search is .Some(_)
+        scene.input_with(
+            mut model,
+            ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} },
+            test_draw,
+            test_on
+        )
+        assert model.s.windows[0].tabs.focused().search is .None
+    }
+}
+
+test "tabs and split render their bars and panes" {
+    provide { app.World } {
+        let s = state_with_entries()
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .NewTab, mut tx)
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .ToggleSplit, mut tx)
+        let (scene, _shell) = render(move s, 1000.0, 640.0)
+        assert contains(scene.slab.v.decl, "×")
+        assert contains(scene.slab.v.decl, "+")
+        assert contains(scene.slab.v.decl, "folder")
+    }
+}
+
+test "quick look and delete prompts close with escape" {
+    provide { app.World } {
+        let s = state_with_entries()
+        let pid = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .SelectItem { pane: pid, name: "a.txt" }, mut tx)
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut s, 0u64, .OpenQuickLook, mut tx)
+        let win_id: u64 = s.windows[0].id
+        let model = TestApp { s, win: win_id, dark: true }
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<app.ui_msg.UiMsg>(1024, 900.0, 600.0)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(model, mut shell, ui.OutlineText {}, test_draw)
+        scene.input_with(
+            mut model,
+            ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} },
+            test_draw,
+            test_on
+        )
+        assert model.s.windows[0].overlay is .None
+
+        let tx = app.Tx.new()
+        app.state.State.on_msg(mut model.s, 0u64, .AskDelete, mut tx)
+        let _ = scene.step_with(model, mut shell, ui.OutlineText {}, test_draw)
+        scene.input_with(
+            mut model,
+            ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} },
+            test_draw,
+            test_on
+        )
+        assert model.s.windows[0].overlay is .None
+    }
+}
