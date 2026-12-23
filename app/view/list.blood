@@ -264,6 +264,16 @@ fn file_list(
     let rows_h: f32 = if pane.results_shown() { RESULT_H } else { ROW_H }
     let count: u64 = pane.listing.len()
     let _ = wi
+    let scroll_y: f32 = pane.scroll_for(pane.location()) ?? 0.0
+    let vp_h: f32 = v.height()
+    let list_h: f32 = if vp_h > 140.0 { vp_h - 90.0 } else { 480.0 }
+    let raw_first: u64 = if scroll_y > 0.0 { (scroll_y / rows_h).to_u64() } else { 0u64 }
+    let first: u64 = if raw_first > 2u64 { raw_first - 2u64 } else { 0u64 }
+    let visible_n: u64 = (list_h / rows_h).to_u64() + 8u64
+    let end: u64 = if first + visible_n < count { first + visible_n } else { count }
+    let anchor: u64 = if raw_first < count { raw_first } else if count > 0u64 { count - 1u64 } else { 0u64 }
+    let top: f32 = -(scroll_y - anchor.to_f32() * rows_h)
+    let list_at = ui.ListAt { first, end, anchor, top, sticky: .None, count }
     v.col("list-wrap", ui.Box { w: .Fill, h: .Fill, min_h: 0.0 }, |mut v| {
         v.scroll(pane.list_key(), ui.Box {
             w: .Fill
@@ -271,25 +281,25 @@ fn file_list(
             min_h: 0.0
             pad: ui.Insets.xy(6.0, 6.0)
         }, |mut v| {
-            let list_col_st = v.style(ui.Style { pad: ui.Insets.zero() })
-            v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: list_col_st }, |mut v| {
-                if count == 0u64 {
-                    let empty_st = v.style(ui.Style {
-                        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-                        color: .Some(t.muted)
-                        pad: ui.Insets.all(18.0)
-                    })
-                    let msg: str = if pane.results_shown() { "Nothing found." } else { "This folder is empty." }
-                    v.text("empty", msg, empty_st)
-                }
-                for i in 0..count {
-                    let e = pane.listing.get(i)
-                    file_row(
-                        mut v, win_id, s, wi, pane, i, e, kind_w, size_w, mod_w,
-                        rows_h, dark, t
-                    )
-                }
-            })
+            if count == 0u64 {
+                let empty_st = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+                    color: .Some(t.muted)
+                    pad: ui.Insets.all(18.0)
+                })
+                let msg: str = if pane.results_shown() { "Nothing found." } else { "This folder is empty." }
+                v.text("empty", msg, empty_st)
+            } else {
+                v.list("rows", ui.Box { w: .Fill, h: .Fill, min_h: 0.0 }, list_at, |mut v| {
+                    for i in first..end {
+                        let e = pane.listing.get(i)
+                        file_row(
+                            mut v, win_id, s, wi, pane, i, e, kind_w, size_w, mod_w,
+                            rows_h, dark, t
+                        )
+                    }
+                })
+            }
             if pane.rename is .None {
                 v.on_input(|move ev| area_input(win_id, pane.id, move ev))
             }

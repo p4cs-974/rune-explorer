@@ -118,6 +118,7 @@ pub fn row_input(
         }
         .Key { key, repeat: _ } => list_key_reply(win_id, key, ev.mods),
         .Text { text } => .Send(win_msg(win_id, .TypeAhead(text.clone()))),
+        .Wheel { dy, .. } => .Send(win_msg(win_id, .ScrollBy { pane, dy })),
         _ => .Pass,
     }
 }
@@ -134,6 +135,7 @@ pub fn area_input(
         }
         .Key { key, repeat: _ } => list_key_reply(win_id, key, ev.mods),
         .Text { text } => .Send(win_msg(win_id, .TypeAhead(text.clone()))),
+        .Wheel { dy, .. } => .Send(win_msg(win_id, .ScrollBy { pane, dy })),
         _ => .Pass,
     }
 }

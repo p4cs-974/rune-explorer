@@ -100,6 +100,7 @@ pub enum Msg {
     Action(app.actions.Action)
     Key(app.keys.Chord)
     TypeAhead(str)
+    ScrollBy { pane: app.pane.PaneId, dy: f32 }
     Noop
 }
 
@@ -2279,6 +2280,30 @@ pub fn State.on_msg(
             let _ = State.on_key(mut s, win_idx, chord, mut tx)
         }
         .TypeAhead(text) => { typeahead_focused(mut s, win_idx, text, mut tx) }
+        .ScrollBy { pane, dy } => {
+            let ti: u64 = s.windows[win_idx].tabs.active
+            if s.windows[win_idx].tabs.tabs[ti].left.id == pane {
+                let p = s.windows[win_idx].tabs.tabs[ti].left
+                let cur: f32 = p.scroll_for(p.location()) ?? 0.0
+                let row_h: f32 = if p.results_shown() { 44.0 } else { 28.0 }
+                let total_h: f32 = p.listing.len().to_f32() * row_h
+                let max_y: f32 = if total_h > 200.0 { total_h - 200.0 } else { 0.0 }
+                let next: f32 = cur - dy
+                let clamped: f32 = if next < 0.0 { 0.0 } else if next > max_y { max_y } else { next }
+                s.windows[win_idx].tabs.tabs[ti].left.set_scroll(clamped)
+            } else if s.windows[win_idx].tabs.tabs[ti].right.len() > 0u64
+                && s.windows[win_idx].tabs.tabs[ti].right[0].id == pane
+            {
+                let rp = s.windows[win_idx].tabs.tabs[ti].right[0]
+                let cur: f32 = rp.scroll_for(rp.location()) ?? 0.0
+                let row_h: f32 = if rp.results_shown() { 44.0 } else { 28.0 }
+                let total_h: f32 = rp.listing.len().to_f32() * row_h
+                let max_y: f32 = if total_h > 200.0 { total_h - 200.0 } else { 0.0 }
+                let next: f32 = cur - dy
+                let clamped: f32 = if next < 0.0 { 0.0 } else if next > max_y { max_y } else { next }
+                s.windows[win_idx].tabs.tabs[ti].right[0].set_scroll(clamped)
+            }
+        }
         .Noop => {}
     }
     sync_previews(mut s, mut tx)

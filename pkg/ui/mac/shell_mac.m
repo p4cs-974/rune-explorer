@@ -4131,9 +4131,15 @@ uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
     if (s->headless || !s->window) return 1u;
     @autoreleasepool {
         NSRect cur = s->window.frame;
-        NSRect want = NSMakeRect((CGFloat)x, (CGFloat)y, cur.size.width, cur.size.height);
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        CGFloat cocoa_y = (CGFloat)y;
+        if (screens.count > 0) {
+            CGFloat primary_h = screens[0].frame.size.height;
+            cocoa_y = primary_h - (CGFloat)y - cur.size.height;
+        }
+        NSRect want = NSMakeRect((CGFloat)x, cocoa_y, cur.size.width, cur.size.height);
         bool on_any_screen = false;
-        for (NSScreen *scr in [NSScreen screens]) {
+        for (NSScreen *scr in screens) {
             NSRect inter = NSIntersectionRect(want, scr.visibleFrame);
             if (inter.size.width >= 32.0 && inter.size.height >= 24.0) {
                 on_any_screen = true;
@@ -4141,7 +4147,7 @@ uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
             }
         }
         if (on_any_screen) {
-            [s->window setFrameOrigin:NSMakePoint((CGFloat)x, (CGFloat)y)];
+            [s->window setFrameOrigin:NSMakePoint((CGFloat)x, cocoa_y)];
         }
     }
     return 1u;
