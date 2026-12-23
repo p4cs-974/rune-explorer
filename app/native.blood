@@ -5,4 +5,15 @@ pub shareable extern service Native {
     fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 = "mkfifo"
     /// Stops a process from materializing iCloud items, and keeps that policy over exec.
     @target(os: "macos") fn setiopolicy_np(kind: i32, scope: i32, policy: i32) -> i32 = "setiopolicy_np"
+    /// Upright pixel dimensions of the image at `path`, packed as `(w << 32) | h`, or 0.
+    @target(os: "macos")
+    fn rex_probe(path: std.ffi.CStr) -> u64 = "rex_probe"
+    /// Decodes the image at `path` with ImageIO into straight RGBA8 bytes in `out`, scaled so its
+    /// longer edge is at most `max_edge`, orientation applied. Returns packed `(w << 32) | h`.
+    @target(os: "macos")
+    fn rex_decode(path: std.ffi.CStr, max_edge: u32, mut out: [u8]) -> u64 = "rex_decode"
+    /// Rasterizes page 1 of the PDF at `path` with CoreGraphics into white-composited RGBA8 bytes
+    /// in `out`, longer upright edge `max_edge`. Returns packed `(w << 32) | h`.
+    @target(os: "macos")
+    fn rex_pdf_page(path: std.ffi.CStr, max_edge: u32, mut out: [u8]) -> u64 = "rex_pdf_page"
 }

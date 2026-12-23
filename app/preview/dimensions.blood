@@ -1,0 +1,463 @@
+/// Image pixel dimensions read from the file header off the UI thread, without decoding pixels.
+///
+/// macOS reads them through ImageIO, which also resolves HEIC, TIFF and AVIF and applies the
+/// EXIF orientation. Elsewhere the common headers are parsed in place, including TIFF and the
+/// ISO BMFF `ispe`/`irot` boxes AVIF and HEIC use. The returned size is upright, so a rotated
+/// photo reports its displayed width x height; unknown dimensions return `None` (no row).
+namespace app.preview.dimensions
+
+/// Most bytes read while probing a header.
+pub const HEAD_BYTES: u64 = 1024u64 * 1024u64
+
+/// Displayed pixel dimensions with `orientation` (EXIF/ImageIO 1..=8) applied.
+pub fn upright_size(width: u32, height: u32, orientation: i64) -> (u32, u32) {
+    if orientation >= 5i64 && orientation <= 8i64 { (height, width) } else { (width, height) }
+}
+
+/// Displayed pixel dimensions read from `path`'s header; `None` when the format/header is unknown
+/// or unreadable.
+pub fn probe(path: str) -> Option<(u32, u32)> needs { app.World } {
+    match std.os.target() {
+        .MacOs => {
+            if mac_probe(path) is .Some(pair) { return .Some(pair) }
+            generic_probe(path)
+        },
+        _ => generic_probe(path),
+    }
+}
+
+/// Displayed pixel dimensions read from an already loaded header prefix.
+pub fn probe_bytes(data: [u8]) -> Option<(u32, u32)> {
+    header_size(data)
+}
+
+priv fn mac_probe(path: str) -> Option<(u32, u32)> needs { app.World } {
+    if !(std.os.target() is .MacOs) { return .None }
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return .None }
+        let packed: u64 = app.native.Native.rex_probe(c)
+        if packed == 0u64 { return .None }
+        let w: u32 = (packed >> 32u64).to_u32()
+        let h: u32 = (packed & 0xffff_ffffu64).to_u32()
+        if w == 0u32 || h == 0u32 { return .None }
+        .Some((w, h))
+    }
+}
+
+priv fn generic_probe(path: str) -> Option<(u32, u32)> needs { app.World } {
+    let data: Vec<u8> = try { read_head(path, HEAD_BYTES)? } catch { std.sys.IoError { .. } => return .None }
+    header_size(data.view_of())
+}
+
+priv fn read_head(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hint: u64 = if limit > 65536u64 { 65536u64 } else { limit }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hint)
+    let total: u64 = 0u64
+    while total < limit {
+        let n: u64 = std.sys.Fs.read_some_max(fd, mut out, limit - total)?
+        if n == 0u64 { break }
+        total += n
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn be16(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 8) | b[at + 1u64].to_u32()
+}
+
+priv fn le16(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8)
+}
+
+priv fn le24(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8) | (b[at + 2u64].to_u32() << 16)
+}
+
+priv fn be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1u64].to_u32() << 16) | (b[at + 2u64].to_u32() << 8)
+        | b[at + 3u64].to_u32()
+}
+
+priv fn le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8) | (b[at + 2u64].to_u32() << 16)
+        | (b[at + 3u64].to_u32() << 24)
+}
+
+priv fn be64(b: [u8], at: u64) -> u64 {
+    (be32(b, at).to_u64() << 32u64) | be32(b, at + 4u64).to_u64()
+}
+
+priv fn u16_at(b: [u8], at: u64, le: bool) -> u32 {
+    if le { le16(b, at) } else { be16(b, at) }
+}
+
+priv fn u32_at(b: [u8], at: u64, le: bool) -> u32 {
+    if le { le32(b, at) } else { be32(b, at) }
+}
+
+priv fn bytes_eq(b: [u8], at: u64, lit: [u8]) -> bool {
+    if at > b.len || lit.len > b.len - at { return false }
+    std.bytes.eq(b[at..at + lit.len], lit)
+}
+
+/// EXIF/ImageIO orientation of an image encoded in `data` (1..=8, 1 when absent or unknown).
+pub fn exif_orientation(data: [u8]) -> i64 {
+    if data.len >= 2u64 && data[0] == 0xff && data[1] == 0xd8 { return jpeg_orientation(data) }
+    if data.len >= 8u64 && data[0] == 0x89u8 && bytes_eq(data, 1u64, b"PNG") { return png_orientation(data) }
+    if data.len >= 12u64 && bytes_eq(data, 0u64, b"RIFF") && bytes_eq(data, 8u64, b"WEBP") {
+        return webp_orientation(data)
+    }
+    if data.len >= 8u64 && (bytes_eq(data, 0u64, b"II*\0") || bytes_eq(data, 0u64, b"MM\0*")) {
+        return tiff_orientation(data)
+    }
+    1i64
+}
+
+priv fn jpeg_orientation(data: [u8]) -> i64 {
+    if data.len < 2u64 || data[0] != 0xff || data[1] != 0xd8 { return 1i64 }
+    let i: u64 = 2u64
+    let segments: u64 = 0u64
+    while i < data.len {
+        segments += 1u64
+        if segments > 4096u64 { break }
+        if data[i] != 0xff { break }
+        while i < data.len && data[i] == 0xff { i += 1u64 }
+        if i >= data.len { break }
+        let marker: u8 = data[i]
+        i += 1u64
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd8u8) { continue }
+        if marker == 0x00u8 || marker == 0xd9u8 || marker == 0xdau8 { break }
+        if i + 2u64 > data.len { break }
+        let seg_len: u64 = be16(data, i).to_u64()
+        if seg_len < 2u64 || i + seg_len > data.len { break }
+        let seg_end: u64 = i + seg_len
+        if marker == 0xe1u8 && seg_len >= 8u64 && bytes_eq(data, i + 2u64, b"Exif\0\0") {
+            let inside: [u8] = data[i + 2u64..seg_end]
+            let o: i64 = tiff_orientation(inside)
+            if o != 1i64 { return o }
+        }
+        i = seg_end
+    }
+    1i64
+}
+
+priv fn png_orientation(data: [u8]) -> i64 {
+    if data.len < 8u64 || data[0] != 0x89u8 || !bytes_eq(data, 1u64, b"PNG") { return 1i64 }
+    let pos: u64 = 8u64
+    let chunks: u64 = 0u64
+    while pos + 12u64 <= data.len {
+        chunks += 1u64
+        if chunks > 4096u64 { break }
+        let len: u64 = be32(data, pos).to_u64()
+        if len > data.len - pos - 12u64 { break }
+        let end: u64 = pos + 12u64 + len
+        if bytes_eq(data, pos + 4u64, b"eXIf") {
+            let o: i64 = tiff_orientation(data[pos + 8u64..pos + 8u64 + len])
+            if o != 1i64 { return o }
+        }
+        if bytes_eq(data, pos + 4u64, b"IEND") { break }
+        pos = end
+    }
+    1i64
+}
+
+priv fn webp_orientation(data: [u8]) -> i64 {
+    if data.len < 12u64 { return 1i64 }
+    let at: u64 = 12u64
+    let chunks: u64 = 0u64
+    while at + 8u64 <= data.len {
+        chunks += 1u64
+        if chunks > 4096u64 { break }
+        let len: u64 = le32(data, at + 4u64).to_u64()
+        let payload: u64 = at + 8u64
+        if len > data.len - payload { break }
+        if bytes_eq(data, at, b"EXIF") {
+            let o: i64 = tiff_orientation(data[payload..payload + len])
+            if o != 1i64 { return o }
+        }
+        let advance: u64 = len + (len & 1u64)
+        if advance > data.len - payload { break }
+        at = payload + advance
+    }
+    1i64
+}
+
+priv fn tiff_orientation(tiff_in: [u8]) -> i64 {
+    let start: u64 = if tiff_in.len >= 6u64 && bytes_eq(tiff_in, 0u64, b"Exif\0\0") { 6u64 } else { 0u64 }
+    let t: [u8] = tiff_in[start..]
+    if t.len < 8u64 { return 1i64 }
+    let le: bool = bytes_eq(t, 0u64, b"II*\0")
+    if !le && !bytes_eq(t, 0u64, b"MM\0*") { return 1i64 }
+    let ifd: u64 = u32_at(t, 4u64, le).to_u64()
+    if ifd < 8u64 || ifd + 2u64 > t.len { return 1i64 }
+    let count: u64 = u16_at(t, ifd, le).to_u64()
+    let n: u64 = if count > 4096u64 { 4096u64 } else { count }
+    for idx in 0u64..n {
+        let entry: u64 = ifd + 2u64 + idx * 12u64
+        if entry + 12u64 > t.len { return 1i64 }
+        if u16_at(t, entry, le) == 0x0112u32 {
+            let format: u32 = u16_at(t, entry + 2u64, le)
+            let value_count: u32 = u32_at(t, entry + 4u64, le)
+            if format != 3u32 || value_count != 1u32 { return 1i64 }
+            let o: i64 = u16_at(t, entry + 8u64, le).to_i64()
+            if o >= 1i64 && o <= 8i64 { return o }
+            return 1i64
+        }
+    }
+    1i64
+}
+
+priv fn header_size(data: [u8]) -> Option<(u32, u32)> {
+    if data.len >= 24u64 && data[0] == 0x89u8 && bytes_eq(data, 1u64, b"PNG")
+        && bytes_eq(data, 12u64, b"IHDR") {
+        let w: u32 = be32(data, 16u64)
+        let h: u32 = be32(data, 20u64)
+        if w > 0u32 && h > 0u32 { return .Some(upright_size(w, h, png_orientation(data))) }
+        return .None
+    }
+    if data.len >= 2u64 && data[0] == 0xff && data[1] == 0xd8 { return jpeg_size(data) }
+    if data.len >= 10u64 && (bytes_eq(data, 0u64, b"GIF87a") || bytes_eq(data, 0u64, b"GIF89a")) {
+        let w: u32 = le16(data, 6u64)
+        let h: u32 = le16(data, 8u64)
+        if w > 0u32 && h > 0u32 { return .Some((w, h)) }
+        return .None
+    }
+    if data.len >= 26u64 && bytes_eq(data, 0u64, b"BM") { return bmp_size(data) }
+    if data.len >= 20u64 && bytes_eq(data, 0u64, b"RIFF") && bytes_eq(data, 8u64, b"WEBP") {
+        return webp_size(data)
+    }
+    if data.len >= 8u64 && (bytes_eq(data, 0u64, b"II*\0") || bytes_eq(data, 0u64, b"MM\0*")) {
+        return tiff_size(data)
+    }
+    if data.len >= 12u64 && bytes_eq(data, 4u64, b"ftyp") { return bmff_size(data) }
+    if has_svg_root(data) { return svg_size(data) }
+    .None
+}
+
+priv fn jpeg_size(data: [u8]) -> Option<(u32, u32)> {
+    let i: u64 = 2u64
+    let segments: u64 = 0u64
+    let found_w: u32 = 0u32
+    let found_h: u32 = 0u32
+    let orient: i64 = jpeg_orientation(data)
+    while i < data.len {
+        segments += 1u64
+        if segments > 4096u64 { break }
+        if data[i] != 0xff { break }
+        while i < data.len && data[i] == 0xff { i += 1u64 }
+        if i >= data.len { break }
+        let marker: u8 = data[i]
+        i += 1u64
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd8u8) { continue }
+        if marker == 0x00u8 || marker == 0xd9u8 || marker == 0xdau8 { break }
+        if i + 2u64 > data.len { break }
+        let seg_len: u64 = be16(data, i).to_u64()
+        if seg_len < 2u64 || i + seg_len > data.len { break }
+        let payload: u64 = i + 2u64
+        let is_sof: bool = (marker >= 0xc0u8 && marker <= 0xc3u8)
+            || (marker >= 0xc5u8 && marker <= 0xc7u8)
+            || (marker >= 0xc9u8 && marker <= 0xcbu8)
+            || (marker >= 0xcdu8 && marker <= 0xcfu8)
+        if is_sof && seg_len >= 7u64 {
+            found_h = be16(data, payload + 1u64)
+            found_w = be16(data, payload + 3u64)
+            break
+        }
+        i += seg_len
+    }
+    if found_w > 0u32 && found_h > 0u32 { return .Some(upright_size(found_w, found_h, orient)) }
+    .None
+}
+
+priv fn bmp_size(data: [u8]) -> Option<(u32, u32)> {
+    let dib: u64 = le32(data, 14u64).to_u64()
+    if dib == 12u64 {
+        let w: u32 = le16(data, 18u64)
+        let h: u32 = le16(data, 20u64)
+        if w > 0u32 && h > 0u32 { return .Some((w, h)) }
+        return .None
+    }
+    if dib != 40u64 && dib != 52u64 && dib != 56u64 && dib != 108u64 && dib != 124u64 { return .None }
+    let raw_w: u32 = le32(data, 18u64)
+    let raw_h: u32 = le32(data, 22u64)
+    if raw_w == 0u32 || raw_w > 0x7fff_ffffu32 || raw_h == 0u32 || raw_h == 0x8000_0000u32 { return .None }
+    let h: u32 = if raw_h > 0x7fff_ffffu32 { 0xffff_ffffu32 - raw_h + 1u32 } else { raw_h }
+    if h == 0u32 { return .None }
+    .Some((raw_w, h))
+}
+
+priv fn webp_size(data: [u8]) -> Option<(u32, u32)> {
+    if data.len < 20u64 { return .None }
+    let at: u64 = 12u64
+    if bytes_eq(data, at, b"VP8X") {
+        let len: u64 = le32(data, at + 4u64).to_u64()
+        if len != 10u64 || data.len < at + 8u64 + 10u64 { return .None }
+        let p: u64 = at + 8u64
+        let w: u32 = le24(data, p + 4u64) + 1u32
+        let h: u32 = le24(data, p + 7u64) + 1u32
+        if w == 0u32 || h == 0u32 { return .None }
+        return .Some(upright_size(w, h, webp_orientation(data)))
+    }
+    if bytes_eq(data, at, b"VP8 ") {
+        let len: u64 = le32(data, at + 4u64).to_u64()
+        let p: u64 = at + 8u64
+        if len < 10u64 || p + 10u64 > data.len { return .None }
+        if data[p + 3u64] != 0x9du8 || data[p + 4u64] != 0x01u8 || data[p + 5u64] != 0x2au8 {
+            return .None
+        }
+        let w: u32 = le16(data, p + 6u64) & 0x3fffu32
+        let h: u32 = le16(data, p + 8u64) & 0x3fffu32
+        if w > 0u32 && h > 0u32 { return .Some((w, h)) }
+        return .None
+    }
+    if bytes_eq(data, at, b"VP8L") {
+        let len: u64 = le32(data, at + 4u64).to_u64()
+        let p: u64 = at + 8u64
+        if len < 5u64 || p + 5u64 > data.len || data[p] != 0x2fu8 { return .None }
+        let bits: u32 = le32(data, p + 1u64)
+        if bits >> 29u32 != 0u32 { return .None }
+        let w: u32 = (bits & 0x3fffu32) + 1u32
+        let h: u32 = ((bits >> 14u32) & 0x3fffu32) + 1u32
+        return .Some((w, h))
+    }
+    .None
+}
+
+priv fn tiff_value(t: [u8], le: bool, entry: u64, field_type: u32, count: u32, mut out: u32) -> bool {
+    if count != 1u32 { return false }
+    if field_type == 3u32 {
+        if entry + 10u64 > t.len { return false }
+        out = u16_at(t, entry + 8u64, le)
+        return true
+    }
+    if field_type == 4u32 {
+        if entry + 12u64 > t.len { return false }
+        out = u32_at(t, entry + 8u64, le)
+        return true
+    }
+    false
+}
+
+priv fn tiff_size(t: [u8]) -> Option<(u32, u32)> {
+    if t.len < 8u64 { return .None }
+    let le: bool = bytes_eq(t, 0u64, b"II*\0")
+    if !le && !bytes_eq(t, 0u64, b"MM\0*") { return .None }
+    let ifd: u64 = u32_at(t, 4u64, le).to_u64()
+    if ifd < 8u64 || ifd + 2u64 > t.len { return .None }
+    let count: u64 = u16_at(t, ifd, le).to_u64()
+    let n: u64 = if count > 4096u64 { 4096u64 } else { count }
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let orient: i64 = 1i64
+    for idx in 0u64..n {
+        let entry: u64 = ifd + 2u64 + idx * 12u64
+        if entry + 12u64 > t.len { break }
+        let tag: u32 = u16_at(t, entry, le)
+        let ftype: u32 = u16_at(t, entry + 2u64, le)
+        let fcount: u32 = u32_at(t, entry + 4u64, le)
+        if tag == 256u32 {
+            let v: u32 = 0u32
+            if tiff_value(t, le, entry, ftype, fcount, mut v) { w = v }
+        } else if tag == 257u32 {
+            let v: u32 = 0u32
+            if tiff_value(t, le, entry, ftype, fcount, mut v) { h = v }
+        } else if tag == 274u32 {
+            let v: u32 = 1u32
+            if tiff_value(t, le, entry, ftype, fcount, mut v) {
+                let o: i64 = v.to_i64()
+                if o >= 1i64 && o <= 8i64 { orient = o }
+            }
+        }
+    }
+    if w > 0u32 && h > 0u32 { return .Some(upright_size(w, h, orient)) }
+    .None
+}
+
+@derive(Copy)
+priv struct BmffInfo {
+    w: u32 = 0u32
+    h: u32 = 0u32
+    best_pixels: u64 = 0u64
+    rot: u8 = 0u8
+}
+
+priv fn bmff_scan(data: [u8], start: u64, end: u64, depth: u64, mut info: BmffInfo) {
+    if depth > 8u64 || start >= end || end > data.len { return }
+    let at: u64 = start
+    let boxes: u64 = 0u64
+    while at + 8u64 <= end && boxes < 4096u64 {
+        boxes += 1u64
+        let raw_size: u64 = be32(data, at).to_u64()
+        let header: u64 = if raw_size == 1u64 {
+            if at + 16u64 > end { return }
+            16u64
+        } else {
+            8u64
+        }
+        let size: u64 = if raw_size == 1u64 {
+            be64(data, at + 8u64)
+        } else if raw_size == 0u64 {
+            end - at
+        } else {
+            raw_size
+        }
+        if size < header || size > end - at { return }
+        let p: u64 = at + header
+        let e: u64 = at + size
+        if bytes_eq(data, at + 4u64, b"ispe") && e - p >= 12u64 {
+            let w: u32 = be32(data, p + 4u64)
+            let h: u32 = be32(data, p + 8u64)
+            let px: u64 = w.to_u64() * h.to_u64()
+            if w > 0u32 && h > 0u32 && px > info.best_pixels {
+                info.w = w
+                info.h = h
+                info.best_pixels = px
+            }
+        } else if bytes_eq(data, at + 4u64, b"irot") && e - p >= 5u64 {
+            info.rot = data[p + 4u64] & 3u8
+        } else if bytes_eq(data, at + 4u64, b"meta") {
+            if e - p >= 4u64 { bmff_scan(data, p + 4u64, e, depth + 1u64, mut info) }
+        } else if bytes_eq(data, at + 4u64, b"iprp") || bytes_eq(data, at + 4u64, b"ipco")
+            || bytes_eq(data, at + 4u64, b"moov") || bytes_eq(data, at + 4u64, b"trak")
+            || bytes_eq(data, at + 4u64, b"mdia") || bytes_eq(data, at + 4u64, b"minf")
+            || bytes_eq(data, at + 4u64, b"stbl") {
+            bmff_scan(data, p, e, depth + 1u64, mut info)
+        }
+        at = e
+    }
+}
+
+priv fn bmff_size(data: [u8]) -> Option<(u32, u32)> {
+    let info: BmffInfo = BmffInfo {}
+    bmff_scan(data, 0u64, data.len, 0u64, mut info)
+    if info.w == 0u32 || info.h == 0u32 { return .None }
+    let orientation: i64 = if info.rot == 1u8 || info.rot == 3u8 { 6i64 } else { 1i64 }
+    .Some(upright_size(info.w, info.h, orientation))
+}
+
+priv fn has_svg_root(data: [u8]) -> bool {
+    let n: u64 = data.len
+    let probe_len: u64 = if n > 65536u64 { 65536u64 } else { n }
+    let head: [u8] = data[0..probe_len]
+    std.bytes.find(head, 0u64, probe_len, b"<svg") < probe_len
+}
+
+priv fn svg_size(data: [u8]) -> Option<(u32, u32)> {
+    let vp = try { svg.probe_svg_viewport(data, 0u64, 0u64)? } catch {
+        svg.Error.CanvasTooLarge { .. } => return .None,
+        svg.Error.InvalidDimension => return .None,
+    }
+    if vp.width == 0u64 || vp.height == 0u64 || vp.width > 0xffff_ffffu64 || vp.height > 0xffff_ffffu64 {
+        return .None
+    }
+    .Some((vp.width.to_u32(), vp.height.to_u32()))
+}
+
+test "upright_size_swaps_only_quarter_turn_orientations" {
+    assert upright_size(4032u32, 3024u32, 1i64) == (4032u32, 3024u32)
+    assert upright_size(4032u32, 3024u32, 3i64) == (4032u32, 3024u32)
+    assert upright_size(4032u32, 3024u32, 6i64) == (3024u32, 4032u32)
+    assert upright_size(4032u32, 3024u32, 8i64) == (3024u32, 4032u32)
+}

@@ -1,6 +1,25 @@
 /// Loads what the Preview Panel shows of an item, on a worker thread.
 namespace app.preview.load
 
+/// Most bytes read for a text or Markdown preview.
+pub const MAX_TEXT_BYTES: u64 = 128u64 * 1024u64
+/// A NUL byte in this many leading bytes marks the file as binary.
+pub const NUL_SCAN_BYTES: u64 = 8u64 * 1024u64
+/// Longer edge in pixels of a rasterized PDF page: ~300x400 pt at 2x.
+pub const PDF_PAGE_EDGE_PX: u32 = 800u32
+/// Longer edge in pixels of a decoded picture.
+pub const PICTURE_EDGE_PX: u32 = 1200u32
+/// Most bytes accepted for an image or SVG input.
+pub const MAX_IMAGE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+/// Most bytes accepted for a PDF input.
+pub const MAX_PDF_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+/// Most pixels decoded from one image; also the decoder's allocation cap.
+pub const MAX_IMAGE_PIXELS: u64 = 32_000_000u64
+/// Most bytes read from an external converter's output.
+pub const MAX_TOOL_OUTPUT_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+/// Time limit for an external converter.
+pub const TOOL_TIMEOUT_NS: u64 = 15_000_000_000u64
+
 /// Facts shown above the preview.
 @derive(Eq, Show)
 pub struct Meta {
@@ -37,4 +56,904 @@ pub enum Body {
 pub struct Loaded {
     pub meta: app.preview.load.Meta
     pub body: app.preview.load.Body
+}
+
+/// Runs the job and sends one `.Previewed(loaded)`; nothing once cancelled.
+pub fn run(path: str, ctx: app.Ctx) needs { app.World } {
+    if ctx.cancelled() { return }
+    if load(path, ctx) is .Some(loaded) { ctx.send(.Previewed(loaded)) }
+}
+
+/// The job body: returns `None` if the target was superseded (cancelled) at any checkpoint.
+pub fn load(path: str, ctx: app.Ctx) -> Option<Loaded> needs { app.World } {
+    if ctx.cancelled() { return .None }
+    let cstat: std.sys.CStat = try { std.os.stat_bytes(path)? } catch {
+        std.os.Errno { code } => {
+            let fault: app.Fault = app.Fault.errno(code)
+            let meta = Meta {
+                kind_text: kind_text(path, false),
+                size: 0u64,
+                created: 0i64,
+                modified: 0i64,
+                dimensions: .None,
+            }
+            return .Some(Loaded { meta, body: .Failed("Can't read this item: ${fault.message}") })
+        },
+    }
+    if ctx.cancelled() { return .None }
+    let st: std.sys.Stat = std.sys.stat_meta(cstat)
+    let folder: bool = st.kind is .Dir
+    let kind: app.preview.kind.Kind = app.preview.kind.classify(path, folder)
+    let meta = Meta {
+        kind_text: kind_text(path, folder),
+        size: st.len,
+        created: birth_unix(cstat),
+        modified: ns_unix(st.modified.ns),
+        dimensions: .None,
+    }
+    if kind == .Image || (kind == .Other && app.preview.kind.is_image(path)) {
+        meta.dimensions = app.preview.dimensions.probe(path)
+        if ctx.cancelled() { return .None }
+    }
+
+    let body: Body = match kind {
+        .Folder => .Empty,
+        .Image => match decode_picture(path, PICTURE_EDGE_PX) {
+            .Some(pixels) => .Picture(pixels),
+            .None => .Native,
+        },
+        .Text | .Markdown => {
+            if ctx.cancelled() { return .None }
+            match read_head(path, MAX_TEXT_BYTES) {
+                .Ok(bytes) => {
+                    if ctx.cancelled() { return .None }
+                    if is_binary(bytes.view_of()) {
+                        .Native
+                    } else {
+                        let len: u64 = bytes.len()
+                        let truncated: bool = meta.size > len
+                        let text: str = std.text.from_utf8_lossy(bytes.view_of())
+                        if kind == .Text {
+                            .Text { text, truncated }
+                        } else {
+                            .Markdown { text, truncated }
+                        }
+                    }
+                },
+                .Err(_) => .Native,
+            }
+        },
+        .Pdf => {
+            if meta.size > MAX_PDF_BYTES {
+                .Native
+            } else {
+                match decode_pdf(path) {
+                    .Some(pixels) => .Picture(pixels),
+                    .None => .Native,
+                }
+            }
+        },
+        .Audio => .Media { audio: true },
+        .Video => .Media { audio: false },
+        .Other => {
+            if app.preview.kind.is_image(path) {
+                match decode_picture(path, PICTURE_EDGE_PX) {
+                    .Some(pixels) => .Picture(pixels),
+                    .None => .Native,
+                }
+            } else {
+                .Native
+            }
+        },
+    }
+    if ctx.cancelled() { return .None }
+    .Some(Loaded { meta, body })
+}
+
+priv fn ns_unix(ns: i64) -> i64 {
+    if ns < 0i64 { 0i64 } else { ns / 1_000_000_000i64 }
+}
+
+priv fn birth_unix(cstat: std.sys.CStat) -> i64 {
+    match std.sys.stat_birth(cstat) {
+        .Some(ts) => if ts.sec < 0i64 { 0i64 } else { ts.sec },
+        .None => 0i64,
+    }
+}
+
+priv fn kind_text(path: str, folder: bool) -> str {
+    let name: str = app.leaf(path)
+    let entry: app.reader.Kind = if folder { .Dir } else { .File }
+    let ty: app.file_types.FileType = app.file_types.classify(name, entry)
+    ty.kind_text()
+}
+
+priv fn read_head(path: str, limit: u64) -> Result<Vec<u8>, std.sys.IoError> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, .ReadNonBlock)? } catch { e => return .Err(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hint: u64 = if limit > 65536u64 { 65536u64 } else { limit }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hint)
+    let total: u64 = 0u64
+    while total < limit {
+        let n: u64 = try { std.sys.Fs.read_some_max(fd, mut out, limit - total)? } catch { e => return .Err(e) }
+        if n == 0u64 { break }
+        total += n
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn is_binary(bytes: [u8]) -> bool {
+    let n: u64 = if bytes.len < NUL_SCAN_BYTES { bytes.len } else { NUL_SCAN_BYTES }
+    for i in 0u64..n {
+        if bytes[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn read_bounded(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes: std.bytes.Bytes = try { std.sys.Fs.read_regular_bounded(path, max_bytes)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn extension_of(path: str) -> str {
+    let name: str = app.leaf(path)
+    let low: str = std.text.ascii_lower_str(name)
+    let i: u64 = low.len()
+    while i > 0u64 {
+        i -= 1u64
+        if low.byte(i) == '.' { return low[i + 1u64..].clone() }
+    }
+    ""
+}
+
+priv fn fit_within(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
+    if w == 0u32 || h == 0u32 { return (w, h) }
+    let m: u32 = if w > h { w } else { h }
+    if m <= max_edge { return (w, h) }
+    let max_f: f64 = max_edge.to_f64()
+    if w >= h {
+        let ratio: f64 = h.to_f64() / w.to_f64()
+        let hh: u32 = (max_f * ratio).round().to_u32()
+        let clamped: u32 = if hh < 1u32 { 1u32 } else if hh > max_edge { max_edge } else { hh }
+        (max_edge, clamped)
+    } else {
+        let ratio: f64 = w.to_f64() / h.to_f64()
+        let ww: u32 = (max_f * ratio).round().to_u32()
+        let clamped: u32 = if ww < 1u32 { 1u32 } else if ww > max_edge { max_edge } else { ww }
+        (clamped, max_edge)
+    }
+}
+
+priv fn fit_within_u64(w: u64, h: u64, max_edge: u32) -> Option<(u32, u32)> {
+    if w == 0u64 || h == 0u64 { return .None }
+    let max_f: f64 = max_edge.to_f64()
+    let m: f64 = if w > h { w.to_f64() } else { h.to_f64() }
+    let (tw, th): (u32, u32) = if m <= max_f {
+        if w > 0xffff_ffffu64 || h > 0xffff_ffffu64 { return .None }
+        (w.to_u32(), h.to_u32())
+    } else if w >= h {
+        let ratio: f64 = h.to_f64() / w.to_f64()
+        let hh: f64 = (max_f * ratio).round()
+        if !(hh >= 1.0) || !(hh <= max_f) { return .None }
+        (max_edge, hh.to_u32())
+    } else {
+        let ratio: f64 = w.to_f64() / h.to_f64()
+        let ww: f64 = (max_f * ratio).round()
+        if !(ww >= 1.0) || !(ww <= max_f) { return .None }
+        (ww.to_u32(), max_edge)
+    };
+    if tw == 0u32 || th == 0u32 { return .None }
+    .Some((tw, th))
+}
+
+priv fn packed_dims(packed: u64) -> Option<(u32, u32)> {
+    if packed == 0u64 { return .None }
+    let w: u32 = (packed >> 32u64).to_u32()
+    let h: u32 = (packed & 0xffff_ffffu64).to_u32()
+    if w == 0u32 || h == 0u32 { return .None }
+    .Some((w, h))
+}
+
+priv fn pixels_from_vec(w: u32, h: u32, move pixels: Vec<u8>) -> Option<Pixels> {
+    if w == 0u32 || h == 0u32 { return .None }
+    let count: u64 = w.to_u64() * h.to_u64()
+    if count > MAX_IMAGE_PIXELS { return .None }
+    let need: u64 = count * 4u64
+    if pixels.len() != need { return .None }
+    .Some(Pixels { width: w, height: h, rgba: std.Vec.into_buf(move pixels) })
+}
+
+priv fn apply_orientation(w: u32, h: u32, src: [u8], orientation: i64) -> Option<Vec<u8>> {
+    if orientation < 2i64 || orientation > 8i64 { return .None }
+    let need: u64 = w.to_u64() * h.to_u64() * 4u64
+    if need != src.len { return .None }
+    let swap: bool = orientation >= 5i64
+    let dw: u32 = if swap { h } else { w }
+    let out: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let dwu: u64 = dw.to_u64()
+    let wu: u64 = w.to_u64()
+    let hu: u64 = h.to_u64()
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            let dx: u64 = match orientation {
+                5i64 => y,
+                6i64 => hu - 1u64 - y,
+                7i64 => hu - 1u64 - y,
+                8i64 => y,
+                _ => if orientation == 2i64 || orientation == 3i64 { wu - 1u64 - x } else { x },
+            }
+            let dy: u64 = match orientation {
+                5i64 => x,
+                6i64 => x,
+                7i64 => wu - 1u64 - x,
+                8i64 => wu - 1u64 - x,
+                _ => if orientation == 3i64 || orientation == 4i64 { hu - 1u64 - y } else { y },
+            }
+            let s: u64 = (y * wu + x) * 4u64
+            let d: u64 = (dy * dwu + dx) * 4u64
+            out[d] = src[s]
+            out[d + 1u64] = src[s + 1u64]
+            out[d + 2u64] = src[s + 2u64]
+            out[d + 3u64] = src[s + 3u64]
+        }
+    }
+    .Some(out)
+}
+
+priv fn finish_image(w: u32, h: u32, move pixels: Vec<u8>, orientation: i64, max_edge: u32) -> Option<Pixels> {
+    let before: u64 = w.to_u64() * h.to_u64()
+    if before == 0u64 || before > MAX_IMAGE_PIXELS || pixels.len() != before * 4u64 { return .None }
+    let (ow, oh): (u32, u32) = if orientation >= 2i64 && orientation <= 8i64 {
+        let transformed: Vec<u8> = apply_orientation(w, h, pixels.view_of(), orientation)?
+        let swap: bool = orientation >= 5i64
+        let nw: u32 = if swap { h } else { w }
+        let nh: u32 = if swap { w } else { h }
+        let (tw, th): (u32, u32) = fit_within(nw, nh, max_edge)
+        if tw == nw && th == nh {
+            return pixels_from_vec(nw, nh, move transformed)
+        }
+        let src: image.Image = image.Image { w: nw, h: nh, pixels: move transformed }
+        let resized: image.Image = try { image.resize(src, tw, th)? } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None,
+        }
+        return match resized {
+            image.Image { w: rw, h: rh, pixels: rs } => pixels_from_vec(rw, rh, move rs),
+        }
+    } else {
+        fit_within(w, h, max_edge)
+    };
+    if ow == w && oh == h { return pixels_from_vec(w, h, move pixels) }
+    let src: image.Image = image.Image { w, h, pixels: move pixels }
+    let resized: image.Image = try { image.resize(src, ow, oh)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None,
+    }
+    match resized {
+        image.Image { w: rw, h: rh, pixels: rs } => pixels_from_vec(rw, rh, move rs),
+    }
+}
+
+priv fn decode_standard(bytes: [u8], max_edge: u32, orientation: i64) -> Option<Pixels> {
+    let caps: image.Caps = image.Caps.default()
+    let decoded: image.Image = try { image.decode(bytes, caps)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None,
+    }
+    let (w, h, pixels): (u32, u32, Vec<u8>) = match decoded {
+        image.Image { w, h, pixels } => (w, h, pixels),
+    }
+    finish_image(w, h, move pixels, orientation, max_edge)
+}
+
+priv fn decode_svg(bytes: [u8], max_edge: u32) -> Option<Pixels> {
+    let vp = try { svg.probe_svg_viewport(bytes, 0u64, 0u64)? } catch {
+        svg.Error.CanvasTooLarge { .. } => return .None,
+        svg.Error.InvalidDimension => return .None,
+    }
+    let (tw, th): (u32, u32) = fit_within_u64(vp.width, vp.height, max_edge)?
+    let surf = try { svg.render(bytes, tw.to_u64(), th.to_u64())? } catch {
+        svg.Error.CanvasTooLarge { .. } => return .None,
+        svg.Error.InvalidDimension => return .None,
+    }
+    let sw: u64 = surf.width
+    let sh: u64 = surf.height
+    if sw == 0u64 || sh == 0u64 || sw > 0xffff_ffffu64 || sh > 0xffff_ffffu64 { return .None }
+    let pixels: Vec<u8> = match surf {
+        svg.Surface { width: _, height: _, pixels } => pixels,
+    }
+    pixels_from_vec(sw.to_u32(), sh.to_u32(), move pixels)
+}
+
+priv fn is_svg_path(path: str) -> bool {
+    let ext: str = extension_of(path)
+    ext == "svg" || ext == "svgz"
+}
+
+priv fn has_svg_magic(bytes: [u8]) -> bool {
+    let n: u64 = if bytes.len > 65536u64 { 65536u64 } else { bytes.len }
+    let head: [u8] = bytes[0..n]
+    std.bytes.find(head, 0u64, n, b"<svg") < n
+}
+
+priv fn is_standard_magic(bytes: [u8]) -> bool {
+    if bytes.len >= 8u64 && bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' {
+        return true
+    }
+    if bytes.len >= 2u64 && bytes[0] == 0xffu8 && bytes[1] == 0xd8u8 { return true }
+    if bytes.len >= 6u64 && (std.bytes.eq(bytes[0..6], b"GIF87a") || std.bytes.eq(bytes[0..6], b"GIF89a")) {
+        return true
+    }
+    if bytes.len >= 12u64 && std.bytes.eq(bytes[0..4], b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP") {
+        return true
+    }
+    if bytes.len >= 2u64 && bytes[0] == 'B' && bytes[1] == 'M' { return true }
+    false
+}
+
+priv fn decode_picture(path: str, max_edge: u32) -> Option<Pixels> needs { app.World } {
+    let bytes: Vec<u8> = read_bounded(path, MAX_IMAGE_BYTES)?
+    if is_svg_path(path) || has_svg_magic(bytes.view_of()) {
+        if decode_svg(bytes.view_of(), max_edge) is .Some(pixels) { return .Some(pixels) }
+    }
+    let orient: i64 = app.preview.dimensions.exif_orientation(bytes.view_of())
+    let standard: bool = is_standard_magic(bytes.view_of())
+    if decode_standard(bytes.view_of(), max_edge, orient) is .Some(pixels) { return .Some(pixels) }
+    if standard { return .None }
+    match std.os.target() {
+        .MacOs => {
+            if mac_decode(path, max_edge) is .Some(pixels) { return .Some(pixels) }
+            if is_svg_path(path) { return linux_external_decode(path, max_edge) }
+        },
+        _ => {
+            if linux_external_decode(path, max_edge) is .Some(pixels) { return .Some(pixels) }
+        },
+    }
+    .None
+}
+
+priv fn mac_decode(path: str, max_edge: u32) -> Option<Pixels> needs { app.World } {
+    if !(std.os.target() is .MacOs) { return .None }
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return .None }
+        let cap: u64 = max_edge.to_u64() * max_edge.to_u64() * 4u64
+        let out: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+        let packed: u64 = app.native.Native.rex_decode(c, max_edge, mut out)
+        let (w, h): (u32, u32) = match packed_dims(packed) {
+            .Some(pair) => pair,
+            .None => return .None,
+        }
+        let need: u64 = w.to_u64() * h.to_u64() * 4u64
+        if need == 0u64 || need > cap || need > out.len() { return .None }
+        out.truncate(need)
+        .Some(Pixels { width: w, height: h, rgba: std.Vec.into_buf(move out) })
+    }
+}
+
+priv fn decode_pdf(path: str) -> Option<Pixels> needs { app.World } {
+    match std.os.target() {
+        .MacOs => {
+            if mac_pdf(path) is .Some(pixels) { return .Some(pixels) }
+            linux_external_decode(path, PDF_PAGE_EDGE_PX)
+        },
+        _ => linux_external_decode(path, PDF_PAGE_EDGE_PX),
+    }
+}
+
+priv fn mac_pdf(path: str) -> Option<Pixels> needs { app.World } {
+    if !(std.os.target() is .MacOs) { return .None }
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return .None }
+        let cap: u64 = PDF_PAGE_EDGE_PX.to_u64() * PDF_PAGE_EDGE_PX.to_u64() * 4u64
+        let out: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+        let packed: u64 = app.native.Native.rex_pdf_page(c, PDF_PAGE_EDGE_PX, mut out)
+        let (w, h): (u32, u32) = match packed_dims(packed) {
+            .Some(pair) => pair,
+            .None => return .None,
+        }
+        let need: u64 = w.to_u64() * h.to_u64() * 4u64
+        if need == 0u64 || need > cap || need > out.len() { return .None }
+        out.truncate(need)
+        .Some(Pixels { width: w, height: h, rgba: std.Vec.into_buf(move out) })
+    }
+}
+
+priv fn run_tool(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, TOOL_TIMEOUT_NS)
+    try { let _out: std.sys.Output = std.sys.Process.run(cmd)?; true } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+priv fn try_tool(program: str, args: Vec<str>) -> bool needs { app.World } {
+    let found: Option<str> = std.sys.which(program, .BinaryOnly)
+    let path: str = match found { .Some(p) => p, .None => return false }
+    run_tool(path, args)
+}
+
+priv fn try_magick(prog: str, input: str, out_path: str) -> bool needs { app.World } {
+    let args: Vec<str> = [
+        "-limit", "memory", "256MiB", "-limit", "map", "512MiB", input.clone(),
+        "-auto-orient", "-resize", "1200x1200>", out_path.clone(),
+    ]
+    try_tool(prog, args)
+}
+
+priv fn try_ffmpeg(input: str, out_path: str) -> bool needs { app.World } {
+    let args: Vec<str> = [
+        "-v", "error", "-nostdin", "-y", "-i", input.clone(), "-frames:v", "1", "-vf",
+        "scale=w='min(1200,iw)':h='min(1200,ih)':force_original_aspect_ratio=decrease",
+        out_path.clone(),
+    ]
+    try_tool("ffmpeg", args)
+}
+
+priv struct ToolOutput {
+    base: str
+    png: str
+}
+
+priv fn run_external_tool(ext: str, input: str, output: ToolOutput, max_edge: u32) -> bool needs { app.World } {
+    if ext == "pdf" {
+        let scale: str = "${max_edge.to_u64()}"
+        let p1: Vec<str> = [
+            "-png", "-f", "1", "-l", "1", "-scale-to", scale.clone(), "-singlefile",
+            input.clone(), output.base.clone(),
+        ]
+        if try_tool("pdftoppm", p1) { return true }
+        let p2: Vec<str> = [
+            "-png", "-f", "1", "-l", "1", "-scale-to", scale.clone(), "-singlefile",
+            input.clone(), output.base.clone(),
+        ]
+        if try_tool("pdftocairo", p2) { return true }
+        return false
+    }
+    if ext == "heic" || ext == "heif" {
+        let args: Vec<str> = [input.clone(), output.png.clone()]
+        if try_tool("heif-convert", args) { return true }
+    }
+    if ext == "avif" {
+        let args: Vec<str> = [input.clone(), output.png.clone()]
+        if try_tool("avifdec", args) { return true }
+    }
+    if ext == "svg" || ext == "svgz" {
+        let args: Vec<str> = ["-o", output.png.clone(), input.clone()]
+        if try_tool("rsvg-convert", args) { return true }
+    }
+    if try_magick("magick", input, output.png) { return true }
+    if try_magick("convert", input, output.png) { return true }
+    try_ffmpeg(input, output.png)
+}
+
+priv fn linux_external_decode(path: str, max_edge: u32) -> Option<Pixels> needs { app.World } {
+    let ext: str = extension_of(path)
+    let dir: str = try { std.os.temp_dir("/tmp", "rex-preview")? } catch { std.os.Errno { .. } => return .None }
+    defer { let _ = (try std.os.remove_all(dir)).ok() }
+    let out_base: str = app.join(dir, "out")
+    let out_path: str = app.join(dir, "out.png")
+    let output: ToolOutput = ToolOutput { base: out_base.clone(), png: out_path.clone() }
+    if !run_external_tool(ext, path, output, max_edge) { return .None }
+    let bytes: Vec<u8> = read_bounded(out_path, MAX_TOOL_OUTPUT_BYTES)?
+    let png_orient: i64 = app.preview.dimensions.exif_orientation(bytes.view_of())
+    decode_standard(bytes.view_of(), max_edge, png_orient)
+}
+
+priv const TINY_PNG: [u8; 99] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 3,
+    8, 2, 0, 0, 0, 59, 150, 57, 145, 0, 0, 0, 42, 73, 68, 65, 84, 120, 156, 5, 193, 129, 0, 0, 48, 12,
+    196, 192, 224, 20, 162, 16, 193, 121, 156, 135, 40, 196, 176, 118, 7, 176, 76, 240, 8, 56, 171, 49, 103,
+    161, 110, 147, 246, 250, 62, 180, 39, 12, 169, 217, 210, 159, 196, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+]
+
+/// A valid PNG IHDR claiming 100000 x 100000 pixels: decoders must refuse it by its pixel count
+/// before allocating.
+priv const HUGE_PNG_HEADER: [u8; 33] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 1, 134, 160, 0, 1, 134, 160,
+    8, 2, 0, 0, 0, 39, 48, 156, 159,
+]
+
+priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
+    v.push_bytes(bytes)
+    std.sys.Fs.write(path, v)?
+}
+
+priv fn load_now(path: str) -> Option<Loaded> needs { app.World } {
+    let events = std.sync.Channel.unbounded<app.Event>()
+    let ctx: app.Ctx = app.Ctx {
+        id: app.TaskId { n: 1u64 },
+        gauges: app.Gauges.new(),
+        out: events.sink(),
+        wake: app.Wake {},
+    }
+    let got: Option<Loaded> = load(path, ctx)
+    app.Ctx.release(move ctx)
+    std.sync.Channel.release<app.Event>(move events)
+    got
+}
+
+priv fn with_exif_orientation(jpeg: [u8], orientation: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(jpeg.len + 34u64)
+    out.push(jpeg[0])
+    out.push(jpeg[1])
+    out.push(0xffu8)
+    out.push(0xe1u8)
+    out.push(0u8)
+    out.push(34u8)
+    out.push_bytes(b"Exif\0\0")
+    out.push_bytes(b"II*\0")
+    out.push(8u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(1u8)
+    out.push(0u8)
+    out.push(0x12u8)
+    out.push(0x01u8)
+    out.push(3u8)
+    out.push(0u8)
+    out.push(1u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(orientation.to_u8())
+    out.push((orientation >> 8u8).to_u8())
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_bytes(jpeg[2..jpeg.len])
+    out
+}
+
+priv fn make_image_file(dir: str, name: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = app.join(dir, name)
+    write_file(path, bytes)?
+    path
+}
+
+test "text_load_caps_at_128_kib" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-preview-cap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "big.txt")?
+        let data: Vec<u8> = Vec.with_capacity<u8>(MAX_TEXT_BYTES + 16u64)
+        let i: u64 = 0u64
+        while i < MAX_TEXT_BYTES {
+            data.push('a')
+            i += 1u64
+        }
+        data.push_str("TAIL-BEYOND-CAP")
+        let total: u64 = data.len()
+        write_file(path, data.view_of())?
+        let loaded = match load_now(path) { .Some(l) => l, .None => { assert false; return } }
+        assert loaded.meta.size == total
+        match loaded.body {
+            .Text { text, truncated } => {
+                assert text.len() == MAX_TEXT_BYTES
+                assert truncated
+                assert !text.contains("TAIL-BEYOND-CAP")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "text_load_detects_binary_in_first_8_kib" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-preview-bin")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "blob.txt")?
+        let data: Vec<u8> = Vec.with_capacity<u8>(80u64)
+        let i: u64 = 0u64
+        while i < 64u64 {
+            data.push('a')
+            i += 1u64
+        }
+        data.push(0u8)
+        data.push_str("more text")
+        write_file(path, data.view_of())?
+        let loaded = match load_now(path) { .Some(l) => l, .None => { assert false; return } }
+        assert loaded.body is .Native
+
+        let late: str = std.r#test.TempDir.join(td, "late.txt")?
+        let late_data: Vec<u8> = Vec.filled<u8>(NUL_SCAN_BYTES, 'a')
+        late_data.push(0u8)
+        write_file(late, late_data.view_of())?
+        let loaded_late = match load_now(late) { .Some(l) => l, .None => { assert false; return } }
+        assert loaded_late.body is .Text { .. }
+    }
+}
+
+test "stale_generation_bails_before_any_work" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-preview-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "a.txt")?
+        write_file(path, b"hello")?
+        let events = std.sync.Channel.unbounded<app.Event>()
+        let ctx: app.Ctx = app.Ctx {
+            id: app.TaskId { n: 1u64 },
+            gauges: app.Gauges.new(),
+            out: events.sink(),
+            wake: app.Wake {},
+        }
+        ctx.cancel()
+        assert load(path, ctx) is .None
+        app.Ctx.release(move ctx)
+        std.sync.Channel.release<app.Event>(move events)
+    }
+}
+
+test "image_dimensions_cover_png_jpeg_oriented_and_quicklook_formats" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-preview-dim")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+
+        let png: str = make_image_file(dir, "tiny.png", TINY_PNG)?
+        let loaded = match load_now(png) { .Some(l) => l, .None => { assert false; return } }
+        assert loaded.meta.dimensions == .Some((4u32, 3u32))
+        match loaded.body {
+            .Picture(p) => {
+                assert p.width == 4u32 && p.height == 3u32
+                assert std.buf.view_of(p.rgba).len == 48u64
+            },
+            _ => assert false,
+        }
+
+        let img = image.decode(TINY_PNG, image.Caps.default())?
+        let jpeg_bytes: Vec<u8> = image.jpeg_encode(img, 90u32)?
+        let jpeg: str = make_image_file(dir, "tiny.jpg", jpeg_bytes.view_of())?
+        let loaded_j = match load_now(jpeg) { .Some(l) => l, .None => { assert false; return } }
+        assert loaded_j.meta.dimensions == .Some((4u32, 3u32))
+        assert loaded_j.body is .Picture(_)
+
+        let rotated_bytes: Vec<u8> = with_exif_orientation(jpeg_bytes.view_of(), 6u16)
+        let rotated: str = make_image_file(dir, "rotated.jpg", rotated_bytes.view_of())?
+        let loaded_r = match load_now(rotated) { .Some(l) => l, .None => { assert false; return } }
+        assert loaded_r.meta.dimensions == .Some((3u32, 4u32))
+        match loaded_r.body {
+            .Picture(p) => assert p.width == 3u32 && p.height == 4u32,
+            _ => assert false,
+        }
+
+        let linux_image_tool: bool = std.sys.which("ffmpeg", .BinaryOnly) is .Some(_)
+            || std.sys.which("magick", .BinaryOnly) is .Some(_)
+            || std.sys.which("convert", .BinaryOnly) is .Some(_)
+        let tiff_loaded = match load_now("app/preview/fixtures/tiny.tiff") {
+            .Some(l) => l,
+            .None => { assert false; return },
+        }
+        assert tiff_loaded.meta.dimensions == .Some((4u32, 3u32))
+        match tiff_loaded.body {
+            .Picture(p) => assert p.width == 4u32 && p.height == 3u32,
+            .Native => assert (std.os.target() is .Linux) && !linux_image_tool,
+            _ => assert false,
+        }
+
+        let avif_tool: bool = linux_image_tool
+            || std.sys.which("avifdec", .BinaryOnly) is .Some(_)
+            || std.sys.which("heif-convert", .BinaryOnly) is .Some(_)
+        let avif_loaded = match load_now("app/preview/fixtures/tiny.avif") {
+            .Some(l) => l,
+            .None => { assert false; return },
+        }
+        assert avif_loaded.meta.dimensions == .Some((4u32, 3u32))
+        match avif_loaded.body {
+            .Picture(p) => assert p.width == 4u32 && p.height == 3u32,
+            .Native => assert (std.os.target() is .Linux) && !avif_tool,
+            _ => assert false,
+        }
+
+        let text: str = std.r#test.TempDir.join(td, "notes.txt")?
+        write_file(text, b"hello")?
+        let loaded_t = match load_now(text) { .Some(l) => l, .None => { assert false; return } }
+        assert loaded_t.meta.dimensions is .None
+    }
+}
+
+test "decodes_png_jpeg_gif_webp_bmp_and_scales_large_images" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-preview-decode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let img = image.decode(TINY_PNG, image.Caps.default())?
+
+        let jpeg: Vec<u8> = image.jpeg_encode(img, 90u32)?
+        let gif: Vec<u8> = image.gif_encode(img)?
+        let webp: Vec<u8> = image.webp_encode(img)?
+        let bmp: Vec<u8> = image.bmp_encode(img)?
+
+        let cases: [(str, [u8]); 5] = [
+            ("pic.png", TINY_PNG),
+            ("pic.jpg", jpeg.view_of()[0..jpeg.len()]),
+            ("pic.gif", gif.view_of()[0..gif.len()]),
+            ("pic.webp", webp.view_of()[0..webp.len()]),
+            ("pic.bmp", bmp.view_of()[0..bmp.len()]),
+        ]
+        for (name, bytes) in cases {
+            let path: str = make_image_file(dir, name, bytes)?
+            let loaded = match load_now(path) { .Some(l) => l, .None => { assert false; return } }
+            assert loaded.meta.dimensions == .Some((4u32, 3u32))
+            match loaded.body {
+                .Picture(p) => {
+                    assert p.width == 4u32 && p.height == 3u32
+                    assert std.buf.view_of(p.rgba).len == 48u64
+                },
+                _ => assert false,
+            }
+        }
+
+        let big_pixels: Vec<u8> = Vec.filled<u8>(1300u64 * 650u64 * 4u64, 180u8)
+        let big = image.Image { w: 1300u32, h: 650u32, pixels: big_pixels }
+        let big_png: Vec<u8> = image.png_encode(big)?
+        let big_path: str = make_image_file(dir, "big.png", big_png.view_of())?
+        let loaded_big = match load_now(big_path) { .Some(l) => l, .None => { assert false; return } }
+        assert loaded_big.meta.dimensions == .Some((1300u32, 650u32))
+        match loaded_big.body {
+            .Picture(p) => {
+                assert p.width == 1200u32 && p.height == 600u32
+                assert std.buf.view_of(p.rgba).len == 1200u64 * 600u64 * 4u64
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "huge_or_hostile_images_fall_back_to_native" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-preview-hostile")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+
+        let huge_header: str = make_image_file(dir, "huge.png", HUGE_PNG_HEADER)?
+        let loaded = match load_now(huge_header) { .Some(l) => l, .None => { assert false; return } }
+        assert loaded.meta.dimensions == .Some((100000u32, 100000u32))
+        assert loaded.body is .Native
+
+        let oversize: str = std.r#test.TempDir.join(td, "oversize.png")?
+        write_file(oversize, b"x")?
+        let fd: std.os.Fd = std.sys.Fs.open(oversize, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.os.ftruncate(mut fd, MAX_IMAGE_BYTES + 1u64)?
+        let loaded_big = match load_now(oversize) { .Some(l) => l, .None => { assert false; return } }
+        assert loaded_big.meta.size == MAX_IMAGE_BYTES + 1u64
+        assert loaded_big.body is .Native
+    }
+}
+
+test "svg_renders_as_picture_with_its_dimensions" {
+    provide { app.World } {
+        let loaded = match load_now("app/preview/fixtures/tiny.svg") {
+            .Some(l) => l,
+            .None => { assert false; return },
+        }
+        assert loaded.meta.dimensions == .Some((4u32, 3u32))
+        match loaded.body {
+            .Picture(p) => {
+                assert p.width == 4u32 && p.height == 3u32
+                let px = std.buf.view_of(p.rgba)
+                assert px.len == 48u64
+                assert px[0u64] > 200u8
+                assert px[1u64] < 120u8
+                assert px[3u64] == 255u8
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "pdf_first_page_rasterizes_or_falls_back_to_native" {
+    provide { app.World } {
+        let loaded = match load_now("app/preview/fixtures/tiny.pdf") {
+            .Some(l) => l,
+            .None => { assert false; return },
+        }
+        let can_draw: bool = (std.os.target() is .MacOs)
+            || std.sys.which("pdftoppm", .BinaryOnly) is .Some(_)
+            || std.sys.which("pdftocairo", .BinaryOnly) is .Some(_)
+        match loaded.body {
+            .Picture(p) => {
+                assert p.width == PDF_PAGE_EDGE_PX && p.height == PDF_PAGE_EDGE_PX
+                assert std.buf.view_of(p.rgba).len == PDF_PAGE_EDGE_PX.to_u64() * PDF_PAGE_EDGE_PX.to_u64() * 4u64
+            },
+            .Native => assert !can_draw,
+            _ => assert false,
+        }
+    }
+}
+
+test "run_sends_one_previewed_and_nothing_once_cancelled" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-preview-run")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "a.txt")?
+        write_file(path, b"hello")?
+
+        let events = std.sync.Channel.unbounded<app.Event>()
+        let ctx: app.Ctx = app.Ctx {
+            id: app.TaskId { n: 5u64 },
+            gauges: app.Gauges.new(),
+            out: events.sink(),
+            wake: app.Wake {},
+        }
+        run(path, ctx)
+        let first = events.try_recv()
+        assert first is .Ok(_)
+        match first {
+            .Ok(event) => {
+                assert event.task.n == 5u64
+                match event.news {
+                    .Previewed(loaded) => {
+                        assert loaded.body is .Text { .. }
+                    },
+                    _ => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+        assert events.try_recv() is .Err(_)
+        app.Ctx.release(move ctx)
+        std.sync.Channel.release<app.Event>(move events)
+
+        let events2 = std.sync.Channel.unbounded<app.Event>()
+        let ctx2: app.Ctx = app.Ctx {
+            id: app.TaskId { n: 6u64 },
+            gauges: app.Gauges.new(),
+            out: events2.sink(),
+            wake: app.Wake {},
+        }
+        ctx2.cancel()
+        run(path, ctx2)
+        assert events2.try_recv() is .Err(_)
+        app.Ctx.release(move ctx2)
+        std.sync.Channel.release<app.Event>(move events2)
+    }
+}
+
+test "folders_media_markdown_and_other_kinds_load" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-preview-kinds")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let folder = match load_now(dir) { .Some(l) => l, .None => { assert false; return } }
+        assert folder.body is .Empty
+
+        let md_path: str = std.r#test.TempDir.join(td, "readme.md")?
+        write_file(md_path, b"# Hello\n")?
+        let md = match load_now(md_path) { .Some(l) => l, .None => { assert false; return } }
+        match md.body {
+            .Markdown { text, truncated } => {
+                assert text == "# Hello\n"
+                assert !truncated
+            },
+            _ => assert false,
+        }
+
+        let audio_path: str = std.r#test.TempDir.join(td, "song.mp3")?
+        write_file(audio_path, b"ID3")?
+        let audio = match load_now(audio_path) { .Some(l) => l, .None => { assert false; return } }
+        assert audio.body is .Media { audio: true }
+
+        let video_path: str = std.r#test.TempDir.join(td, "clip.mp4")?
+        write_file(video_path, b"")?
+        let video = match load_now(video_path) { .Some(l) => l, .None => { assert false; return } }
+        assert video.body is .Media { audio: false }
+
+        let other_path: str = std.r#test.TempDir.join(td, "archive.zip")?
+        write_file(other_path, b"PK")?
+        let other = match load_now(other_path) { .Some(l) => l, .None => { assert false; return } }
+        assert other.body is .Native
+
+        let failed = match load_now(app.join(dir, "missing.txt")) { .Some(l) => l, .None => { assert false; return } }
+        match failed.body {
+            .Failed(msg) => assert msg.contains("Can't read this item:"),
+            _ => assert false,
+        }
+    }
 }
