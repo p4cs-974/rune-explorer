@@ -10,3 +10,2224 @@ pub struct Sort {
     pub column: app.listing.Column = .Name
     pub descending: bool = false
 }
+
+@derive(Eq, Show)
+pub enum LoadState {
+    Loading
+    Done
+    Failed(str)
+}
+
+/// One natural-order sort key: two 64-bit halves of the packed field stream, file flag and
+/// non-ASCII flag, compared high half first.
+@derive(Copy, Eq)
+priv struct SortKey {
+    hi: u64
+    lo: u64
+}
+
+/// Bit 63 of `hi` (bit 127 of the key): the name falls back to `cmp_name`.
+const NON_ASCII_KEY: u64 = 0x8000_0000_0000_0000
+/// Bit 62 of `hi` (bit 126): the entry is a file rather than a folder.
+const FILE_BIT: u64 = 0x4000_0000_0000_0000
+
+/// Digit-range field values used by digit runs. Non-digit ASCII fields are their lowercased
+/// byte values, so keeping run headers in 48..=57 preserves the "digit vs non-digit" ordering
+/// at the same position.
+const RUN_LEN_BASE: u8 = 48
+const RUN_LEN_LONG: u8 = 57
+
+@derive(Copy)
+priv struct KeyBuild {
+    key: SortKey
+    shift: u64
+    left: u64
+}
+
+@inline
+priv fn set_bits(mut key: SortKey, shift: u64, value: u64) {
+    if shift >= 64u64 {
+        key.hi = key.hi | (value << (shift - 64u64))
+    } else if shift + 7u64 <= 64u64 {
+        key.lo = key.lo | (value << shift)
+    } else {
+        let low_bits: u64 = 64u64 - shift
+        key.lo = key.lo | (value << shift)
+        key.hi = key.hi | (value >> low_bits)
+    }
+}
+
+@inline
+priv fn emit_field(mut b: KeyBuild, value: u8) -> bool {
+    if b.left == 0u64 { return false }
+    b.shift -= 7u64
+    set_bits(mut b.key, b.shift, (value & 127u8).to_u64())
+    b.left -= 1u64
+    true
+}
+
+/// Order-preserving, prefix-free code for a non-negative count `n`:
+/// `n = 126 * k + r` becomes `k` fields of 127 followed by one field of `r + 1`.
+/// All fields are nonzero, so the code never collides with zero-fill truncation.
+@inline
+priv fn emit_count(mut b: KeyBuild, n: u64) -> bool {
+    let k: u64 = n / 126u64
+    let r: u8 = (n % 126u64).to_u8()
+    let i: u64 = 0u64
+    while i < k {
+        if !emit_field(mut b, 127u8) { return false }
+        i += 1u64
+    }
+    emit_field(mut b, r + 1u8)
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+@inline
+priv fn is_digit_c(c: u32) -> bool { c >= 48u32 && c <= 57u32 }
+
+@inline
+priv fn name_ascii(name: str) -> bool {
+    let bytes: [u8] = name
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] >= 128u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn name_key(name: str, is_dir: bool) -> SortKey {
+    let base: SortKey = SortKey { hi: if is_dir { 0u64 } else { FILE_BIT }, lo: 0u64 }
+    if !name_ascii(name) {
+        return SortKey { hi: base.hi | NON_ASCII_KEY, lo: 0u64 }
+    }
+    let b: KeyBuild = KeyBuild { key: base, shift: 112u64, left: 16u64 }
+    let bytes: [u8] = name
+    let i: u64 = 0u64
+    while i < bytes.len() && b.left > 0u64 {
+        let ch: u8 = bytes[i]
+        if is_digit(ch) {
+            let start: u64 = i
+            while i < bytes.len() && is_digit(bytes[i]) { i += 1u64 }
+            let run_len: u64 = i - start
+            let z: u64 = 0u64
+            while z < run_len && bytes[start + z] == 48u8 { z += 1u64 }
+            let sig_len: u64 = run_len - z
+            // Run header in the digit range: 48..=56 encode significant length 0..=8
+            // directly; 57 means "length >= 9" followed by the exact length.
+            let ok: bool = if sig_len < 9u64 {
+                emit_field(mut b, RUN_LEN_BASE + sig_len.to_u8())
+            } else {
+                emit_field(mut b, RUN_LEN_LONG) && emit_count(mut b, sig_len - 9u64)
+            }
+            if !ok { break }
+            let k: u64 = z
+            while k < run_len {
+                if !emit_field(mut b, bytes[start + k]) { return b.key }
+                k += 1u64
+            }
+            // Equal values tie-break by fewer leading zeros before continuing.
+            if !emit_count(mut b, z) { break }
+        } else {
+            if !emit_field(mut b, std.text.ascii_lower(ch)) { break }
+            i += 1u64
+        }
+    }
+    b.key
+}
+
+@inline
+priv fn cmp_sort_key(a: SortKey, b: SortKey) -> Ordering {
+    if a.hi != b.hi { if a.hi < b.hi { .Less } else { .Greater } }
+    else if a.lo != b.lo { if a.lo < b.lo { .Less } else { .Greater } }
+    else { .Equal }
+}
+
+@inline
+priv fn cmp_bytes_raw(ab: [u8], bb: [u8]) -> Ordering {
+    let n: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let k: u64 = 0u64
+    while k < n {
+        if ab[k] != bb[k] { return if ab[k] < bb[k] { .Less } else { .Greater } }
+        k += 1u64
+    }
+    if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { .Equal }
+}
+
+@inline
+priv fn cmp_digit_runs(ab: [u8], i: u64, ei: u64, bb: [u8], j: u64, ej: u64) -> Ordering {
+    let za: u64 = i
+    while za < ei && ab[za] == 48u8 { za += 1u64 }
+    let zb: u64 = j
+    while zb < ej && bb[zb] == 48u8 { zb += 1u64 }
+    let sa: u64 = ei - za
+    let sb: u64 = ej - zb
+    if sa != sb { return if sa < sb { .Less } else { .Greater } }
+    let k: u64 = 0u64
+    while k < sa {
+        let x: u8 = ab[za + k]
+        let y: u8 = bb[zb + k]
+        if x != y { return if x < y { .Less } else { .Greater } }
+        k += 1u64
+    }
+    let la: u64 = za - i
+    let lb: u64 = zb - j
+    if la != lb { return if la < lb { .Less } else { .Greater } }
+    .Equal
+}
+
+priv fn cmp_name_ascii(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < ab.len() && j < bb.len() {
+        let x: u8 = ab[i]
+        let y: u8 = bb[j]
+        if is_digit(x) && is_digit(y) {
+            let ei: u64 = i + 1u64
+            while ei < ab.len() && is_digit(ab[ei]) { ei += 1u64 }
+            let ej: u64 = j + 1u64
+            while ej < bb.len() && is_digit(bb[ej]) { ej += 1u64 }
+            let ord: Ordering = cmp_digit_runs(ab, i, ei, bb, j, ej)
+            if ord != .Equal { return ord }
+            i = ei
+            j = ej
+        } else {
+            let lx: u8 = std.text.ascii_lower(x)
+            let ly: u8 = std.text.ascii_lower(y)
+            if lx != ly { return if lx < ly { .Less } else { .Greater } }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    if i < ab.len() { return .Greater }
+    if j < bb.len() { return .Less }
+    cmp_bytes_raw(ab, bb)
+}
+
+/// Allocation-free stream of lowercased scalars with one-scalar lookahead for digit runs.
+@derive(Copy)
+priv struct LowerChars {
+    s: view str
+    at: u64
+    pending_dot: bool
+    has_peek: bool
+    peeked: u32
+}
+
+priv fn LowerChars.new(s: str) -> LowerChars {
+    LowerChars { s: s, at: 0u64, pending_dot: false, has_peek: false, peeked: 0u32 }
+}
+
+priv fn LowerChars.dup(c: LowerChars) -> LowerChars {
+    LowerChars {
+        s: c.s
+        at: c.at
+        pending_dot: c.pending_dot
+        has_peek: c.has_peek
+        peeked: c.peeked
+    }
+}
+
+@inline
+priv fn LowerChars.next(mut c: LowerChars) -> Option<u32> {
+    if c.has_peek {
+        c.has_peek = false
+        return .Some(c.peeked)
+    }
+    if c.pending_dot {
+        c.pending_dot = false
+        return .Some(0x307u32)
+    }
+    if c.at >= c.s.len() { return .None }
+    let d: std.text.Decoded = std.text.decode_char(c.s, c.at)
+    c.at += d.len
+    let cp: u32 = d.c
+    if cp == 0x130u32 {
+        c.pending_dot = true
+        return .Some(0x69u32)
+    }
+    if cp < 128u32 {
+        if cp >= 65u32 && cp <= 90u32 { return .Some(cp + 32u32) }
+        return .Some(cp)
+    }
+    .Some(std.text.lower_char(d.c))
+}
+
+@inline
+priv fn LowerChars.peek(mut c: LowerChars) -> Option<u32> {
+    if !c.has_peek {
+        let v: Option<u32> = c.next()
+        if v is .Some(cp) {
+            c.peeked = cp
+            c.has_peek = true
+        }
+    }
+    if c.has_peek { .Some(c.peeked) } else { .None }
+}
+
+priv fn scan_digit_run_chars(mut cur: LowerChars) -> (u64, u64) {
+    let zeros: u64 = 0u64
+    let sig: u64 = 0u64
+    let seen_nonzero: bool = false
+    while cur.peek() is .Some(c) {
+        if !is_digit_c(c) { break }
+        let _ = cur.next()
+        if !seen_nonzero && c == 48u32 {
+            zeros += 1u64
+        } else {
+            seen_nonzero = true
+            sig += 1u64
+        }
+    }
+    (zeros, sig)
+}
+
+/// Case-insensitive natural name order: runs of ASCII digits compare by numeric value, then
+/// fewer leading zeros first; non-digit chars compare lowercased; digits sort before letters.
+/// Ties are broken by raw bytes.
+priv fn cmp_name(a: str, b: str) -> Ordering {
+    if name_ascii(a) && name_ascii(b) { return cmp_name_ascii(a, b) }
+    let ca: LowerChars = LowerChars.new(a)
+    let cb: LowerChars = LowerChars.new(b)
+    loop {
+        let xa: Option<u32> = ca.peek()
+        let xb: Option<u32> = cb.peek()
+        match (xa, xb) {
+            (.None, .None) => return std.Ord.cmp(a, b),
+            (.None, .Some(_)) => return .Less,
+            (.Some(_), .None) => return .Greater,
+            (.Some(x), .Some(y)) => {
+                if is_digit_c(x) && is_digit_c(y) {
+                    let start_a: LowerChars = LowerChars.dup(ca)
+                    let start_b: LowerChars = LowerChars.dup(cb)
+                    let end_a: LowerChars = LowerChars.dup(ca)
+                    let end_b: LowerChars = LowerChars.dup(cb)
+                    let (za, sa): (u64, u64) = scan_digit_run_chars(mut end_a)
+                    let (zb, sb): (u64, u64) = scan_digit_run_chars(mut end_b)
+                    if sa != sb { return if sa < sb { .Less } else { .Greater } }
+                    if sa > 0u64 {
+                        let da: LowerChars = LowerChars.dup(start_a)
+                        let db: LowerChars = LowerChars.dup(start_b)
+                        let ka: u64 = 0u64
+                        while ka < za { let _ = da.next(); ka += 1u64 }
+                        let kb: u64 = 0u64
+                        while kb < zb { let _ = db.next(); kb += 1u64 }
+                        let ks: u64 = 0u64
+                        while ks < sa {
+                            let da_c: Option<u32> = da.next()
+                            let db_c: Option<u32> = db.next()
+                            if da_c != db_c {
+                                match (da_c, db_c) {
+                                    (.Some(p), .Some(q)) => return if p < q { .Less } else { .Greater },
+                                    (.Some(_), .None) => return .Greater,
+                                    (.None, .Some(_)) => return .Less,
+                                    (.None, .None) => {}
+                                }
+                            }
+                            ks += 1u64
+                        }
+                    }
+                    if za != zb { return if za < zb { .Less } else { .Greater } }
+                    ca = end_a
+                    cb = end_b
+                } else {
+                    let _ = ca.next()
+                    let _ = cb.next()
+                    if x != y { return if x < y { .Less } else { .Greater } }
+                }
+            }
+        }
+    }
+    .Equal
+}
+
+/// Last path segment of an entry name, "" for an empty name or a trailing slash.
+priv fn entry_leaf(name: str) -> str {
+    let i: u64 = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == '/' { return name[i + 1u64..name.len()].clone() }
+    }
+    name.clone()
+}
+
+/// Natural order of two entries' names: by the items' own names, then, for search results from
+/// different folders, by their whole paths.
+@inline
+priv fn cmp_item(a: str, b: str) -> Ordering {
+    let ord: Ordering = cmp_name(entry_leaf(a), entry_leaf(b))
+    if ord != .Equal { return ord }
+    std.Ord.cmp(a, b)
+}
+
+@inline
+priv fn cmp_key(ka: SortKey, a: app.reader.Entry, kb: SortKey, b: app.reader.Entry) -> Ordering {
+    if (ka.hi | kb.hi) & NON_ASCII_KEY == 0u64 {
+        let ord: Ordering = cmp_sort_key(ka, kb)
+        if ord != .Equal { return ord }
+        cmp_item(a.name, b.name)
+    } else {
+        let fka: bool = ka.hi & FILE_BIT != 0u64
+        let fkb: bool = kb.hi & FILE_BIT != 0u64
+        if fka != fkb { return if fka { .Greater } else { .Less } }
+        cmp_item(a.name, b.name)
+    }
+}
+
+@inline
+priv fn cmp_idx(a: u64, b: u64, entries: [app.reader.Entry], keys: [SortKey]) -> Ordering {
+    cmp_key(keys[a], entries[a], keys[b], entries[b])
+}
+
+/// Descending natural name order within each folder/file group.
+@inline
+priv fn cmp_name_desc(a: u64, b: u64, entries: [app.reader.Entry], keys: [SortKey]) -> Ordering {
+    let ka: SortKey = keys[a]
+    let kb: SortKey = keys[b]
+    let fka: bool = ka.hi & FILE_BIT != 0u64
+    let fkb: bool = kb.hi & FILE_BIT != 0u64
+    if fka != fkb { return if fka { .Greater } else { .Less } }
+    let ord: Ordering = if (ka.hi | kb.hi) & NON_ASCII_KEY == 0u64 {
+        cmp_sort_key(kb, ka)
+    } else {
+        .Equal
+    }
+    if ord != .Equal { return ord }
+    cmp_item(entries[b].name, entries[a].name)
+}
+
+@inline
+priv fn cmp_kind_text(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let k: u64 = 0u64
+    while k < n {
+        let x: u8 = std.text.ascii_lower(ab[k])
+        let y: u8 = std.text.ascii_lower(bb[k])
+        if x != y { return if x < y { .Less } else { .Greater } }
+        k += 1u64
+    }
+    if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { .Equal }
+}
+
+priv fn kind_text(e: app.reader.Entry) -> str {
+    match e.kind {
+        .Symlink | .SymlinkDir => "Alias",
+        _ => app.file_types.FileType.kind_text(e.ty),
+    }
+}
+
+@inline
+priv fn cmp_kind(a: app.reader.Entry, b: app.reader.Entry) -> Ordering {
+    cmp_kind_text(kind_text(a), kind_text(b))
+}
+
+@inline
+priv fn cmp_primary(a: app.reader.Entry, b: app.reader.Entry, sort: Sort) -> Ordering {
+    match sort.column {
+        .Name => .Equal,
+        .Kind => cmp_kind(a, b),
+        .Size => std.Ord.cmp(a.size, b.size),
+        .Modified => std.Ord.cmp(a.modified, b.modified),
+    }
+}
+
+@inline
+priv fn cmp_indices(
+    a: u64,
+    b: u64,
+    sort: Sort,
+    entries: [app.reader.Entry],
+    keys: [SortKey],
+) -> Ordering {
+    match sort.column {
+        .Name => {
+            if !sort.descending {
+                cmp_idx(a, b, entries, keys)
+            } else {
+                cmp_name_desc(a, b, entries, keys)
+            }
+        }
+        _ => {
+            let fa: bool = entries[a].kind.is_folder()
+            let fb: bool = entries[b].kind.is_folder()
+            if fa != fb { return if fa { .Less } else { .Greater } }
+            let ord: Ordering = cmp_primary(entries[a], entries[b], sort)
+            let ord: Ordering = if sort.descending { ord.reverse() } else { ord }
+            if ord != .Equal { return ord }
+            cmp_idx(a, b, entries, keys)
+        }
+    }
+}
+
+priv fn merge_visible(
+    old: [u64],
+    mut added: Vec<u64>,
+    sort: Sort,
+    entries: [app.reader.Entry],
+    keys: [SortKey],
+) -> Vec<u64> {
+    added.sort_unstable_by(|a: u64, b: u64| -> Ordering {
+        cmp_indices(a, b, sort, entries, keys)
+    })
+    // Merge the sorted batch into the already-sorted visible order in O(n + k).
+    let merged: Vec<u64> = Vec.with_capacity<u64>(old.len() + added.len())
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < old.len() && j < added.len() {
+        if cmp_indices(old[i], added[j], sort, entries, keys) == .Greater {
+            merged.push(added[j])
+            j += 1u64
+        } else {
+            merged.push(old[i])
+            i += 1u64
+        }
+    }
+    while i < old.len() {
+        merged.push(old[i])
+        i += 1u64
+    }
+    while j < added.len() {
+        merged.push(added[j])
+        j += 1u64
+    }
+    merged
+}
+
+pub struct Listing {
+    priv entries: Vec<app.reader.Entry>
+    priv keys: Vec<SortKey>
+    priv order: Vec<u64>
+    priv show_hidden: bool
+    priv sort: Sort
+    priv selected: Set<str>
+    priv cursor: Option<str>
+    priv anchor: Option<str>
+    priv selected_hint: Option<u64>
+    priv state: LoadState
+    priv version: u64
+}
+
+pub fn Listing.new(show_hidden: bool, sort: Sort) -> Listing {
+    Listing {
+        entries: Vec.new<app.reader.Entry>()
+        keys: Vec.new<SortKey>()
+        order: Vec.new<u64>()
+        show_hidden: show_hidden
+        sort: sort
+        selected: Set.new<str>()
+        cursor: .None
+        anchor: .None
+        selected_hint: .None
+        state: .Loading
+        version: 0u64
+    }
+}
+
+pub fn Listing.push(mut l: Listing, move batch: Vec<app.reader.Entry>) {
+    if batch.len() == 0u64 { return }
+    let base: u64 = l.entries.len()
+    let added: Vec<u64> = Vec.with_capacity<u64>(batch.len())
+    let i: u64 = 0u64
+    for e in move batch {
+        let visible: bool = l.show_hidden || !e.hidden
+        let key: SortKey = name_key(entry_leaf(e.name), e.kind.is_folder())
+        l.keys.push(key)
+        l.entries.push(move e)
+        if visible { added.push(base + i) }
+        i += 1u64
+    }
+    if added.len() == 0u64 { return }
+    let merged: Vec<u64> = {
+        let entries: [app.reader.Entry] = l.entries.view_of()
+        let keys: [SortKey] = l.keys.view_of()
+        let old: [u64] = l.order.view_of()
+        merge_visible(old, mut added, l.sort, entries, keys)
+    }
+    l.order = merged
+    l.version += 1u64
+}
+
+pub fn Listing.finish(mut l: Listing) {
+    if l.state is .Loading { l.state = .Done }
+}
+
+pub fn Listing.fail(mut l: Listing, err: str) {
+    l.state = .Failed(err.clone())
+}
+
+pub fn Listing.load_state(l: Listing) -> view LoadState { l.state }
+
+pub fn Listing.show_hidden(l: Listing) -> bool { l.show_hidden }
+
+pub fn Listing.set_show_hidden(mut l: Listing, on: bool) {
+    l.show_hidden = on
+    l.order.clear()
+    let i: u64 = 0u64
+    while i < l.entries.len() {
+        if on || !l.entries[i].hidden { l.order.push(i) }
+        i += 1u64
+    }
+    sort_order_now(mut l)
+    l.version += 1u64
+}
+
+pub fn Listing.sort(l: Listing) -> Sort { l.sort }
+
+/// Re-sorts the visible rows; the selection (a name) is kept.
+pub fn Listing.set_sort(mut l: Listing, sort: Sort) {
+    l.sort = sort
+    sort_order_now(mut l)
+    l.version += 1u64
+}
+
+pub fn Listing.len(l: Listing) -> u64 { l.order.len() }
+
+pub fn Listing.total(l: Listing) -> u64 { l.entries.len() }
+
+pub fn Listing.get(l: Listing, row: u64) -> view app.reader.Entry {
+    l.entries[l.order[row]]
+}
+
+pub fn Listing.version(l: Listing) -> u64 { l.version }
+
+pub fn Listing.selected(l: Listing) -> Option<str> {
+    if l.cursor is .Some(name) {
+        if l.selected.contains_str(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+pub fn Listing.selected_row(mut l: Listing) -> Option<u64> {
+    if l.cursor is .Some(name) {
+        if l.selected_hint is .Some(row) {
+            if row < l.order.len() && l.entries[l.order[row]].name == name {
+                return .Some(row)
+            }
+        }
+        let row: Option<u64> = l.row_of(name)
+        l.selected_hint = row
+        return row
+    }
+    .None
+}
+
+@inline
+pub fn Listing.is_selected(l: Listing, name: str) -> bool {
+    l.selected.contains_str(name)
+}
+
+/// Every selected name that is visible now, in display order. Hidden or vanished names are left
+/// out.
+pub fn Listing.selected_names(l: Listing) -> Vec<str> {
+    let len: u64 = l.selected.len()
+    if len == 0u64 { return Vec.new<str>() }
+    if len == 1u64 {
+        let items: [str] = l.selected.items_view()
+        let name: str = items[0]
+        if l.row_of(name) is .Some(_) {
+            let out: Vec<str> = Vec.new<str>()
+            out.push(name.clone())
+            return out
+        }
+        return Vec.new<str>()
+    }
+    let cap: u64 = if len < l.order.len() { len } else { l.order.len() }
+    let names: Vec<str> = Vec.with_capacity<str>(cap)
+    let r: u64 = 0u64
+    while r < l.order.len() {
+        let e_name: str = l.entries[l.order[r]].name
+        if l.selected.contains_str(e_name) { names.push(e_name.clone()) }
+        r += 1u64
+    }
+    names
+}
+
+pub fn Listing.selection_len(l: Listing) -> u64 { l.selected.len() }
+
+/// Visible row of the entry named `name`: binary search for Name, scan otherwise.
+pub fn Listing.row_of(l: Listing, name: str) -> Option<u64> {
+    match l.sort.column {
+        .Name => {
+            let n: u64 = l.order.len()
+            let lo: u64 = 0u64
+            let hi: u64 = n
+            let lo2: u64 = lo
+            let hi2: u64 = hi
+            while lo2 < hi2 {
+                let mid: u64 = (lo2 + hi2) / 2u64
+                if l.entries[l.order[mid]].kind.is_folder() { lo2 = mid + 1u64 } else { hi2 = mid }
+            }
+            let dirs: u64 = lo2
+            if bsearch_rows(l, 0u64, dirs, name, l.sort.descending) is .Some(row) {
+                return .Some(row)
+            }
+            bsearch_rows(l, dirs, n, name, l.sort.descending)
+        }
+        _ => {
+            let r: u64 = 0u64
+            while r < l.order.len() {
+                if l.entries[l.order[r]].name == name { return .Some(r) }
+                r += 1u64
+            }
+            .None
+        }
+    }
+}
+
+priv fn bsearch_rows(
+    l: Listing,
+    start: u64,
+    end: u64,
+    name: str,
+    descending: bool,
+) -> Option<u64> {
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        let ord0: Ordering = cmp_item(l.entries[l.order[mid]].name, name)
+        let ord: Ordering = if descending { ord0.reverse() } else { ord0 }
+        match ord {
+            .Less => lo = mid + 1u64,
+            .Greater => hi = mid,
+            .Equal => return .Some(mid),
+        }
+    }
+    .None
+}
+
+priv fn Listing.clear_selection(mut l: Listing) {
+    l.selected.clear()
+    l.cursor = .None
+    l.anchor = .None
+    l.selected_hint = .None
+}
+
+pub fn Listing.select_name(mut l: Listing, name: Option<str>) {
+    l.selected.clear()
+    if name is .Some(n) {
+        let _ = l.selected.insert(n.clone())
+        l.cursor = .Some(n.clone())
+        l.anchor = .Some(n.clone())
+    } else {
+        l.cursor = .None
+        l.anchor = .None
+    }
+    l.selected_hint = .None
+}
+
+pub fn Listing.select_row(mut l: Listing, row: u64) {
+    if l.order.len() == 0u64 { return }
+    let row2: u64 = if row < l.order.len() { row } else { l.order.len() - 1u64 }
+    let name: str = l.entries[l.order[row2]].name.clone()
+    l.selected.clear()
+    let _ = l.selected.insert(name.clone())
+    l.cursor = .Some(name.clone())
+    l.anchor = .Some(name)
+    l.selected_hint = .Some(row2)
+}
+
+pub fn Listing.move_selection(mut l: Listing, delta: i64) {
+    let len: u64 = l.order.len()
+    if len == 0u64 { return }
+    let max: u64 = len - 1u64
+    let row: u64 = match l.selected_row() {
+        .None => 0u64,
+        .Some(cur) => {
+            let target: i64 = cur.to_i64() + delta
+            if target < 0i64 {
+                0u64
+            } else if target > max.to_i64() {
+                max
+            } else {
+                target.to_u64()
+            }
+        }
+    }
+    l.select_row(row)
+}
+
+/// Command-click: add `name` to the selection or take it out; cursor and anchor move to it
+/// either way.
+pub fn Listing.toggle_name(mut l: Listing, name: str) {
+    if l.selected.remove(name) {
+        l.cursor = .Some(name.clone())
+        l.anchor = .Some(name.clone())
+    } else {
+        let _ = l.selected.insert(name.clone())
+        l.anchor = .Some(name.clone())
+        l.cursor = .Some(name.clone())
+    }
+    l.selected_hint = .None
+}
+
+/// Shift-click: select every visible row from the anchor's row to `row`, inclusive. Without a
+/// visible anchor this behaves like `select_row`.
+pub fn Listing.extend_to_row(mut l: Listing, row: u64) {
+    if l.order.len() == 0u64 { return }
+    let row2: u64 = if row < l.order.len() { row } else { l.order.len() - 1u64 }
+    let ar: Option<u64> = if l.anchor is .Some(a) {
+        l.row_of(a)
+    } else {
+        .None
+    }
+    if ar is .None {
+        l.select_row(row2)
+        return
+    }
+    let anchor_row: u64 = ar ?? 0u64
+    let lo: u64 = if anchor_row <= row2 { anchor_row } else { row2 }
+    let hi: u64 = if anchor_row <= row2 { row2 } else { anchor_row }
+    l.selected.clear()
+    l.selected.reserve(hi - lo + 1u64)
+    let r: u64 = lo
+    while r <= hi {
+        let name: str = l.entries[l.order[r]].name.clone()
+        let _ = l.selected.insert(name)
+        r += 1u64
+    }
+    let cursor: str = l.entries[l.order[row2]].name.clone()
+    l.cursor = .Some(cursor)
+    l.selected_hint = .Some(row2)
+}
+
+/// Shift-arrow: extend the range to the cursor's row plus `delta`, clamped.
+pub fn Listing.extend_selection(mut l: Listing, delta: i64) {
+    let len: u64 = l.order.len()
+    if len == 0u64 { return }
+    let row: u64 = match l.selected_row() {
+        .None => 0u64,
+        .Some(row) => {
+            if delta >= 0i64 {
+                let sum: u64 = row.saturating_add(delta.to_u64())
+                if sum < len { sum } else { len - 1u64 }
+            } else {
+                row.saturating_sub(delta.unsigned_abs())
+            }
+        }
+    }
+    l.extend_to_row(row)
+}
+
+/// Selects every visible row; the cursor stays if it is visible, else the first row.
+pub fn Listing.select_all(mut l: Listing) {
+    let len: u64 = l.order.len()
+    if len == 0u64 {
+        l.clear_selection()
+        return
+    }
+    l.selected.clear()
+    l.selected.reserve(len)
+    let r: u64 = 0u64
+    while r < len {
+        let name: str = l.entries[l.order[r]].name.clone()
+        let _ = l.selected.insert(name)
+        r += 1u64
+    }
+    match l.selected_row() {
+        .Some(row) => { l.selected_hint = .Some(row) }
+        .None => {
+            let name: str = l.entries[l.order[0u64]].name.clone()
+            l.cursor = .Some(name.clone())
+            l.anchor = .Some(name)
+            l.selected_hint = .Some(0u64)
+        }
+    }
+}
+
+/// Replaces the selection; cursor and anchor become the first name given.
+pub fn Listing.select_names(mut l: Listing, move names: Vec<str>) {
+    let first: Option<str> = if names.len() > 0u64 { .Some(names[0u64].clone()) } else { .None }
+    l.selected.clear()
+    l.selected.reserve(names.len())
+    for name in move names {
+        let _ = l.selected.insert(move name)
+    }
+    l.cursor = first.clone()
+    l.anchor = first
+    l.selected_hint = .None
+}
+
+priv fn sort_order_now(mut l: Listing) {
+    let n: u64 = l.order.len()
+    if n < 2u64 { return }
+    let sort: Sort = l.sort
+    let order: [u64] = std.buf.slice_mut<u64>(mut l.order.items, 0u64, n)
+    let entries: [app.reader.Entry] = l.entries.view_of()
+    let keys: [SortKey] = l.keys.view_of()
+    order.sort_unstable_by(|a: u64, b: u64| -> Ordering {
+        cmp_indices(a, b, sort, entries, keys)
+    })
+}
+
+/// Applies current settings in one pass: rebuilding the filtered order if show_hidden changed,
+/// then sorting once for the current sort.
+pub fn Listing.apply_settings(mut l: Listing, show_hidden: bool, sort: Sort) {
+    let hidden_changed: bool = l.show_hidden != show_hidden
+    let sort_changed: bool = l.sort != sort
+    if !hidden_changed && !sort_changed { return }
+    l.show_hidden = show_hidden
+    l.sort = sort
+    if hidden_changed {
+        l.order.clear()
+        l.order.reserve(l.entries.len())
+        let i: u64 = 0u64
+        while i < l.entries.len() {
+            if show_hidden || !l.entries[i].hidden { l.order.push(i) }
+            i += 1u64
+        }
+    }
+    sort_order_now(mut l)
+    l.version = l.version.wrapping_add(1u64)
+}
+
+/// Moves selection, cursor and anchor into `dest` (used when restarting a streaming first load
+/// during a refresh request).
+pub fn Listing.transfer_selection(mut l: Listing, mut dest: Listing) {
+    dest.selected = move l.selected
+    l.selected = Set.new<str>()
+    dest.cursor = move l.cursor
+    l.cursor = .None
+    dest.anchor = move l.anchor
+    l.anchor = .None
+    dest.selected_hint = .None
+}
+
+/// Swaps a finished refresh listing in, applying the settings currently on `self`, carrying
+/// selection/cursor/anchor over by name, and applying `select_names` (the names that exist) when
+/// given. The caller reveals the cursor after a selection replacement.
+pub fn Listing.swap_in(mut l: Listing, move fresh: Listing, move select_names: Option<Vec<str>>) {
+    let row: Option<u64> = l.selected_row()
+    swap_in_at(mut l, move fresh, move select_names, row)
+}
+
+priv fn entry_named(entries: [app.reader.Entry], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == name { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn Listing.replace_fields(mut l: Listing, move fresh: Listing) {
+    let Listing {
+        entries,
+        keys,
+        order,
+        show_hidden,
+        sort,
+        selected,
+        cursor,
+        anchor,
+        selected_hint,
+        state,
+        version,
+    } = move fresh
+    l.entries = entries
+    l.keys = keys
+    l.order = order
+    l.show_hidden = show_hidden
+    l.sort = sort
+    l.selected = selected
+    l.cursor = cursor
+    l.anchor = anchor
+    l.selected_hint = selected_hint
+    l.state = state
+    l.version = version
+}
+
+/// `swap_in` with the row the cursor was on, for when its name has changed already.
+priv fn swap_in_at(
+    mut l: Listing,
+    move fresh_in: Listing,
+    move select_names: Option<Vec<str>>,
+    old_cursor_row: Option<u64>,
+) {
+    let old_version: u64 = l.version
+    let old_hint: Option<u64> = l.selected_hint
+    let old_show_hidden: bool = l.show_hidden
+    let old_sort: Sort = l.sort
+    let cursor: Option<str> = move l.cursor
+    l.cursor = .None
+    let anchor: Option<str> = move l.anchor
+    l.anchor = .None
+    let old_selected: Set<str> = move l.selected
+    l.selected = Set.new<str>()
+
+    let fresh: Listing = fresh_in
+    fresh.apply_settings(old_show_hidden, old_sort)
+
+    if select_names is .Some(names) {
+        let existing: Vec<str> = Vec.new<str>()
+        for name in move names {
+            if fresh.row_of(name) is .Some(_) { existing.push(move name) }
+        }
+        fresh.select_names(move existing)
+        fresh.version = old_version.wrapping_add(1u64)
+        l.replace_fields(move fresh)
+        return
+    }
+
+    // Only names still in the folder stay selected: one that came back later must not be
+    // selected already, unseen, when the next Delete arrives.
+    if old_selected.len() > 0u64 {
+        let kept: Set<str> = Set.new<str>()
+        for e in fresh.entries {
+            if old_selected.contains_str(e.name) {
+                let _ = kept.insert(e.name.clone())
+            }
+        }
+        fresh.selected = kept
+    }
+    let cursor_gone: bool = if cursor is .Some(name) {
+        !entry_named(fresh.entries.view_of(), name)
+    } else {
+        false
+    }
+    fresh.anchor = if anchor is .Some(name) {
+        if entry_named(fresh.entries.view_of(), name) { .Some(name.clone()) } else { .None }
+    } else {
+        .None
+    }
+    if !cursor_gone {
+        fresh.cursor = cursor
+        fresh.selected_hint = old_hint
+    } else if fresh.order.len() > 0u64 {
+        // The cursor takes the row the vanished item had, as Finder's does after a delete.
+        let row0: u64 = old_cursor_row ?? 0u64
+        let row: u64 = if row0 < fresh.order.len() {
+            row0
+        } else {
+            fresh.order.len() - 1u64
+        }
+        let name: str = fresh.entries[fresh.order[row]].name.clone()
+        if fresh.selected.len() == 0u64 {
+            let _ = fresh.selected.insert(name.clone())
+            fresh.anchor = .Some(name.clone())
+        }
+        fresh.cursor = .Some(name)
+        fresh.selected_hint = .Some(row)
+    }
+    fresh.version = old_version.wrapping_add(1u64)
+    l.replace_fields(move fresh)
+}
+
+/// Takes over from `shown`, whose rows are on screen: they redraw.
+pub fn Listing.succeed(mut l: Listing, shown: Listing) {
+    l.version = shown.version.wrapping_add(1u64)
+}
+
+priv fn renamed_entry(e: app.reader.Entry, name: str) -> app.reader.Entry {
+    let leaf: str = entry_leaf(name)
+    let old_leaf: str = entry_leaf(e.name)
+    let out: app.reader.Entry = e.clone()
+    out.ty = app.file_types.classify(leaf, e.kind)
+    out.hidden = leaf.starts_with(".") || (e.hidden && !old_leaf.starts_with("."))
+    out.name = name.clone()
+    out
+}
+
+priv fn now_name(now: Vec<(str, str)>, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < now.len() {
+        if now[i].0 == name { return .Some(now[i].1.clone()) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn follow_option(now: Vec<(str, str)>, opt: Option<str>) -> Option<str> {
+    if opt is .Some(name) {
+        .Some(now_name(now, name) ?? name.clone())
+    } else {
+        .None
+    }
+}
+
+/// Follows renamed and vanished items without reading anything again: `now` gives renamed items
+/// as old/new name pairs; one not listed is gone. What was selected stays selected.
+pub fn Listing.amend(mut l: Listing, now: Vec<(str, str)>) {
+    let fresh: Listing = Listing.new(l.show_hidden, l.sort)
+    let kept: Vec<app.reader.Entry> = Vec.with_capacity<app.reader.Entry>(l.entries.len())
+    let i: u64 = 0u64
+    while i < l.entries.len() {
+        let old_name: str = l.entries[i].name.clone()
+        if now_name(now, old_name) is .Some(new_name) {
+            kept.push(renamed_entry(l.entries[i], new_name))
+        }
+        i += 1u64
+    }
+    fresh.push(move kept)
+    let old_state: LoadState = move l.state
+    l.state = .Done
+    fresh.state = old_state
+
+    let old_sel: [str] = l.selected.items_view()
+    let new_selected: Set<str> = Set.new<str>()
+    let k: u64 = 0u64
+    while k < old_sel.len() {
+        let name: str = old_sel[k]
+        let mapped: str = now_name(now, name) ?? name.clone()
+        let _ = new_selected.insert(move mapped)
+        k += 1u64
+    }
+    l.selected = new_selected
+    let row: Option<u64> = l.selected_row()
+    let cur_opt: Option<str> = std.mem.replace(mut l.cursor, .None)
+    l.cursor = follow_option(now, cur_opt)
+    let anc_opt: Option<str> = std.mem.replace(mut l.anchor, .None)
+    l.anchor = follow_option(now, anc_opt)
+    l.selected_hint = .None
+    swap_in_at(mut l, move fresh, .None, row)
+}
+
+pub fn Listing.find_prefix(l: Listing, prefix: str) -> Option<u64> {
+    if prefix.is_empty() { return .None }
+    let want: Vec<u32> = lowered_scalars(prefix)
+    let r: u64 = 0u64
+    while r < l.order.len() {
+        let leaf: str = entry_leaf(l.entries[l.order[r]].name)
+        let it: LowerChars = LowerChars.new(leaf)
+        let ok: bool = true
+        let k: u64 = 0u64
+        while k < want.len() {
+            if it.next() != .Some(want[k]) { ok = false; break }
+            k += 1u64
+        }
+        if ok { return .Some(r) }
+        r += 1u64
+    }
+    .None
+}
+
+priv fn lowered_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    let it: LowerChars = LowerChars.new(s)
+    loop {
+        match it.next() {
+            .Some(c) => out.push(c),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn entry(name: str, kind: app.reader.Kind) -> app.reader.Entry {
+    app.reader.Entry {
+        hidden: name.starts_with(".")
+        name: name.clone()
+        kind: kind
+        ty: app.file_types.classify(name, kind)
+    }
+}
+
+priv fn dir(name: str) -> app.reader.Entry { entry(name, .Dir) }
+
+priv fn file(name: str) -> app.reader.Entry { entry(name, .File) }
+
+priv fn visible(l: Listing) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(l.len())
+    let r: u64 = 0u64
+    while r < l.len() {
+        out.push(l.get(r).name.clone())
+        r += 1u64
+    }
+    out
+}
+
+priv fn assert_names(got: Vec<str>, want: Vec<str>) {
+    assert got.len() == want.len()
+    let i: u64 = 0u64
+    while i < got.len() {
+        assert got[i] == want[i]
+        i += 1u64
+    }
+}
+
+priv fn assert_sorted(input: Vec<str>, expected: Vec<str>) {
+    let l = Listing.new(true, Sort {})
+    let batch: Vec<app.reader.Entry> = Vec.with_capacity<app.reader.Entry>(input.len())
+    for name in input { batch.push(file(name)) }
+    l.push(move batch)
+    assert_names(visible(l), expected)
+}
+
+priv fn all_sorts() -> Vec<Sort> {
+    let out: Vec<Sort> = Vec.new<Sort>()
+    for column in [Column.Name, Column.Kind, Column.Size, Column.Modified] {
+        for descending in [false, true] {
+            out.push(Sort { column: column, descending: descending })
+        }
+    }
+    out
+}
+
+priv fn sample_entries() -> Vec<app.reader.Entry> {
+    let out: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    out.push(app.reader.Entry { modified: 100i64, ..dir("zebra") })
+    out.push(app.reader.Entry { modified: 100i64, ..dir("alpha") })
+    out.push(app.reader.Entry { modified: 300i64, ..entry("beta-link", .SymlinkDir) })
+    out.push(app.reader.Entry { size: 10u64, modified: 100i64, ..file("a.txt") })
+    out.push(app.reader.Entry { size: 30u64, modified: 300i64, ..file("b.txt") })
+    out.push(app.reader.Entry { size: 20u64, modified: 200i64, ..file("c.rs") })
+    out.push(app.reader.Entry { size: 20u64, modified: 200i64, ..file("report.pdf") })
+    out.push(app.reader.Entry { size: 5u64, modified: 400i64, ..file("package.json") })
+    out.push(app.reader.Entry { size: 10u64, modified: 300i64, ..entry("sym", .Symlink) })
+    out
+}
+
+priv fn expected_for(sort: Sort) -> Vec<str> {
+    match sort.column {
+        .Name => if !sort.descending {
+            ["alpha", "beta-link", "zebra", "a.txt", "b.txt", "c.rs", "package.json", "report.pdf", "sym"]
+        } else {
+            ["zebra", "beta-link", "alpha", "sym", "report.pdf", "package.json", "c.rs", "b.txt", "a.txt"]
+        },
+        .Kind => if !sort.descending {
+            ["beta-link", "alpha", "zebra", "sym", "package.json", "report.pdf", "a.txt", "b.txt", "c.rs"]
+        } else {
+            ["alpha", "zebra", "beta-link", "c.rs", "a.txt", "b.txt", "report.pdf", "package.json", "sym"]
+        },
+        .Size => if !sort.descending {
+            ["alpha", "beta-link", "zebra", "package.json", "a.txt", "sym", "c.rs", "report.pdf", "b.txt"]
+        } else {
+            ["alpha", "beta-link", "zebra", "b.txt", "c.rs", "report.pdf", "a.txt", "sym", "package.json"]
+        },
+        .Modified => if !sort.descending {
+            ["alpha", "zebra", "beta-link", "a.txt", "c.rs", "report.pdf", "b.txt", "sym", "package.json"]
+        } else {
+            ["beta-link", "alpha", "zebra", "package.json", "b.txt", "sym", "c.rs", "report.pdf", "a.txt"]
+        },
+    }
+}
+
+@derive(Copy)
+priv struct Rng { seed: u64 }
+
+priv fn Rng.next(mut r: Rng) -> u64 {
+    let x: u64 = r.seed
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    r.seed = x
+    x
+}
+
+priv fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    r.next() % n
+}
+
+const ALPHABET: [u32; 10] = ['a', 'B', 'z', '0', '1', '9', '-', '.', ' ', 233u32]
+
+priv fn gen_name(mut rng: Rng) -> str {
+    let len: u64 = rng.below(31u64)
+    let mode: u64 = rng.below(6u64)
+    let s: str = ""
+    if mode <= 1u64 {
+        // Digit runs of any length (up to 30), naturally including leading zeros.
+        let i: u64 = 0u64
+        while i < len {
+            s.push_byte(((48u64 + rng.below(10u64)) & 127u64).to_u8())
+            i += 1u64
+        }
+    } else if mode == 2u64 {
+        // Short non-digit prefix + a long digit run with controlled leading zeros.
+        let prefix: u64 = rng.below(6u64)
+        if prefix > len { prefix = len }
+        let i: u64 = 0u64
+        while i < prefix {
+            std.text.push_char(mut s, std.text.Char(ALPHABET[rng.below(3u64)]))
+            i += 1u64
+        }
+        let run_len: u64 = len - prefix
+        let zeros: u64 = rng.below(run_len + 1u64)
+        let z: u64 = 0u64
+        while z < zeros {
+            s.push_byte(48u8)
+            z += 1u64
+        }
+        let k: u64 = zeros
+        while k < run_len {
+            s.push_byte(((48u64 + rng.below(10u64)) & 127u64).to_u8())
+            k += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < len {
+            std.text.push_char(mut s, std.text.Char(ALPHABET[rng.below(10u64)]))
+            i += 1u64
+        }
+    }
+    s
+}
+
+test "sort_order" {
+    let l = Listing.new(false, Sort {})
+    let batch: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch.push(file("c"))
+    batch.push(dir("z"))
+    batch.push(file("B"))
+    batch.push(dir("a"))
+    batch.push(file("a"))
+    batch.push(entry("s", .Symlink))
+    batch.push(file("b"))
+    l.push(move batch)
+    assert_names(visible(l), ["a", "z", "a", "B", "b", "c", "s"])
+
+    let l2 = Listing.new(false, Sort {})
+    let batch2: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch2.push(file("c"))
+    batch2.push(file("B"))
+    batch2.push(file("a"))
+    l2.push(move batch2)
+    assert_names(visible(l2), ["a", "B", "c"])
+
+    // Case-insensitive ties fall back to raw bytes: "A" < "a".
+    let l3 = Listing.new(false, Sort {})
+    let batch3: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch3.push(file("a"))
+    batch3.push(file("A"))
+    l3.push(move batch3)
+    assert_names(visible(l3), ["A", "a"])
+}
+
+test "sorts_each_column_in_both_directions" {
+    for sort in all_sorts() {
+        let l = Listing.new(true, sort)
+        l.push(sample_entries())
+        assert_names(visible(l), expected_for(sort))
+    }
+}
+
+priv fn position_of(names: Vec<str>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+test "set_sort_keeps_selection_and_rows_follow_display_order" {
+    let l = Listing.new(false, Sort {})
+    l.push(sample_entries())
+    l.select_name(.Some("report.pdf"))
+    let before: Option<u64> = position_of(visible(l), "report.pdf")
+    assert l.selected_row() == before
+    let version: u64 = l.version()
+    for sort in all_sorts() {
+        l.set_sort(sort)
+        version += 1u64
+        assert l.version() == version
+        assert l.selected() == .Some("report.pdf")
+        let shown: Vec<str> = visible(l)
+        let selected_row: Option<u64> = position_of(shown, "report.pdf")
+        assert l.selected_row() == selected_row
+        let row: u64 = 0u64
+        while row < shown.len() {
+            assert l.row_of(shown[row]) == .Some(row)
+            row += 1u64
+        }
+        let r: u64 = l.selected_row() ?? 0u64
+        assert l.get(r).name == "report.pdf"
+    }
+}
+
+test "hidden_toggle_under_size_descending" {
+    let sort: Sort = Sort { column: .Size, descending: true }
+    let l = Listing.new(false, sort)
+    let batch: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch.push(app.reader.Entry { size: 1u64, ..file("small") })
+    batch.push(app.reader.Entry { size: 100u64, ..entry(".big", .File) })
+    batch.push(app.reader.Entry { size: 50u64, ..file("large") })
+    batch.push(entry(".dir", .Dir))
+    l.push(move batch)
+    assert_names(visible(l), ["large", "small"])
+    let version: u64 = l.version()
+    l.set_show_hidden(true)
+    assert l.version() == version + 1u64
+    // Folders stay first; hidden files sort by size with the rest.
+    assert_names(visible(l), [".dir", ".big", "large", "small"])
+    l.set_show_hidden(false)
+    assert l.version() == version + 2u64
+    assert_names(visible(l), ["large", "small"])
+}
+
+test "natural_order_examples" {
+    assert_sorted(["a10", "B1", "b2", "a2"], ["a2", "a10", "B1", "b2"])
+    assert_sorted(["x2y", "x01y", "x1y"], ["x1y", "x01y", "x2y"])
+    assert_sorted(["report 10.pdf", "report 9.pdf"], ["report 9.pdf", "report 10.pdf"])
+    assert_sorted(["file010", "file10", "file09", "file9"], ["file9", "file09", "file10", "file010"])
+    // Digits sort before letters; punctuation sorts before digits.
+    assert_sorted(["z", "a", "9", "0", "-"], ["-", "0", "9", "a", "z"])
+    // Non-ASCII lowercases by char, with ASCII digit runs still numeric.
+    assert_sorted(["é10", "É2", "e2", "É1"], ["e2", "É1", "É2", "é10"])
+    // Equal lowercase names fall back to raw bytes: "É" < "é".
+    assert_sorted(["é", "É"], ["É", "é"])
+}
+
+test "natural_order_long_numbers_do_not_overflow" {
+    let nine40: str = "file-${std.text.repeat("9", 40u64)}"
+    let one_zero40: str = "file-1${std.text.repeat("0", 40u64)}"
+    let many_zeros: str = "file-${std.text.repeat("0", 30u64)}1"
+    let one: str = "file-1"
+    let l = Listing.new(true, Sort {})
+    let batch: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch.push(file(one_zero40))
+    batch.push(file(nine40))
+    batch.push(file(many_zeros))
+    batch.push(file(one))
+    l.push(move batch)
+    assert_names(visible(l), [
+        one.clone(),
+        many_zeros.clone(),
+        nine40.clone(),
+        one_zero40.clone(),
+    ])
+}
+
+test "row_of_follows_natural_order" {
+    let l = Listing.new(true, Sort {})
+    let batch: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch.push(dir("v10"))
+    batch.push(dir("v2"))
+    batch.push(file("report 10.pdf"))
+    batch.push(file("report 9.pdf"))
+    batch.push(file("b2"))
+    batch.push(file("B1"))
+    batch.push(file("a10"))
+    batch.push(file("a2"))
+    l.push(move batch)
+    let shown: Vec<str> = visible(l)
+    assert_names(shown, [
+        "v2",
+        "v10",
+        "a2",
+        "a10",
+        "B1",
+        "b2",
+        "report 9.pdf",
+        "report 10.pdf",
+    ])
+    let row: u64 = 0u64
+    while row < shown.len() {
+        assert l.row_of(shown[row]) == .Some(row)
+        row += 1u64
+    }
+    assert l.row_of("report 8.pdf") == .None
+    assert l.row_of("v3") == .None
+}
+
+test "natural_key_matches_cmp_name_property" {
+    let rng: Rng = Rng { seed: 0x9E37_79B9_7F4A_7C15 }
+    let i: u64 = 0u64
+    while i < 200_000u64 {
+        let name_a: str = gen_name(mut rng)
+        let name_b: str = gen_name(mut rng)
+        let expected: Ordering = cmp_name(name_a, name_b)
+        let key_a: SortKey = name_key(name_a, false)
+        let key_b: SortKey = name_key(name_b, false)
+        if name_ascii(name_a) && name_ascii(name_b) && key_a != key_b {
+            assert cmp_sort_key(key_a, key_b) == expected
+        }
+        let ea: app.reader.Entry = entry(name_a, .File)
+        let eb: app.reader.Entry = entry(name_b, .File)
+        assert cmp_key(key_a, ea, key_b, eb) == expected
+        i += 1u64
+    }
+
+    // Sorting with the key comparator equals sorting with cmp_name.
+    let names: Vec<str> = Vec.with_capacity<str>(5000u64)
+    let k: u64 = 0u64
+    while k < 5000u64 {
+        names.push(gen_name(mut rng))
+        k += 1u64
+    }
+    let expected: Vec<str> = names.clone()
+    expected.sort_by(|x: str, y: str| -> Ordering { cmp_name(x, y) })
+    let entries: Vec<app.reader.Entry> = Vec.with_capacity<app.reader.Entry>(names.len())
+    let keys: Vec<SortKey> = Vec.with_capacity<SortKey>(names.len())
+    let idx: Vec<u64> = Vec.with_capacity<u64>(names.len())
+    let j: u64 = 0u64
+    while j < names.len() {
+        let e: app.reader.Entry = file(names[j])
+        keys.push(name_key(e.name, false))
+        entries.push(move e)
+        idx.push(j)
+        j += 1u64
+    }
+    idx.sort_unstable_by(|x: u64, y: u64| -> Ordering {
+        cmp_idx(x, y, entries.view_of(), keys.view_of())
+    })
+    let by_key: Vec<str> = Vec.with_capacity<str>(names.len())
+    let q: u64 = 0u64
+    while q < idx.len() {
+        by_key.push(names[idx[q]].clone())
+        q += 1u64
+    }
+    assert_names(by_key, expected)
+
+    let listing = Listing.new(true, Sort {})
+    listing.push(move entries)
+    let listed: Vec<str> = visible(listing)
+    assert_names(listed, expected)
+}
+
+test "streaming_three_batches_equals_one_shot" {
+    let data: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    data.push(file("zeta"))
+    data.push(dir("Docs"))
+    data.push(file(".secret"))
+    data.push(file("alpha"))
+    data.push(dir("music"))
+    data.push(entry(".hidden_dir", .Dir))
+    data.push(file("Beta"))
+    data.push(entry("link", .Symlink))
+
+    let one = Listing.new(false, Sort {})
+    one.push(data.clone())
+    let three = Listing.new(false, Sort {})
+    three.push(data.slice(0u64, 2u64))
+    three.push(data.slice(2u64, 5u64))
+    three.push(data.slice(5u64, data.len()))
+    assert_names(visible(one), visible(three))
+    assert one.len() == three.len()
+    assert one.total() == three.total()
+    assert three.total() == data.len()
+}
+
+test "streaming_three_batches_equals_one_shot_for_every_sort" {
+    let data: Vec<app.reader.Entry> = sample_entries()
+    data.push(entry(".hidden-big", .File))
+    let flagged: app.reader.Entry = app.reader.Entry { hidden: true, ..file("flagged.txt") }
+    data.push(flagged)
+    for sort in all_sorts() {
+        let one = Listing.new(false, sort)
+        one.push(data.clone())
+        let three = Listing.new(false, sort)
+        three.push(data.slice(0u64, 4u64))
+        three.push(data.slice(4u64, 8u64))
+        three.push(data.slice(8u64, data.len()))
+        assert_names(visible(one), visible(three))
+        assert_names(visible(three), expected_for(sort))
+        assert one.len() == three.len()
+        assert one.total() == three.total()
+        assert three.total() == data.len()
+    }
+}
+
+test "hidden_toggle_and_version" {
+    let l = Listing.new(false, Sort {})
+    assert l.version() == 0u64
+    assert l.load_state() is .Loading
+    let batch: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch.push(file("a"))
+    batch.push(file(".h"))
+    batch.push(dir(".hd"))
+    batch.push(file("b"))
+    l.push(move batch)
+    assert l.version() == 1u64
+    assert_names(visible(l), ["a", "b"])
+    assert l.len() == 2u64
+    assert l.total() == 4u64
+
+    // Hidden-only batch changes nothing visible.
+    let hidden_only: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    hidden_only.push(file(".z"))
+    l.push(move hidden_only)
+    assert l.version() == 1u64
+    assert l.len() == 2u64
+    assert l.total() == 5u64
+
+    l.set_show_hidden(true)
+    assert l.version() == 2u64
+    assert_names(visible(l), [".hd", ".h", ".z", "a", "b"])
+    assert l.len() == 5u64
+
+    l.set_show_hidden(false)
+    assert l.version() == 3u64
+    assert_names(visible(l), ["a", "b"])
+
+    l.finish()
+    assert l.load_state() is .Done
+    l.fail("permission denied")
+    match l.load_state() {
+        .Failed(err) => assert err == "permission denied",
+        _ => assert false,
+    }
+}
+
+test "selection_survives_later_pushes" {
+    let l = Listing.new(false, Sort {})
+    let b1: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    b1.push(file("a"))
+    b1.push(file("b"))
+    b1.push(file("d"))
+    l.push(move b1)
+    l.select_name(.Some("d"))
+    assert l.selected() == .Some("d")
+    assert l.selected_row() == .Some(2u64)
+
+    // Rows inserted before the selected one shift it down.
+    let b2: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    b2.push(file("c"))
+    b2.push(file("0"))
+    b2.push(dir("A"))
+    l.push(move b2)
+    assert l.selected() == .Some("d")
+    assert l.selected_row() == .Some(5u64)
+    assert l.get(5u64).name == "d"
+
+    // Selection set before the entry has loaded resolves once it arrives.
+    l.select_name(.Some("zz"))
+    assert l.selected_row() == .None
+    let b3: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    b3.push(file("zz"))
+    l.push(move b3)
+    assert l.selected_row() == .Some(l.len() - 1u64)
+
+    // A hidden selection is not visible.
+    l.select_name(.Some(".h"))
+    let b4: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    b4.push(file(".h"))
+    l.push(move b4)
+    assert l.selected_row() == .None
+    l.set_show_hidden(true)
+    let row: u64 = l.selected_row() ?? 0u64
+    assert l.get(row).name == ".h"
+}
+
+test "move_selection_clamps" {
+    let l = Listing.new(false, Sort {})
+    let batch: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch.push(file("a"))
+    batch.push(file("b"))
+    batch.push(file("c"))
+    l.push(move batch)
+
+    l.move_selection(1i64)
+    assert l.selected() == .Some("a")
+    l.move_selection(2i64)
+    assert l.selected() == .Some("c")
+    l.move_selection(5i64)
+    assert l.selected() == .Some("c")
+    l.move_selection(-10i64)
+    assert l.selected() == .Some("a")
+    l.move_selection(-1i64)
+    assert l.selected() == .Some("a")
+
+    // Invisible selection jumps to row 0.
+    l.select_name(.Some("missing"))
+    l.move_selection(1i64)
+    assert l.selected() == .Some("a")
+
+    // Empty listing: no panic, selection unchanged.
+    let empty = Listing.new(false, Sort {})
+    empty.move_selection(1i64)
+    assert empty.selected() == .None
+    empty.select_row(3u64)
+    assert empty.selected() == .None
+
+    l.select_row(99u64)
+    assert l.selected() == .Some("c")
+}
+
+test "find_prefix" {
+    let l = Listing.new(false, Sort {})
+    let batch: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch.push(file("beta"))
+    batch.push(dir("Banner"))
+    batch.push(file(".baz"))
+    batch.push(file("alpha"))
+    batch.push(file("Bravo"))
+    l.push(move batch)
+    assert l.find_prefix("") == .None
+    // Visible rows: Banner(dir), alpha, beta, Bravo.
+    assert l.find_prefix("ba") == .Some(0u64) // Banner (dir first)
+    assert l.find_prefix("BAN") == .Some(0u64)
+    assert l.find_prefix("be") == .Some(2u64) // beta
+    assert l.find_prefix("br") == .Some(3u64) // Bravo
+    assert l.find_prefix("al") == .Some(1u64)
+    assert l.find_prefix(".") == .None // .baz hidden
+    assert l.find_prefix("nope") == .None
+    l.set_show_hidden(true)
+    // Now: Banner(dir), .baz, alpha, beta, Bravo.
+    assert l.find_prefix(".") == .Some(1u64)
+}
+
+test "name_ascii_detects_utf8" {
+    assert name_ascii("abc")
+    assert !name_ascii("café")
+    assert !name_ascii("É")
+}
+
+test "selection_methods_keep_cursor_anchor_and_single_selection" {
+    let l = Listing.new(false, Sort {})
+    let batch: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch.push(file("a"))
+    batch.push(file("b"))
+    batch.push(file("c"))
+    batch.push(file("d"))
+    l.push(move batch)
+    assert l.selected() == .None
+    assert l.selected_row() == .None
+    assert l.selection_len() == 0u64
+    assert l.selected_names().len() == 0u64
+
+    l.select_name(.Some("b"))
+    assert l.selected() == .Some("b")
+    assert l.selected_row() == .Some(1u64)
+    assert l.selection_len() == 1u64
+    assert_names(l.selected_names(), ["b"])
+    assert l.is_selected("b")
+    assert !l.is_selected("a")
+
+    l.select_row(2u64)
+    assert l.selected() == .Some("c")
+    assert l.selected_row() == .Some(2u64)
+    assert l.selection_len() == 1u64
+    assert_names(l.selected_names(), ["c"])
+
+    l.move_selection(1i64)
+    assert l.selected() == .Some("d")
+    assert l.selected_row() == .Some(3u64)
+    l.move_selection(10i64)
+    assert l.selected() == .Some("d")
+    l.move_selection(-10i64)
+    assert l.selected() == .Some("a")
+    assert l.selected_row() == .Some(0u64)
+
+    l.select_name(.None)
+    assert l.selected() == .None
+    assert l.selected_row() == .None
+    assert l.selection_len() == 0u64
+    assert l.selected_names().len() == 0u64
+    assert !l.is_selected("a")
+
+    l.select_names(["c", "a"])
+    assert l.selected() == .Some("c")
+    assert l.selected_row() == .Some(2u64)
+    assert l.selection_len() == 2u64
+    assert_names(l.selected_names(), ["a", "c"])
+    // Cursor/anchor is the first name given: extending from "c" reaches row 4.
+    l.extend_to_row(3u64)
+    assert l.selected() == .Some("d")
+    assert_names(l.selected_names(), ["c", "d"])
+    assert l.selection_len() == 2u64
+
+    let empty = Listing.new(false, Sort {})
+    empty.select_row(3u64)
+    empty.move_selection(1i64)
+    empty.extend_selection(1i64)
+    empty.extend_to_row(2u64)
+    empty.select_all()
+    assert empty.selected() == .None
+    assert empty.selected_row() == .None
+    assert empty.selection_len() == 0u64
+    assert empty.selected_names().len() == 0u64
+}
+
+test "toggle_name_adds_removes_and_moves_cursor_and_anchor" {
+    let l = Listing.new(false, Sort {})
+    let batch: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch.push(file("a"))
+    batch.push(file("b"))
+    batch.push(file("c"))
+    batch.push(file("d"))
+    batch.push(file(".h"))
+    l.push(move batch)
+
+    l.select_row(1u64) // b
+    l.toggle_name("d")
+    assert l.selected() == .Some("d")
+    assert l.selected_row() == .Some(3u64)
+    assert l.selection_len() == 2u64
+    assert l.is_selected("b")
+    assert l.is_selected("d")
+    assert_names(l.selected_names(), ["b", "d"])
+
+    // Toggling off moves cursor and anchor to the removed name; it is no longer in the
+    // selected set, so selected() is None and it isn't listed.
+    l.toggle_name("b")
+    assert l.selected() == .None
+    assert l.selected_row() == .Some(1u64)
+    assert !l.is_selected("b")
+    assert l.selection_len() == 1u64
+    assert_names(l.selected_names(), ["d"])
+    // Anchor is b, so extending to d selects b..=d again.
+    l.extend_to_row(3u64)
+    assert_names(l.selected_names(), ["b", "c", "d"])
+
+    l.select_name(.None)
+    l.toggle_name("b")
+    assert l.is_selected("b")
+    assert l.selected() == .Some("b")
+    l.toggle_name("b")
+    assert !l.is_selected("b")
+    assert l.selected() == .None
+
+    // Hidden and vanished names can be selected in the set, but selected_names only lists names
+    // visible now.
+    l.select_name(.None)
+    l.toggle_name(".h")
+    assert l.selection_len() == 1u64
+    assert l.selected_names().len() == 0u64
+    l.toggle_name("zz")
+    assert l.selection_len() == 2u64
+    assert l.selected_names().len() == 0u64
+    assert l.selected() == .Some("zz")
+    l.set_show_hidden(true)
+    assert_names(l.selected_names(), [".h"])
+}
+
+test "extend_to_row_and_extend_selection_cover_both_range_directions" {
+    let l = Listing.new(false, Sort {})
+    let batch: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch.push(file("a"))
+    batch.push(file("b"))
+    batch.push(file("c"))
+    batch.push(file("d"))
+    batch.push(file("e"))
+    l.push(move batch)
+
+    // No anchor yet: acts as select_row.
+    l.extend_to_row(2u64)
+    assert l.selected() == .Some("c")
+    assert l.selection_len() == 1u64
+    assert_names(l.selected_names(), ["c"])
+
+    // Anchor c, extend forward.
+    l.extend_to_row(4u64)
+    assert l.selected() == .Some("e")
+    assert l.selected_row() == .Some(4u64)
+    assert_names(l.selected_names(), ["c", "d", "e"])
+    // Anchor is still c, so extending to row 1 selects b..=c.
+    l.extend_to_row(1u64)
+    assert l.selected() == .Some("b")
+    assert l.selected_row() == .Some(1u64)
+    assert_names(l.selected_names(), ["b", "c"])
+    // Anchor c still: extending past the end clamps to row 4.
+    l.extend_to_row(99u64)
+    assert l.selected() == .Some("e")
+    assert l.selection_len() == 3u64
+
+    // Shift-arrows extend from the anchor to cursor + delta, clamped.
+    l.select_row(1u64) // anchor b
+    l.extend_selection(2i64)
+    assert l.selected() == .Some("d")
+    assert_names(l.selected_names(), ["b", "c", "d"])
+    l.extend_selection(-1i64)
+    assert l.selected() == .Some("c")
+    assert_names(l.selected_names(), ["b", "c"])
+    l.extend_selection(-99i64)
+    assert l.selected() == .Some("a")
+    assert_names(l.selected_names(), ["a", "b"])
+    l.extend_selection(99i64)
+    assert l.selected() == .Some("e")
+    assert_names(l.selected_names(), ["b", "c", "d", "e"])
+
+    // An invisible anchor falls back to select_row.
+    l.select_name(.Some("missing"))
+    l.extend_to_row(2u64)
+    assert l.selected() == .Some("c")
+    assert_names(l.selected_names(), ["c"])
+}
+
+test "select_all_selects_visible_rows_and_keeps_a_visible_cursor" {
+    let l = Listing.new(false, Sort {})
+    let batch: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch.push(file("a"))
+    batch.push(file("b"))
+    batch.push(file(".h"))
+    batch.push(file("c"))
+    l.push(move batch)
+    l.select_all()
+    assert l.selection_len() == 3u64
+    assert l.selected() == .Some("a")
+    assert l.selected_row() == .Some(0u64)
+    assert_names(l.selected_names(), ["a", "b", "c"])
+    assert !l.is_selected(".h")
+
+    l.select_row(1u64) // b
+    l.select_all()
+    assert l.selected() == .Some("b")
+    assert l.selected_row() == .Some(1u64)
+    assert l.selection_len() == 3u64
+
+    // A cursor that isn't visible falls back to the first row.
+    l.select_name(.Some(".h"))
+    l.select_all()
+    assert l.selected() == .Some("a")
+    assert l.selected_row() == .Some(0u64)
+    assert l.selection_len() == 3u64
+    assert_names(l.selected_names(), ["a", "b", "c"])
+
+    l.set_show_hidden(true)
+    l.select_all()
+    assert l.selection_len() == 4u64
+    assert l.is_selected(".h")
+    assert_names(l.selected_names(), [".h", "a", "b", "c"])
+}
+
+test "selection_survives_sort_change_and_skips_hidden_or_vanished_names" {
+    let l = Listing.new(false, Sort {})
+    l.push(sample_entries())
+    let hb: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    hb.push(file(".hidden"))
+    l.push(move hb)
+    l.select_names(["report.pdf", ".hidden", "a.txt"])
+    assert l.selected() == .Some("report.pdf")
+    assert l.selection_len() == 3u64
+    assert_names(l.selected_names(), ["a.txt", "report.pdf"])
+    assert l.is_selected(".hidden")
+    assert !l.is_selected("missing")
+
+    for sort in all_sorts() {
+        l.set_sort(sort)
+        assert l.selected() == .Some("report.pdf")
+        assert l.selection_len() == 3u64
+        assert l.is_selected("a.txt")
+        assert l.is_selected("report.pdf")
+        let expected: Vec<str> = Vec.new<str>()
+        let shown: Vec<str> = visible(l)
+        for name in shown {
+            if name == "a.txt" || name == "report.pdf" { expected.push(name.clone()) }
+        }
+        assert_names(l.selected_names(), expected)
+        assert l.selected_row() == l.row_of("report.pdf")
+    }
+
+    l.set_show_hidden(true)
+    let names: Vec<str> = l.selected_names()
+    let found: bool = false
+    for n in names { if n == ".hidden" { found = true } }
+    assert found
+    assert names.len() == 3u64
+}
+
+priv fn push_hex8(mut s: str, v: u64) {
+    let i: u64 = 8u64
+    while i > 0u64 {
+        i -= 1u64
+        let nib: u64 = (v >> (i * 4u64)) & 15u64
+        s.push_byte(std.enc.hex_digit_lower(nib) & 127u8)
+    }
+}
+
+test "push_100k_doubling_batches" {
+    let l = Listing.new(false, Sort {})
+    let total: u64 = 100_000u64
+    let elapsed: u64 = provide { std.sys.Clock.Live } {
+        let t = std.time.Timer.start()
+        let pushed: u64 = 0u64
+        let batch: u64 = 256u64
+        let seed: u32 = 0x1234_5678u32
+        while pushed < total {
+            let remaining: u64 = total - pushed
+            let n: u64 = if batch < remaining { batch } else { remaining }
+            let v: Vec<app.reader.Entry> = Vec.with_capacity<app.reader.Entry>(n)
+            let j: u64 = 0u64
+            while j < n {
+                seed = seed.wrapping_mul(1_664_525u32).wrapping_add(1_013_904_223u32)
+                let name: str = "entry_"
+                std.text.push_u64_pad_start(mut name, pushed, 6u64, std.text.Char(48))
+                name.push("_")
+                push_hex8(mut name, seed.to_u64())
+                if seed % 17u32 == 0u32 { v.push(dir(name)) } else { v.push(file(name)) }
+                pushed += 1u64
+                j += 1u64
+            }
+            l.push(move v)
+            let doubled: u64 = batch * 2u64
+            batch = if doubled < 8192u64 { doubled } else { 8192u64 }
+        }
+        t.elapsed_ms()
+    }
+    dbg(elapsed)
+    assert l.len() == total
+    assert l.total() == total
+    assert elapsed < 10_000u64
+}
+
+priv fn bench_entries() -> Vec<app.reader.Entry> {
+    let entries: Vec<app.reader.Entry> = Vec.with_capacity<app.reader.Entry>(101_000u64)
+    let i: u64 = 1u64
+    while i <= 100_000u64 {
+        let name: str = "file-"
+        std.text.push_u64_pad_start(mut name, i, 6u64, std.text.Char(48))
+        name.push(".txt")
+        entries.push(file(name))
+        i += 1u64
+    }
+    let d: u64 = 1u64
+    while d <= 1000u64 {
+        let name: str = "dir-"
+        std.text.push_u64_pad_start(mut name, d, 5u64, std.text.Char(48))
+        entries.push(dir(name))
+        d += 1u64
+    }
+    // Deterministic Fisher-Yates shuffle to approximate readdir order.
+    let seed: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let k: u64 = entries.len()
+    while k > 1u64 {
+        k -= 1u64
+        seed = seed ^ (seed << 13u64)
+        seed = seed ^ (seed >> 7u64)
+        seed = seed ^ (seed << 17u64)
+        let j: u64 = seed % (k + 1u64)
+        entries.swap(k, j)
+    }
+    entries
+}
+
+/// Split into the reader's doubling batches: 256, 512, ..., 8192.
+priv fn bench_batches(move entries: Vec<app.reader.Entry>) -> Vec<Vec<app.reader.Entry>> {
+    let batches: Vec<Vec<app.reader.Entry>> = Vec.new<Vec<app.reader.Entry>>()
+    let current: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    let size: u64 = 256u64
+    for e in move entries {
+        current.push(move e)
+        if current.len() == size {
+            batches.push(move current)
+            current = Vec.new<app.reader.Entry>()
+            let doubled: u64 = size * 2u64
+            size = if doubled < 8192u64 { doubled } else { 8192u64 }
+        }
+    }
+    if current.len() > 0u64 { batches.push(move current) }
+    batches
+}
+
+priv fn time_pushes(
+    label: str,
+    sort: Sort,
+    move batches: Vec<Vec<app.reader.Entry>>,
+) -> Listing needs { std.sys.Clock } {
+    let l: Listing = Listing.new(false, sort)
+    let total: u64 = 0u64
+    let worst: u64 = 0u64
+    let worst_batch: u64 = 0u64
+    for batch in move batches {
+        let n: u64 = batch.len()
+        let t = std.time.Timer.start()
+        l.push(move batch)
+        let d: u64 = t.elapsed_ms()
+        total += d
+        if d > worst {
+            worst = d
+            worst_batch = n
+        }
+    }
+    dbg(label.clone())
+    dbg(total)
+    dbg(worst)
+    dbg(worst_batch)
+    dbg(l.len())
+    assert l.len() == 101_000u64
+    l
+}
+
+/// Release-mode micro-benchmark for `Listing.push` alone, using the fixture's 101k names in
+/// shuffled (readdir-like) order and the reader's doubling batch sizes.
+test "bench_push_101k" {
+    provide { std.sys.Clock.Live } {
+        let l = time_pushes("bench_push_101k", Sort {}, bench_batches(bench_entries()))
+        assert l.len() == 101_000u64
+    }
+}
+
+/// Sibling benchmark with varying file sizes, sorted by Size descending.
+test "bench_push_101k_size_desc" {
+    provide { std.sys.Clock.Live } {
+        let entries: Vec<app.reader.Entry> = bench_entries()
+        let i: u64 = 0u64
+        while i < entries.len() {
+            if !entries[i].kind.is_folder() {
+                entries[i].size = (i % 1000u64) * 10u64
+            }
+            i += 1u64
+        }
+        let sort: Sort = Sort { column: .Size, descending: true }
+        let l = time_pushes("bench_push_101k_size_desc", sort, bench_batches(move entries))
+        assert l.len() == 101_000u64
+    }
+}
+
+priv fn median_u64(mut values: Vec<u64>) -> u64 {
+    values.sort()
+    if values.len() == 0u64 { return 0u64 }
+    values[values.len() / 2u64]
+}
+
+/// Release-mode micro-benchmark for a 100k-row `select_all` and refresh swap.
+test "bench_select_all_and_swap_100k" {
+    provide { std.sys.Clock.Live } {
+        let entries: Vec<app.reader.Entry> = bench_entries()
+        let count: u64 = entries.len()
+
+        let l = Listing.new(false, Sort {})
+        l.push(entries.clone())
+        let select_times: Vec<u64> = Vec.new<u64>()
+        let s: u64 = 0u64
+        while s < 5u64 {
+            let start = std.time.Timer.start()
+            l.select_all()
+            select_times.push(start.elapsed_ms())
+            assert l.selection_len() == count
+            s += 1u64
+        }
+        let _ = dbg(median_u64(mut select_times))
+
+        let swap_times: Vec<u64> = Vec.new<u64>()
+        let w: u64 = 0u64
+        while w < 5u64 {
+            let old = Listing.new(false, Sort {})
+            old.push(entries.clone())
+            old.select_all()
+            let fresh = Listing.new(false, Sort {})
+            fresh.push(entries.clone())
+            fresh.finish()
+            let start = std.time.Timer.start()
+            old.swap_in(move fresh, .None)
+            swap_times.push(start.elapsed_ms())
+            assert old.selection_len() == count
+            assert old.selected() == .Some("dir-00001")
+            w += 1u64
+        }
+        let _ = dbg(median_u64(mut swap_times))
+    }
+}
+
+/// Sorting 100,000 names through the packed sort key, timed in a release build.
+test "bench_sort_100k" {
+    let entries: Vec<app.reader.Entry> = Vec.with_capacity<app.reader.Entry>(100_000u64)
+    let i: u64 = 1u64
+    while i <= 100_000u64 {
+        let name: str = "file-"
+        std.text.push_u64_pad_start(mut name, i, 6u64, std.text.Char(48))
+        name.push(".txt")
+        entries.push(file(name))
+        i += 1u64
+    }
+    let seed: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let k: u64 = entries.len()
+    while k > 1u64 {
+        k -= 1u64
+        seed = seed ^ (seed << 13u64)
+        seed = seed ^ (seed >> 7u64)
+        seed = seed ^ (seed << 17u64)
+        let j: u64 = seed % (k + 1u64)
+        entries.swap(k, j)
+    }
+    let l = Listing.new(false, Sort {})
+    let elapsed: u64 = provide { std.sys.Clock.Live } {
+        let t = std.time.Timer.start()
+        l.push(move entries)
+        t.elapsed_ms()
+    }
+    dbg(elapsed)
+    assert l.len() == 100_000u64
+    assert l.get(0u64).name == "file-000001.txt"
+    assert l.get(99_999u64).name == "file-100000.txt"
+    assert elapsed < 10_000u64
+}
+
+
+test "amend_follows_renames_and_removals" {
+    let l = Listing.new(false, Sort {})
+    let batch: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    batch.push(file("a"))
+    batch.push(file("b"))
+    batch.push(file("c"))
+    batch.push(file(".h"))
+    l.push(move batch)
+    l.select_names(["b", "a"])
+    assert l.selected() == .Some("b")
+    let pairs: Vec<(str, str)> = [("b", "b2"), ("a", "a2")]
+    l.amend(pairs)
+    assert l.selected() == .Some("b2")
+    assert l.selection_len() == 2u64
+    assert_names(l.selected_names(), ["a2", "b2"])
+    assert l.selected_row() == l.row_of("b2")
+    assert l.total() == 2u64
+
+    // A vanished cursor takes the row it had; vanished items are dropped.
+    let l2 = Listing.new(false, Sort {})
+    let b2: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    b2.push(file("a"))
+    b2.push(file("b"))
+    b2.push(file("c"))
+    l2.push(move b2)
+    l2.select_all()
+    l2.select_row(1u64)
+    l2.amend([])
+    assert l2.total() == 0u64
+    assert l2.selected() == .None
+    assert l2.selection_len() == 0u64
+}
+
+test "swap_in_carries_selection_and_select_names_filters_existing" {
+    let old = Listing.new(false, Sort {})
+    let b1: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    b1.push(file("a"))
+    b1.push(file("b"))
+    old.push(move b1)
+    old.select_name(.Some("b"))
+    let v: u64 = old.version()
+
+    let fresh = Listing.new(false, Sort {})
+    let b2: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    b2.push(file("c"))
+    b2.push(file("a"))
+    fresh.push(move b2)
+    fresh.finish()
+    old.swap_in(move fresh, .Some(["a", "zz", "c"]))
+    assert old.version() == v + 1u64
+    assert old.selected() == .Some("a")
+    assert_names(old.selected_names(), ["a", "c"])
+}
+
+test "swap_in_none_carries_names_by_name" {
+    let old = Listing.new(false, Sort {})
+    let b1: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    b1.push(file("a"))
+    b1.push(file("b"))
+    old.push(move b1)
+    old.select_names(["a", "b"])
+    old.select_row(0u64)
+
+    let fresh = Listing.new(false, Sort {})
+    let b2: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    b2.push(file("b"))
+    b2.push(file("c"))
+    fresh.push(move b2)
+    fresh.finish()
+    old.swap_in(move fresh, .None)
+    assert old.selected() == .Some("b")
+    assert old.selected_row() == .Some(0u64)
+    assert old.is_selected("b")
+    assert !old.is_selected("a")
+}
+
+test "transfer_selection_moves_selection_cursor_and_anchor" {
+    let old = Listing.new(false, Sort {})
+    let b: Vec<app.reader.Entry> = Vec.new<app.reader.Entry>()
+    b.push(file("a"))
+    b.push(file("b"))
+    old.push(move b)
+    old.select_name(.Some("b"))
+    let dest = Listing.new(false, Sort {})
+    old.transfer_selection(mut dest)
+    assert old.selected() == .None
+    assert old.selection_len() == 0u64
+    assert dest.selection_len() == 1u64
+    assert dest.selected_row() == dest.row_of("b")
+}
