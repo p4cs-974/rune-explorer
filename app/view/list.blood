@@ -1,0 +1,452 @@
+/// A Pane panel: its search bar, column header, and scrolling file list.
+namespace app.view
+
+pub fn pane_panel(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    wi: u64,
+    pane: app.pane.Pane,
+    focused: bool,
+    pane_w: f32,
+    dark: bool,
+    t: ui.Theme
+) needs { app.World } {
+    let win = s.windows[wi]
+    let id: app.pane.PaneId = pane.id
+    let dropping: bool = match win.drop_over {
+        .Some((pid, .None)) => pid == id,
+        _ => false,
+    }
+    let lit: bool = focused || dropping
+    let panel_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: if lit { 2.0 } else { 1.0 }
+        border: .Some(if lit { t.accent } else { t.border })
+        radius: 12.0
+        corners: .Rounded
+        clip_children: true
+    })
+    v.col(pane.panel_key(), ui.Box {
+        w: .Fill
+        h: .Fill
+        min_w: 0.0
+        min_h: 0.0
+        style: panel_st
+    }, |mut v| {
+        v.on_click(win_msg(win_id, .FocusPane(id)))
+        if pane.search is .Some(search) {
+            search_bar(mut v, win_id, pane, search, dark, t)
+        }
+        if pane.listing.load_state() is .Failed(err) {
+            message(mut v, err, t)
+        } else {
+            header_row(mut v, win_id, s, pane, pane_w, t)
+            file_list(mut v, win_id, s, wi, pane, pane_w, dark, t)
+        }
+    })
+}
+
+fn message(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    text: str,
+    t: ui.Theme
+) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+        pad: ui.Insets.all(16.0)
+    })
+    v.col("message", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+        v.text("message-text", text, st)
+    })
+}
+
+fn search_bar(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    pane: app.pane.Pane,
+    search: app.pane.Search,
+    dark: bool,
+    t: ui.Theme
+) {
+    let tokens = tokens_of(dark)
+    let style = field_style(mut v, t)
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style }
+    let field_key: str = app.pane.search_field_key(pane.id)
+    let bar_st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    v.col("search", ui.Box { w: .Fill, gap: 6.0, style: bar_st }, |mut v| {
+        v.row("search-row", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center }, |mut v| {
+            v.field(field_key, "Search", search.edit.text, spec, |move next| {
+                win_msg(win_id, .SearchInput(move next))
+            })
+            let mode_choice: u64 = match search.what {
+                .Names => 0u64,
+                .Contents => 1u64,
+            }
+            ui.kit.segments(
+                mut v, "search-what", ["Names", "Contents"], mode_choice, 150.0, tokens,
+                |picked| {
+                    let what: app.search.What = if picked == 0u64 { .Names } else { .Contents }
+                    win_msg(win_id, .SearchMode(what))
+                }
+            )
+            let close_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(t.border)
+                pressed_bg: .Some(t.accent.with_alpha(0.2))
+                color: .Some(t.muted)
+                radius: 5.0
+                corners: .Rounded
+                pad: ui.Insets.xy(8.0, 4.0)
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+            })
+            v.button_styled("search-close", "Close", close_st, win_msg(win_id, .SearchClose))
+        })
+        v.row("search-status-row", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }, |mut v| {
+            let status_st = v.style(ui.Style {
+                font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                color: .Some(t.muted)
+            })
+            v.text_box("search-status", search_status(pane, search), .Fill, .Hug, status_st)
+            if !pane.listing.show_hidden() {
+                let hidden_st = v.style(ui.Style {
+                    bg: .Some(t.bg)
+                    hover_bg: .Some(t.border)
+                    color: .Some(t.muted)
+                    radius: 5.0
+                    corners: .Rounded
+                    pad: ui.Insets.xy(7.0, 3.0)
+                    font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+                })
+                v.button_styled("search-hidden", "Include Hidden Files", hidden_st, win_msg(win_id, .ToggleHidden))
+            }
+                    })
+    })
+}
+
+fn search_status(pane: app.pane.Pane, search: app.pane.Search) -> str {
+    let out: str = ""
+    if pane.is_searching() {
+        out = "Searching…"
+    } else if pane.results_shown() {
+        let n: u64 = pane.listing.len()
+        if n == 0u64 {
+            out = "Nothing found."
+        } else if n == 1u64 {
+            out = "1 result."
+        } else {
+            out = "${n} results."
+        }
+    } else {
+        out = match search.what {
+            .Names => "Searches this folder and everything below it.",
+            .Contents => "Searches the text files in this folder and below it.",
+        }
+    }
+    if !pane.listing.show_hidden() {
+        out = "${out} Hidden files are left out."
+    }
+    if search.summary is .Some(summary) {
+        if summary.capped {
+            out = "${out} Stopped at 100,000 results: type more to narrow it down."
+        }
+        if summary.unreadable == 1u64 {
+            out = "${out} 1 item couldn’t be read."
+        } else if summary.unreadable > 1u64 {
+            out = "${out} ${summary.unreadable} items couldn’t be read."
+        }
+        if summary.not_downloaded == 1u64 {
+            out = "${out} 1 iCloud item isn’t on this Mac."
+        } else if summary.not_downloaded > 1u64 {
+            out = "${out} ${summary.not_downloaded} iCloud items aren’t on this Mac."
+        }
+        if summary.stopped_early {
+            out = "${out} The Blood Tools stopped early, so there may be more."
+        }
+        if summary.blood_failed is .Some(why) {
+            out = "${out} The built-in search did this, not the Blood Tools. ${why}"
+        }
+    }
+    out
+}
+
+fn header_row(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    pane: app.pane.Pane,
+    pane_w: f32,
+    t: ui.Theme
+) {
+    let widths = s.prefs.widths
+    let sort = s.prefs.sort
+    let kind_w: f32 = if pane_w >= 560.0 { widths.kind } else if pane_w >= 360.0 { 84.0 } else { 0.0 }
+    let size_w: f32 = if pane_w >= 360.0 { widths.size } else { 56.0 }
+    let mod_w: f32 = if pane_w >= 500.0 { widths.modified } else if pane_w >= 340.0 { 100.0 } else { 0.0 }
+    let row_st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    v.row("header", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: HEADER_H }
+        gap: 10.0
+        align: .Center
+        style: row_st
+    }, |mut v| {
+        header_cell(mut v, win_id, "header-name", "Name", .Name, sort, .Fill, false, t)
+        if kind_w > 0.0 {
+            header_cell(mut v, win_id, "header-kind", "Kind", .Kind, sort, .Fixed { pt: kind_w }, false, t)
+        }
+        header_cell(mut v, win_id, "header-size", "Size", .Size, sort, .Fixed { pt: size_w }, true, t)
+        if mod_w > 0.0 {
+            header_cell(mut v, win_id, "header-modified", "Modified", .Modified, sort, .Fixed { pt: mod_w }, true, t)
+        }
+    })
+}
+
+fn header_cell(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    key: str,
+    label: str,
+    column: app.listing.Column,
+    sort: app.listing.Sort,
+    width: ui.Sizing,
+    end: bool,
+    t: ui.Theme
+) {
+    let sorted: bool = sort.column == column
+    let arrow: str = if sorted {
+        if sort.descending { " ▼" } else { " ▲" }
+    } else {
+        ""
+    }
+    let text: str = "${label}${arrow}"
+    let f = if end {
+        ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Right)
+    } else {
+        ui.Font.sized(11.5, ui.FACE_MEDIUM)
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.surface)
+        pressed_bg: .Some(t.border)
+        color: .Some(if sorted { t.text } else { t.muted })
+        radius: 4.0
+        corners: .Rounded
+        pad: ui.Insets.xy(4.0, 3.0)
+        font: f
+    })
+    v.button_box(key, text, width, .Fixed { pt: 20.0 }, st, win_msg(win_id, .SortBy(column)))
+}
+
+fn file_list(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    wi: u64,
+    pane: app.pane.Pane,
+    pane_w: f32,
+    dark: bool,
+    t: ui.Theme
+) needs { app.World } {
+    let widths = s.prefs.widths
+    let kind_w: f32 = if pane_w >= 560.0 { widths.kind } else if pane_w >= 360.0 { 84.0 } else { 0.0 }
+    let size_w: f32 = if pane_w >= 360.0 { widths.size } else { 56.0 }
+    let mod_w: f32 = if pane_w >= 500.0 { widths.modified } else if pane_w >= 340.0 { 100.0 } else { 0.0 }
+    let rows_h: f32 = if pane.results_shown() { RESULT_H } else { ROW_H }
+    let count: u64 = pane.listing.len()
+    let _ = wi
+    v.col("list-wrap", ui.Box { w: .Fill, h: .Fill, min_h: 0.0 }, |mut v| {
+        v.scroll(pane.list_key(), ui.Box {
+            w: .Fill
+            h: .Fill
+            min_h: 0.0
+            pad: ui.Insets.xy(6.0, 6.0)
+        }, |mut v| {
+            let list_col_st = v.style(ui.Style { pad: ui.Insets.zero() })
+            v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: list_col_st }, |mut v| {
+                if count == 0u64 {
+                    let empty_st = v.style(ui.Style {
+                        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+                        color: .Some(t.muted)
+                        pad: ui.Insets.all(18.0)
+                    })
+                    let msg: str = if pane.results_shown() { "Nothing found." } else { "This folder is empty." }
+                    v.text("empty", msg, empty_st)
+                }
+                for i in 0..count {
+                    let e = pane.listing.get(i)
+                    file_row(
+                        mut v, win_id, s, wi, pane, i, e, kind_w, size_w, mod_w,
+                        rows_h, dark, t
+                    )
+                }
+            })
+            if pane.rename is .None {
+                v.on_input(|move ev| area_input(win_id, pane.id, move ev))
+            }
+        })
+    })
+}
+
+fn file_row(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    wi: u64,
+    pane: app.pane.Pane,
+    row_ix: u64,
+    e: app.reader.Entry,
+    kind_w: f32,
+    size_w: f32,
+    mod_w: f32,
+    row_h: f32,
+    dark: bool,
+    t: ui.Theme
+) needs { app.World } {
+    let selected: bool = pane.listing.is_selected(e.name)
+    let cut: bool = app.state.State.is_cut(s, pane.location(), e.name)
+    let dropping: bool = match s.windows[wi].drop_over {
+        .Some((pid, .Some(into))) => pid == pane.id && into == e.name,
+        _ => false,
+    }
+    let bg: ui.Color = if selected {
+        t.accent.with_alpha(0.16)
+    } else if dropping {
+        t.accent.with_alpha(0.12)
+    } else {
+        ui.Color.clear()
+    }
+    let hover_bg: ui.Color = if selected {
+        t.accent.with_alpha(0.22)
+    } else {
+        t.surface
+    }
+    let row_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(t.accent.with_alpha(0.24))
+        border_w: if dropping { 2.0 } else { 0.0 }
+        border: .Some(t.accent)
+        radius: 6.0
+        corners: .Rounded
+        pad: ui.Insets.xy(10.0, 0.0)
+        opacity: if cut { 0.5 } else { 1.0 }
+    })
+    let name_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let where_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let cell_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let num_st = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right)
+        color: .Some(t.muted)
+    })
+    let kind_text: str = match e.kind {
+        .Symlink | .SymlinkDir => "Alias",
+        _ => e.ty.kind_text(),
+    }
+    let size_text: str = if e.kind.is_folder() {
+        "--"
+    } else {
+        app.format.size(e.size)
+    }
+    let modified_text: str = app.format.date(e.modified, pane.today)
+    let renaming: bool = match pane.rename {
+        .Some(rename) => rename.name == e.name,
+        .None => false,
+    }
+    let row_name: str = e.name.clone()
+    let leaf_text: str = "${e.leaf()}"
+    v.row_at("row", row_ix, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: row_h }
+        gap: 10.0
+        align: .Center
+        style: row_st
+    }, |mut v| {
+        if !renaming {
+            v.on_click(win_msg(win_id, .SelectItem { pane: pane.id, name: row_name.clone() }))
+        }
+        let tint: ui.Color = e.ty.tint(dark)
+        app.icons.draw(mut v, "icon", e.ty.icon(), 16.0, tint)
+        if renaming {
+            let .Some(rename) = pane.rename else { return }
+            let style = field_style(mut v, t)
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 24.0 }, style }
+            v.col("rename-col", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }, |mut v| {
+                v.field(app.pane.RENAME_FIELD, "Name", rename.edit.text, spec, |move next| {
+                    win_msg(win_id, .RenameInput(move next))
+                })
+                if rename.refused is .Some(why) {
+                    let why_st = v.style(ui.Style {
+                        font: ui.Font.sized(10.5, ui.FACE_REGULAR)
+                        color: .Some(t.accent)
+                    })
+                    v.text("rename-refused", why, why_st)
+                }
+            })
+        } else if pane.results_shown() {
+            v.col("name-col", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }, |mut v| {
+                v.text_box("name", leaf_text, .Fill, .Hug, name_st)
+                v.text_box("where", where_found(e), .Fill, .Hug, where_st)
+            })
+        } else {
+            v.text_box("name", leaf_text, .Fill, .Hug, name_st)
+        }
+        if kind_w > 0.0 {
+            v.text_box("kind", kind_text, .Fixed { pt: kind_w }, .Hug, cell_st)
+        }
+        v.text_box("size", size_text, .Fixed { pt: size_w }, .Hug, num_st)
+        if mod_w > 0.0 {
+            v.text_box("modified", modified_text, .Fixed { pt: mod_w }, .Hug, num_st)
+        }
+    })
+    if !renaming {
+        v.on_input(|move ev| row_input(win_id, pane.id, row_name, move ev))
+    }
+}
+
+fn where_found(e: app.reader.Entry) -> str {
+    let name: str = e.name.clone()
+    let slash: Option<u64> = find_last_slash(name)
+    let folder: str = match slash {
+        .Some(at) => name[0u64..at].clone(),
+        .None => "",
+    }
+    let tail: str = match e.found {
+        .Some(found) => "Line ${found.line}: ${found.text}",
+        .None => "",
+    }
+    if folder.len() == 0u64 {
+        if tail.len() == 0u64 { "In this folder" } else { tail }
+    } else if tail.len() == 0u64 {
+        folder
+    } else {
+        "${folder}  ·  ${tail}"
+    }
+}
+
+fn find_last_slash(name: str) -> Option<u64> {
+    let i: u64 = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == '/' { return .Some(i) }
+    }
+    .None
+}
