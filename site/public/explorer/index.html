@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Rune Explorer — File manager for macOS</title>
-  <meta name="description" content="A file manager for macOS. Built with Rune.">
+  <title>Rune Explorer — File manager for macOS and Linux</title>
+  <meta name="description" content="A fast native file manager for macOS and Linux. Rewritten in Blood.">
   <meta name="theme-color" content="#000000">
   <link rel="canonical" href="https://p4cs.com.br/explorer">
   <link rel="icon" href="/explorer/favicon.ico" sizes="48x48">
@@ -265,10 +265,10 @@
              disablepictureinpicture disableremoteplayback></video>
     </button>
     <h1>Rune Explorer</h1>
-    <p>A file manager for macOS.</p>
+    <p>A file manager for macOS and Linux, rewritten in Blood.</p>
     <div class="release">
-      <a class="download" href="/explorer/download/Rune-Explorer-0.5.0.dmg" download>Download for Mac</a>
-      v0.5.0 · 12.7 MB · Apple silicon
+      <a class="download" href="/explorer/download/Rune-Explorer-0.6.0.dmg" download>Download for Mac</a>
+      v0.6.0 · 4.9 MB binary · Apple silicon &amp; Linux
     </div>
     <section class="highlights" aria-labelledby="highlights-title">
       <h2 id="highlights-title">Speedup over Finder when entering a 101,000-item folder</h2>
@@ -284,18 +284,18 @@
     <h2 id="bench-title">Benchmarks</h2>
     <section id="search" aria-labelledby="search-title">
       <h3 id="search-title">Built-in search</h3>
-      <p>Rune Explorer v0.4 searched 199,000 files. Each query had 10 matches. Times show p50 over 15 runs.</p>
+      <p>Rune Explorer v0.6 (Blood) vs v0.5 (Rune + Rust) searching 199,000 files on Apple M4 Pro. Each query had 10 matches. Times show p50 over 10 runs.</p>
       <table aria-label="Built-in search times">
         <thead>
-          <tr><th scope="col">Search</th><th scope="col">First match</th><th scope="col">All 10</th></tr>
+          <tr><th scope="col">Search</th><th scope="col">v0.6 First</th><th scope="col">v0.6 All 10</th><th scope="col">v0.5 First</th><th scope="col">v0.5 All 10</th></tr>
         </thead>
         <tbody>
-          <tr><th scope="row">File names</th><td>5 ms</td><td>55 ms</td></tr>
-          <tr><th scope="row">Contents</th><td>70 ms</td><td>1.28 s</td></tr>
+          <tr><th scope="row">File names</th><td>0.78 ms</td><td>85.9 ms</td><td>5.03 ms</td><td>77.6 ms</td></tr>
+          <tr><th scope="row">Contents</th><td>3.88 ms</td><td>1.48 s</td><td>101.9 ms</td><td>1.78 s</td></tr>
         </tbody>
       </table>
       <div class="sources">
-        <a href="https://github.com/p4cs-974/rune-explorer/blob/main/bench/results/search-20261219T041450Z.json">Search JSON</a>
+        <a href="https://github.com/p4cs-974/rune-explorer/blob/main/bench/results/search-20261219T041450Z.json">v0.4 Search JSON</a>
       </div>
     </section>
     <section id="finder" aria-labelledby="finder-title">
