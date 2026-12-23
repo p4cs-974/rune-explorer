@@ -272,11 +272,11 @@ test "rename allows a new name and refuses taken or invalid names" {
         let (ctx, events, gauges) = test_open()
         defer test_close(move events, move gauges)
         let renamed = test_run(
-            app.ops.Request.Rename { item: a.clone(), to: "B.txt" }, move ctx, gauges, []
+            app.ops.Request.Rename { item: a.clone(), to: "C.txt" }, move ctx, gauges, []
         )
         assert renamed.label == "Rename"
         assert renamed.steps.len() == 1u64
-        assert renamed.placed == [app.join(root, "B.txt")]
+        assert renamed.placed == [app.join(root, "C.txt")]
         assert renamed.refused is .None
         assert !app.ops.fs.exists(a)
         assert test_news(events).ended
@@ -284,18 +284,18 @@ test "rename allows a new name and refuses taken or invalid names" {
         let (ctx2, events2, gauges2) = test_open()
         defer test_close(move events2, move gauges2)
         let refused = test_run(
-            app.ops.Request.Rename { item: app.join(root, "B.txt"), to: "b.txt" },
+            app.ops.Request.Rename { item: app.join(root, "C.txt"), to: "b.txt" },
             move ctx2, gauges2, []
         )
         assert refused.steps.len() == 0u64
         assert refused.refused is .Some(_)
         if refused.refused is .Some(why) { assert why == "“b.txt” is already taken." }
-        assert test_tree(root) == ["B.txt", "b.txt"]
+        assert test_tree(root) == ["C.txt", "b.txt"]
 
         let (ctx3, events3, gauges3) = test_open()
         defer test_close(move events3, move gauges3)
         let invalid = test_run(
-            app.ops.Request.Rename { item: app.join(root, "B.txt"), to: "x/y" },
+            app.ops.Request.Rename { item: app.join(root, "C.txt"), to: "x/y" },
             move ctx3, gauges3, []
         )
         assert invalid.steps.len() == 0u64

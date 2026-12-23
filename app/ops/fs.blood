@@ -83,6 +83,8 @@ shareable extern service FsNative {
     ) -> i32 fails { std.os.Errno } = "setxattr";
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
     @target(os: "macos")
+    fn rex_getxattr_size(path: std.ffi.CStr, name: std.ffi.CStr, nofollow: i32) -> i64 = "rex_getxattr_size";
+    @target(os: "macos")
     fn rex_copy_metadata(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "rex_copy_metadata";
     @target(os: "macos")
     fn rex_trash(path: std.ffi.CStr, mut out: [u8]) -> i32 = "rex_trash";
@@ -358,11 +360,7 @@ priv fn xattr_get_size(path: str, name: str, nofollow: bool) -> i64 needs { app.
         let scratch: [u8; 1] = [0u8; 1]
         if std.os.target() is .MacOs {
             let options: i32 = if nofollow { 1i32 } else { 0i32 }
-            try {
-                FsNative.getxattr_m(cp, cn, mut scratch, 0u64, 0u32, options)?
-            } catch {
-                std.os.Errno { .. } => -1i64,
-            }
+            FsNative.rex_getxattr_size(cp, cn, options)
         } else {
             try {
                 if nofollow {

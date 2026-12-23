@@ -1,8 +1,10 @@
 #include <stdint.h>
+#include <stddef.h>
 #include <errno.h>
 
 #ifdef __APPLE__
 #include <copyfile.h>
+#include <sys/xattr.h>
 #endif
 
 #ifdef __linux__
@@ -31,5 +33,17 @@ int32_t rex_copy_metadata(const char *from, const char *to) {
     (void)from;
     (void)to;
     return 38;
+#endif
+}
+
+int64_t rex_getxattr_size(const char *path, const char *name, int32_t nofollow) {
+#ifdef __APPLE__
+    ssize_t rc = getxattr(path, name, NULL, 0, 0, nofollow != 0 ? XATTR_NOFOLLOW : 0);
+    return rc < 0 ? -1 : (int64_t)rc;
+#else
+    (void)path;
+    (void)name;
+    (void)nofollow;
+    return -1;
 #endif
 }

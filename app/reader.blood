@@ -179,6 +179,7 @@ priv const BATCH_MAX: u64 = 8192u64
 priv const LINUX_DENTS_BUF: u64 = 32768u64
 priv const DARWIN_BULK_BUF: u64 = 262144u64
 priv const DARWIN_UF_HIDDEN: u32 = 0x00008000u32
+priv const DARWIN_SF_FIRMLINK: u32 = 0x00800000u32
 
 priv const DARWIN_ATTR_BIT_MAP_COUNT: u16 = 5u16
 priv const DARWIN_ATTR_CMN_NAME: u32 = 0x00000001u32
@@ -668,6 +669,22 @@ priv fn read_bulk(dir_path: str, ctx: app.Ctx) -> BulkOutcome needs { std.os.Lib
     .Done
 }
 
+priv fn lstat_fields(dir_path: str, name: str) -> Option<(Kind, u64, i64, u32)> needs { std.os.Libc } {
+    let full: str = app.join(dir_path, name)
+    let st_opt: Option<std.sys.CStat> = try {
+        .Some(std.os.lstat(full)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let st: std.sys.CStat = match st_opt {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let k: Kind = kind_of(std.sys.stat_meta(st).kind, full)
+    let sz: u64 = if k is .Dir { 0u64 } else { stat_size_u64(st) }
+    .Some((k, sz, std.sys.stat_mtime(st).sec, std.sys.stat_flags(st)))
+}
+
 /// Parses one `getattrlistbulk` record starting at `start`, returning the entry (if it is
 /// not "." or "..") and the offset of the next record. Every read is bounds-checked against
 /// the record's length in `buf`; a malformed record yields `Bad`.
@@ -742,21 +759,19 @@ priv fn parse_bulk_entry(dir_path: str, buf: [u8], start: u64) -> BulkStep needs
             .Some(v) => v,
             .None => return .Bad,
         }
-        (k, sz, mt, fl)
-    } else {
-        let full: str = app.join(dir_path, name)
-        let st_opt: Option<std.sys.CStat> = try {
-            .Some(std.os.lstat(full)?)
-        } catch {
-            std.os.Errno { .. } => .None,
+        if (fl & DARWIN_SF_FIRMLINK) != 0u32 {
+            match lstat_fields(dir_path, name) {
+                .Some(fields) => fields,
+                .None => return .Bad,
+            }
+        } else {
+            (k, sz, mt, fl)
         }
-        let st: std.sys.CStat = match st_opt {
-            .Some(s) => s,
+    } else {
+        match lstat_fields(dir_path, name) {
+            .Some(fields) => fields,
             .None => return .Bad,
         }
-        let k: Kind = kind_of(std.sys.stat_meta(st).kind, full)
-        let sz: u64 = if k is .Dir { 0u64 } else { stat_size_u64(st) }
-        (k, sz, std.sys.stat_mtime(st).sec, std.sys.stat_flags(st))
     }
     let hidden: bool = name.starts_with(".") || (flags & DARWIN_UF_HIDDEN) != 0u32
     let entry: Entry = Entry {
