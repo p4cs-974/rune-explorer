@@ -15,7 +15,7 @@ Package {
             // macOS
             "clonefile", "copyfile", "copyfile_state_*", "renamex_np", "getattrlistbulk", "setiopolicy_np", "NSFileManager*", "objc_*", "sel_*"
         ]
-        common: Link { c_sources: ["native/rex_fs.c"] }
+        common: Link { c_sources: ["native/rex_fs.c", "zip_zlib.c"], c_flags: ["-std=c11", "-O2"] }
         macos: Link {
             c_sources: ["native/rex_fs_mac.m"]
             c_flags: ["-fobjc-arc"]

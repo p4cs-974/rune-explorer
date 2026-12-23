@@ -1,0 +1,525 @@
+/// Tests for the streaming ZIP container: roundtrips, ZIP64, damaged archives, cancellation and
+/// interoperability with system `unzip` and Python's `zipfile` when present.
+namespace app.ops.zip
+
+priv fn test_ctx() -> (app.Ctx, std.sync.Channel<app.Event>) {
+    let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>();
+    let ctx: app.Ctx = app.Ctx {
+        id: app.TaskId { n: 1u64 },
+        gauges: app.Gauges.new(),
+        out: events.sink(),
+        wake: app.Wake {},
+    };
+    (ctx, events)
+}
+
+priv fn release_ctx(move ctx: app.Ctx, move events: std.sync.Channel<app.Event>) {
+    app.Ctx.release(move ctx);
+    std.sync.Channel.release<app.Event>(move events);
+}
+
+priv fn write_bytes(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn build_demo(path: str, ctx: app.Ctx) -> () needs { app.World } fails { app.Fault, std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?;
+    defer std.sys.close_quiet(move fd);
+    let w: Writer = Writer.new(fd, ctx)?;
+    w.directory("tree/", EntryOptions { method: .Stored, mode: 0o040755u32, modified: .Some(1_600_000_000i64) }, ctx)?;
+    w.start_file("tree/hello.txt", EntryOptions {
+        method: .Stored, mode: 0o100644u32, modified: .Some(1_600_000_000i64)
+    }, ctx)?;
+    let hello: Vec<u8> = std.bytes.of_str("hello archive\n");
+    w.write(hello.view_of(), ctx)?;
+    w.finish_file(ctx)?;
+    w.start_file("tree/run.sh", EntryOptions {
+        method: .Deflated, mode: 0o100755u32, modified: .Some(1_600_000_100i64)
+    }, ctx)?;
+    let script: Vec<u8> = std.bytes.of_str("#!/bin/sh\necho hi\n");
+    w.write(script.view_of(), ctx)?;
+    w.finish_file(ctx)?;
+    w.start_file("tree/café 日本.txt", EntryOptions {
+        method: .Deflated, mode: 0o100644u32, modified: .Some(1_600_000_200i64)
+    }, ctx)?;
+    let uni: Vec<u8> = std.bytes.of_str("unicode deflated payload, hello hello hello");
+    w.write(uni.view_of(), ctx)?;
+    w.finish_file(ctx)?;
+    let big: Vec<u8> = Vec.filled(300_000u64, 0x5au8);
+    w.start_file("tree/zeros.bin", EntryOptions {
+        method: .Deflated, mode: 0o100644u32, modified: .Some(1_600_000_300i64)
+    }, ctx)?;
+    w.write(big.view_of(), ctx)?;
+    w.finish_file(ctx)?;
+    w.symlink("tree/link", "../target.txt", EntryOptions { modified: .Some(1_600_000_400i64) }, ctx)?;
+    w.finish(ctx)?;
+}
+
+priv fn read_entry_bytes(
+    r: Reader, index: u64, path: str, ctx: app.Ctx,
+) -> Vec<u8> needs { app.World } fails { app.Fault, std.sys.IoError } {
+    let out: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?;
+    defer std.sys.close_quiet(move out);
+    r.copy_entry(index, out, ctx)?;
+    std.sys.Fs.read(path)?
+}
+
+priv fn find_sig(bytes: [u8], sig: u32, nth: u64) -> Option<u64> {
+    let seen: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i + 4u64 <= bytes.len() {
+        if std.bytes.load_u32_le(bytes, i) == sig {
+            if seen == nth { return .Some(i) }
+            seen += 1u64
+        };
+        i += 1u64;
+    }
+    .None
+}
+
+test "writer and reader round trip files folders links modes and timestamps" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("zip-rt")?;
+        defer std.r#test.TempDir.close_quiet(move td);
+        let root: str = std.r#test.TempDir.path(td);
+        let (ctx, events) = test_ctx();
+        defer release_ctx(move ctx, move events);
+        let zip_path: str = std.path.join(root, "demo.zip");
+        build_demo(zip_path, ctx)?;
+        let done_items: u64 = Shared.with<app.Gauges, u64>(ctx.gauges) { g => g.items_done.load(.Relaxed) };
+        let done_bytes: u64 = Shared.with<app.Gauges, u64>(ctx.gauges) { g => g.bytes_done.load(.Relaxed) };
+        assert done_items == 5u64 && done_bytes == 300_088u64
+        let fd: std.os.Fd = std.sys.Fs.open(zip_path, std.sys.OpenHow.Read)?;
+        defer std.sys.close_quiet(move fd);
+        let r: Reader = Reader.open(fd, Options.default(), ctx)?;
+        let entries: [Entry] = Reader.entries(r);
+        assert entries.len() == 6u64;
+        assert entries[0].name == "tree/" && entries[0].is_dir
+        let m0: u32 = entries[0].unix_mode ?? 0u32;
+        assert (m0 & 0o170000u32) == 0o040000u32 && (m0 & 0o777u32) == 0o755u32
+        assert entries[0].modified == .Some(1_600_000_000i64)
+        assert entries[1].name == "tree/hello.txt" && entries[1].method is .Stored
+        assert (entries[1].unix_mode ?? 0u32) == 0o100644u32
+        assert entries[2].name == "tree/run.sh" && entries[2].method is .Deflated
+        assert (entries[2].unix_mode ?? 0u32) == 0o100755u32
+        assert entries[2].modified == .Some(1_600_000_100i64)
+        assert entries[3].name == "tree/café 日本.txt" && entries[3].method is .Deflated
+        assert entries[4].name == "tree/zeros.bin" && entries[4].size == 300_000u64
+        assert entries[4].compressed_size < 2_000u64
+        assert entries[5].name == "tree/link" && entries[5].is_symlink
+        assert (entries[5].unix_mode ?? 0u32) & 0o170000u32 == 0o120000u32
+        assert entries[5].modified == .Some(1_600_000_400i64)
+        let out_dir: str = std.path.join(root, "out");
+        std.sys.Fs.create_dir(out_dir)?;
+        let text: Vec<u8> = read_entry_bytes(r, 1u64, std.path.join(out_dir, "hello.txt"), ctx)?;
+        assert std.bytes.eq(text.view_of(), b"hello archive\n")
+        let script: Vec<u8> = read_entry_bytes(r, 2u64, std.path.join(out_dir, "run.sh"), ctx)?;
+        assert std.bytes.eq(script.view_of(), b"#!/bin/sh\necho hi\n")
+        let uni: Vec<u8> = read_entry_bytes(r, 3u64, std.path.join(out_dir, "uni.txt"), ctx)?;
+        let uni_s: str = std.bytes.to_str(uni.view_of())?;
+        assert uni_s == "unicode deflated payload, hello hello hello"
+        let zeros: Vec<u8> = read_entry_bytes(r, 4u64, std.path.join(out_dir, "zeros.bin"), ctx)?;
+        assert zeros.len() == 300_000u64 && zeros[299_999] == 0x5au8
+        let link: Vec<u8> = read_entry_bytes(r, 5u64, std.path.join(out_dir, "link.txt"), ctx)?;
+        assert std.bytes.eq(link.view_of(), b"../target.txt")
+        let read_bytes_done: u64 = Shared.with<app.Gauges, u64>(ctx.gauges) { g => g.bytes_done.load(.Relaxed) };
+        assert read_bytes_done == 600_176u64
+    }
+}
+
+test "reader refuses truncated damaged overlapping lying encrypted and unknown-method archives" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("zip-bad")?;
+        defer std.r#test.TempDir.close_quiet(move td);
+        let root: str = std.r#test.TempDir.path(td);
+        let (ctx, events) = test_ctx();
+        defer release_ctx(move ctx, move events);
+        let good: str = std.path.join(root, "good.zip");
+        build_demo(good, ctx)?;
+        let bytes: Vec<u8> = std.sys.Fs.read(good)?;
+        let good_slice: [u8] = bytes.view_of();
+
+        // Truncated before its central directory.
+        let cut: str = std.path.join(root, "cut.zip");
+        write_bytes(cut, bytes.slice(0u64, bytes.len() / 2u64))?;
+        let cfd: std.os.Fd = std.sys.Fs.open(cut, std.sys.OpenHow.Read)?;
+        defer std.sys.close_quiet(move cfd);
+        let bad: bool = try {
+            let _ = Reader.open(cfd, Options.default(), ctx)?;
+            false
+        } catch { app.Fault { .. } => true }
+        assert bad
+
+        let central0: u64 = find_sig(good_slice, SIG_CENTRAL, 0u64) ?? 999_999u64;
+        assert central0 != 999_999u64
+        // Encrypted flag on the first central entry.
+        let enc: Vec<u8> = bytes.slice(0u64, bytes.len());
+        let enc_s: [u8] = enc.slice_mut(0u64, bytes.len());
+        let old_flags: u16 = std.bytes.load_u16_le(good_slice, central0 + 8u64);
+        std.bytes.store_u16_le_slice(mut enc_s, central0 + 8u64, old_flags | 1u16);
+        let enc_path: str = std.path.join(root, "enc.zip");
+        write_bytes(enc_path, enc)?;
+        let efd: std.os.Fd = std.sys.Fs.open(enc_path, std.sys.OpenHow.Read)?;
+        defer std.sys.close_quiet(move efd);
+        let enc_msg: str = try {
+            let _ = Reader.open(efd, Options.default(), ctx)?;
+            ""
+        } catch { app.Fault { message, .. } => message }
+        assert enc_msg.contains("Encrypted")
+
+        // Unknown compression method (99) on the first central entry (method at +10).
+        let meth: Vec<u8> = bytes.slice(0u64, bytes.len());
+        let meth_s: [u8] = meth.slice_mut(0u64, bytes.len());
+        std.bytes.store_u16_le_slice(mut meth_s, central0 + 10u64, 99u16);
+        let meth_path: str = std.path.join(root, "meth.zip");
+        write_bytes(meth_path, meth)?;
+        let mfd: std.os.Fd = std.sys.Fs.open(meth_path, std.sys.OpenHow.Read)?;
+        defer std.sys.close_quiet(move mfd);
+        let meth_msg: str = try {
+            let _ = Reader.open(mfd, Options.default(), ctx)?;
+            ""
+        } catch { app.Fault { message, .. } => message }
+        assert meth_msg.contains("compression method")
+
+        // Second central entry points at the first entry's local header: overlap.
+        let central1: u64 = find_sig(good_slice, SIG_CENTRAL, 1u64) ?? 999_999u64;
+        assert central1 != 999_999u64
+        let overlap: Vec<u8> = bytes.slice(0u64, bytes.len());
+        let overlap_s: [u8] = overlap.slice_mut(0u64, bytes.len());
+        std.bytes.store_u32_le_slice(mut overlap_s, central1 + 42u64, 0u32);
+        let overlap_path: str = std.path.join(root, "overlap.zip");
+        write_bytes(overlap_path, overlap)?;
+        let ofd: std.os.Fd = std.sys.Fs.open(overlap_path, std.sys.OpenHow.Read)?;
+        defer std.sys.close_quiet(move ofd);
+        let overlap_bad: bool = try {
+            let _ = Reader.open(ofd, Options.default(), ctx)?;
+            false
+        } catch { app.Fault { .. } => true }
+        assert overlap_bad
+
+        // Lying local offset past the central directory.
+        let lying: Vec<u8> = bytes.slice(0u64, bytes.len());
+        let lying_s: [u8] = lying.slice_mut(0u64, bytes.len());
+        std.bytes.store_u32_le_slice(mut lying_s, central1 + 42u64, 0xffff_fff0u32);
+        let lying_path: str = std.path.join(root, "lying.zip");
+        write_bytes(lying_path, lying)?;
+        let lfd: std.os.Fd = std.sys.Fs.open(lying_path, std.sys.OpenHow.Read)?;
+        defer std.sys.close_quiet(move lfd);
+        let lying_bad: bool = try {
+            let _ = Reader.open(lfd, Options.default(), ctx)?;
+            false
+        } catch { app.Fault { .. } => true }
+        assert lying_bad
+
+        // Limits: entry count and name length.
+        let gfd: std.os.Fd = std.sys.Fs.open(good, std.sys.OpenHow.Read)?;
+        defer std.sys.close_quiet(move gfd);
+        let limit_bad: bool = try {
+            let _ = Reader.open(gfd, Options { max_entries: 2u64, max_name_bytes: 65_535u64 }, ctx)?;
+            false
+        } catch { app.Fault { .. } => true }
+        assert limit_bad
+        let gfd2: std.os.Fd = std.sys.Fs.open(good, std.sys.OpenHow.Read)?;
+        defer std.sys.close_quiet(move gfd2);
+        let name_bad: bool = try {
+            let _ = Reader.open(gfd2, Options { max_entries: 1_000_000u64, max_name_bytes: 3u64 }, ctx)?;
+            false
+        } catch { app.Fault { .. } => true }
+        assert name_bad
+    }
+}
+
+test "cancel stops writer and reader and a cancelled fault is recognised" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("zip-cancel")?;
+        defer std.r#test.TempDir.close_quiet(move td);
+        let root: str = std.r#test.TempDir.path(td);
+        let (ctx, events) = test_ctx();
+        defer release_ctx(move ctx, move events);
+        let path: str = std.path.join(root, "cancel.zip");
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?;
+        defer std.sys.close_quiet(move fd);
+        let w: Writer = Writer.new(fd, ctx)?;
+        w.start_file("a.txt", EntryOptions { method: .Stored, modified: .Some(1_600_000_000i64) }, ctx)?;
+        ctx.cancel();
+        let failed: bool = try {
+            w.write(b"hello", ctx)?;
+            false
+        } catch { f => app.Fault.is_cancelled(f) }
+        assert failed
+        let (ctx2, events2) = test_ctx();
+        defer release_ctx(move ctx2, move events2);
+        let good: str = std.path.join(root, "good.zip");
+        build_demo(good, ctx2)?;
+        let rfd: std.os.Fd = std.sys.Fs.open(good, std.sys.OpenHow.Read)?;
+        defer std.sys.close_quiet(move rfd);
+        let r: Reader = Reader.open(rfd, Options.default(), ctx2)?;
+        ctx2.cancel();
+        let out: std.os.Fd = std.sys.Fs.open(std.path.join(root, "out.bin"), std.sys.OpenHow.CreateNew)?;
+        defer std.sys.close_quiet(move out);
+        let read_failed: bool = try {
+            r.copy_entry(1u64, out, ctx2)?;
+            false
+        } catch { f => app.Fault.is_cancelled(f) }
+        assert read_failed
+    }
+}
+
+priv const PY_CHECK: str = """
+import sys, zipfile, struct
+zpath, pypath, pymany = sys.argv[1:4]
+with zipfile.ZipFile(zpath) as z:
+    assert z.testzip() is None
+    names = z.namelist()
+    assert 'tree/' in names and 'tree/hello.txt' in names and 'tree/run.sh' in names
+    assert 'tree/café 日本.txt' in names and 'tree/link' in names and 'tree/zeros.bin' in names
+    i0 = z.getinfo('tree/')
+    assert ((i0.external_attr >> 16) & 0o170000) == 0o040000
+    assert ((i0.external_attr >> 16) & 0o777) == 0o755
+    i1 = z.getinfo('tree/run.sh')
+    assert ((i1.external_attr >> 16) & 0o777) == 0o755
+    assert z.read('tree/hello.txt') == b'hello archive\\n'
+    assert z.read('tree/run.sh') == b'#!/bin/sh\\necho hi\\n'
+    assert z.read('tree/café 日本.txt').startswith(b'unicode')
+    assert len(z.read('tree/zeros.bin')) == 300000
+    assert z.read('tree/link') == b'../target.txt'
+    extra = i1.extra
+    found = False
+    p = 0
+    while p + 4 <= len(extra):
+        hid, ln = struct.unpack_from('<HH', extra, p)
+        body = extra[p + 4:p + 4 + ln]
+        if hid == 0x5455 and len(body) >= 5 and (body[0] & 1):
+            assert struct.unpack_from('<I', body, 1)[0] == 1600000100
+            found = True
+        p += 4 + ln
+    assert found
+with zipfile.ZipFile(pypath, 'w') as z:
+    di = zipfile.ZipInfo('py/')
+    di.create_system = 3
+    di.external_attr = 0o040755 << 16
+    di.compress_type = zipfile.ZIP_STORED
+    z.writestr(di, b'')
+    z.writestr('py/hello.txt', b'from python\\n', compress_type=zipfile.ZIP_DEFLATED)
+    z.writestr('py/café.txt', b'unicode', compress_type=zipfile.ZIP_DEFLATED)
+    si = zipfile.ZipInfo('py/stored.bin')
+    si.create_system = 3
+    si.external_attr = 0o100644 << 16
+    si.compress_type = zipfile.ZIP_STORED
+    z.writestr(si, bytes(range(256)))
+    li = zipfile.ZipInfo('py/link')
+    li.create_system = 3
+    li.external_attr = 0o120777 << 16
+    li.compress_type = zipfile.ZIP_STORED
+    z.writestr(li, b'hello.txt')
+    with z.open('py/forced.bin', 'w', force_zip64=True) as f:
+        f.write(b'forced zip64 ' * 100)
+with zipfile.ZipFile(pymany, 'w') as z:
+    for i in range(65540):
+        z.writestr('p/%d/' % i, b'')
+"""
+
+priv fn exit_code(status: std.sys.Exit) -> Option<u8> {
+    match status {
+        .Code { code } => .Some(code),
+        .Signal { .. } => .None,
+        .Unknown => .None,
+    }
+}
+
+test "unzip and python zipfile interoperate both ways" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("zip-interop")?;
+        defer std.r#test.TempDir.close_quiet(move td);
+        let root: str = std.r#test.TempDir.path(td);
+        let (ctx, events) = test_ctx();
+        defer release_ctx(move ctx, move events);
+        let zip_path: str = std.path.join(root, "demo.zip");
+        build_demo(zip_path, ctx)?;
+        if std.sys.which("unzip", std.sys.WhichMode.BinaryOnly) is .Some(unzip) {
+            let cmd: std.sys.Command = std.sys.command(unzip);
+            std.sys.arg(mut cmd, "-t");
+            std.sys.arg(mut cmd, zip_path);
+            let out: std.sys.Output = std.sys.Process.run_status(cmd)?;
+            assert exit_code(out.status) == .Some(0u8)
+        };
+        if std.sys.which("python3", std.sys.WhichMode.BinaryOnly) is .Some(py) {
+            let script_path: str = std.path.join(root, "check.py");
+            write_bytes(script_path, std.bytes.of_str(PY_CHECK))?;
+            let py_zip: str = std.path.join(root, "py.zip");
+            let py_many: str = std.path.join(root, "pymany.zip");
+            let cmd: std.sys.Command = std.sys.command(py);
+            std.sys.arg(mut cmd, "-I");
+            std.sys.arg(mut cmd, script_path);
+            std.sys.arg(mut cmd, zip_path);
+            std.sys.arg(mut cmd, py_zip);
+            std.sys.arg(mut cmd, py_many);
+            let out: std.sys.Output = std.sys.Process.run_status(cmd)?;
+            if exit_code(out.status) != .Some(0u8) {
+                std.sys.Stdio.eprintln("python check failed: ${out.stderr}")
+            };
+            assert exit_code(out.status) == .Some(0u8)
+            let pfd: std.os.Fd = std.sys.Fs.open(py_zip, std.sys.OpenHow.Read)?;
+            defer std.sys.close_quiet(move pfd);
+            let pr: Reader = Reader.open(pfd, Options.default(), ctx)?;
+            let pe: [Entry] = Reader.entries(pr);
+            assert pe.len() == 6u64;
+            assert pe[0].name == "py/" && pe[0].is_dir
+            assert pe[1].name == "py/hello.txt" && pe[1].method is .Deflated
+            assert pe[2].name == "py/café.txt" && pe[2].method is .Deflated
+            assert pe[3].name == "py/stored.bin" && pe[3].method is .Stored
+            assert pe[4].name == "py/link" && pe[4].is_symlink
+            assert pe[5].name == "py/forced.bin"
+            let out_dir: str = std.path.join(root, "pyout");
+            std.sys.Fs.create_dir(out_dir)?;
+            let forced: Vec<u8> = read_entry_bytes(pr, 5u64, std.path.join(out_dir, "forced"), ctx)?;
+            assert forced.len() == 1300u64
+            let hello: Vec<u8> = read_entry_bytes(pr, 1u64, std.path.join(out_dir, "hello"), ctx)?;
+            assert std.bytes.eq(hello.view_of(), b"from python\n")
+            let uni: Vec<u8> = read_entry_bytes(pr, 2u64, std.path.join(out_dir, "uni"), ctx)?;
+            assert std.bytes.eq(uni.view_of(), b"unicode")
+            let stored: Vec<u8> = read_entry_bytes(pr, 3u64, std.path.join(out_dir, "stored"), ctx)?;
+            assert stored.len() == 256u64 && stored[255] == 255u8
+            let link: Vec<u8> = read_entry_bytes(pr, 4u64, std.path.join(out_dir, "link"), ctx)?;
+            assert std.bytes.eq(link.view_of(), b"hello.txt")
+            let pmfd: std.os.Fd = std.sys.Fs.open(py_many, std.sys.OpenHow.Read)?;
+            defer std.sys.close_quiet(move pmfd);
+            let pm: Reader = Reader.open(pmfd, Options.default(), ctx)?;
+            let pme: [Entry] = Reader.entries(pm);
+            assert pme.len() == 65_540u64;
+            assert pme[0].name == "p/0/" && pme[65_539u64].name == "p/65539/"
+        }
+    }
+}
+
+test "zip64 archive with more than 65535 entries reads back and unzip accepts it" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("zip-many")?;
+        defer std.r#test.TempDir.close_quiet(move td);
+        let root: str = std.r#test.TempDir.path(td);
+        let (ctx, events) = test_ctx();
+        defer release_ctx(move ctx, move events);
+        let path: str = std.path.join(root, "many.zip");
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?;
+        defer std.sys.close_quiet(move fd);
+        let w: Writer = Writer.new(fd, ctx)?;
+        let count: u64 = 65_540u64;
+        let i: u64 = 0u64;
+        while i < count {
+            let name: str = "d/${i}/";
+            w.directory(name, EntryOptions {
+                method: .Stored, mode: 0o040755u32, modified: .Some(1_600_000_000i64)
+            }, ctx)?;
+            i += 1u64;
+        };
+        w.finish(ctx)?;
+        let rfd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?;
+        defer std.sys.close_quiet(move rfd);
+        let r: Reader = Reader.open(rfd, Options.default(), ctx)?;
+        let entries: [Entry] = Reader.entries(r);
+        assert entries.len() == count;
+        assert entries[0].name == "d/0/" && entries[count - 1u64].name == "d/65539/"
+        if std.sys.which("unzip", std.sys.WhichMode.BinaryOnly) is .Some(unzip) {
+            let cmd: std.sys.Command = std.sys.command(unzip);
+            std.sys.arg(mut cmd, "-t");
+            std.sys.arg(mut cmd, path);
+            let out: std.sys.Output = std.sys.Process.run_status(cmd)?;
+            assert exit_code(out.status) == .Some(0u8)
+        };
+        if std.sys.which("python3", std.sys.WhichMode.BinaryOnly) is .Some(py) {
+            let script: str = "";
+            script.push("import sys, zipfile\n");
+            script.push("with zipfile.ZipFile(sys.argv[1]) as z:\n");
+            script.push("    assert len(z.namelist()) == 65540\n");
+            let sp: str = std.path.join(root, "many.py");
+            write_bytes(sp, std.bytes.of_str(script))?;
+            let cmd: std.sys.Command = std.sys.command(py);
+            std.sys.arg(mut cmd, "-I");
+            std.sys.arg(mut cmd, sp);
+            std.sys.arg(mut cmd, path);
+            let out: std.sys.Output = std.sys.Process.run_status(cmd)?;
+            if exit_code(out.status) != .Some(0u8) {
+                std.sys.Stdio.eprintln("python many failed: ${out.stderr}")
+            };
+            assert exit_code(out.status) == .Some(0u8)
+        }
+    }
+}
+
+@timeout(secs: 120)
+test "zip64 deflated sparse file over 4 GiB round trips and external tools accept it" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("zip-z64")?;
+        defer std.r#test.TempDir.close_quiet(move td);
+        let root: str = std.r#test.TempDir.path(td);
+        let (ctx, events) = test_ctx();
+        defer release_ctx(move ctx, move events);
+        let size: u64 = 4_295_032_832u64;
+        let src_path: str = std.path.join(root, "sparse.bin");
+        let sfd: std.os.Fd = std.sys.Fs.open(src_path, std.sys.OpenHow.ReadWriteCreateNew)?;
+        defer std.sys.close_quiet(move sfd);
+        std.sys.Fs.truncate(sfd, size)?;
+        let zip_path: str = std.path.join(root, "big.zip");
+        let zfd: std.os.Fd = std.sys.Fs.open(zip_path, std.sys.OpenHow.CreateNew)?;
+        defer std.sys.close_quiet(move zfd);
+        let w: Writer = Writer.new(zfd, ctx)?;
+        w.start_file("sparse.bin", EntryOptions {
+            method: .Deflated, mode: 0o100644u32, modified: .Some(1_600_000_000i64)
+        }, ctx)?;
+        let raw_src: i32 = sfd.borrow().raw_fd();
+        let chunk: u64 = 1_048_576u64;
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk);
+        let at: u64 = 0u64;
+        while at < size {
+            if ctx.cancelled() { fail app.Fault.cancelled() }
+            let want: u64 = std.num.min<u64>(chunk, size - at);
+            buf.clear();
+            let got: u64 = try {
+                buf.read_at(raw_src, at, want)?
+            } catch { std.os.Errno { code } => fail app.Fault.errno(code) };
+            if got != want { fail damaged("sparse source read ended early.") }
+            w.write(buf.view_of(), ctx)?;
+            at += got;
+        };
+        w.finish_file(ctx)?;
+        w.finish(ctx)?;
+        let rfd: std.os.Fd = std.sys.Fs.open(zip_path, std.sys.OpenHow.Read)?;
+        defer std.sys.close_quiet(move rfd);
+        let r: Reader = Reader.open(rfd, Options.default(), ctx)?;
+        let entries: [Entry] = Reader.entries(r);
+        assert entries.len() == 1u64;
+        assert entries[0].name == "sparse.bin"
+        assert entries[0].size == size
+        assert entries[0].compressed_size > 0u64 && entries[0].compressed_size < 5_000_000u64
+        assert entries[0].modified == .Some(1_600_000_000i64)
+        let null_fd: std.os.Fd = std.sys.Fs.open("/dev/null", std.sys.OpenHow.WriteOnly)?;
+        defer std.sys.close_quiet(move null_fd);
+        r.copy_entry(0u64, null_fd, ctx)?;
+        if std.sys.which("unzip", std.sys.WhichMode.BinaryOnly) is .Some(unzip) {
+            let cmd: std.sys.Command = std.sys.command(unzip);
+            std.sys.arg(mut cmd, "-t");
+            std.sys.arg(mut cmd, zip_path);
+            let out: std.sys.Output = std.sys.Process.run_status(cmd)?;
+            assert exit_code(out.status) == .Some(0u8)
+        };
+        if std.sys.which("python3", std.sys.WhichMode.BinaryOnly) is .Some(py) {
+            let script: str = "";
+            script.push("import sys, zipfile\n");
+            script.push("with zipfile.ZipFile(sys.argv[1]) as z:\n");
+            script.push("    zi = z.getinfo('sparse.bin')\n");
+            script.push("    assert zi.file_size == 4295032832\n");
+            script.push("    assert z.testzip() is None\n");
+            let sp: str = std.path.join(root, "big.py");
+            write_bytes(sp, std.bytes.of_str(script))?;
+            let cmd: std.sys.Command = std.sys.command(py);
+            std.sys.arg(mut cmd, "-I");
+            std.sys.arg(mut cmd, sp);
+            std.sys.arg(mut cmd, zip_path);
+            let out: std.sys.Output = std.sys.Process.run_status(cmd)?;
+            if exit_code(out.status) != .Some(0u8) {
+                std.sys.Stdio.eprintln("python big failed: ${out.stderr}")
+            };
+            assert exit_code(out.status) == .Some(0u8)
+        }
+    }
+}
