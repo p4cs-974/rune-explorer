@@ -320,6 +320,16 @@ fn copy_text(mut r: ui.app.Runner<u64, app.ui_msg.UiMsg>, s: app.state.State, te
     }
 }
 
+fn sync_clipboard(mut r: ui.app.Runner<u64, app.ui_msg.UiMsg>, mut rt: Runtime) needs { ui.WindowHost } {
+    if active_window_id(rt.state) is .Some(id) {
+        let files: Vec<str> = []
+        let _ = r.with_window(id, |w| {
+            files = w.clipboard_read_files()
+        })
+        rt.tx.clipboard = move files
+    }
+}
+
 fn copy_files(mut r: ui.app.Runner<u64, app.ui_msg.UiMsg>, s: app.state.State, paths: Vec<str>) needs { ui.WindowHost } {
     if active_window_id(s) is .Some(id) {
         let _ = r.with_window(id, |mut w| {
@@ -594,6 +604,7 @@ pub fn main() -> u8 {
             scope {
                 let keep = true
                 while keep {
+                    sync_clipboard(mut r, mut rt)
                     let cont: bool = r.next(
                         mut rt,
                         |s, mut sh| { shell(s, mut sh) },
