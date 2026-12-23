@@ -1,0 +1,13 @@
+/// Top-level message routed through `ui.app.Runner<u64, UiMsg>`.
+/// Per-window messages carry the window id (`WindowState.id`); app-wide messages carry none.
+namespace app.ui_msg
+
+pub enum UiMsg {
+    Wake
+    Tick
+    Quit
+    CloseWindow(u64)
+    WindowInfo { win: u64, info: ui.WindowInfo }
+    ThemeChanged(bool)
+    Win { win: u64, msg: app.state.Msg }
+}

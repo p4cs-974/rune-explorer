@@ -1,0 +1,9 @@
+/// Root element tree for Rune Explorer.
+namespace app.view
+
+pub fn draw(win_id: u64, s: app.state.State, dark: bool, mut v: ui.View<app.ui_msg.UiMsg>) {
+    let _ = win_id
+    let _ = s.windows.len()
+    let _ = dark
+    let _ = v.scope_id()
+}
