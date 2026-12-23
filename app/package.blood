@@ -1,6 +1,6 @@
 Package {
     name: "app"
-    version: "0.5.0"
+    version: "0.6.0"
     entry: "app.main"
     caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler, .Net, .Tty]
     test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler, .Net, .Tty]

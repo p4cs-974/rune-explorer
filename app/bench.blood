@@ -1,0 +1,273 @@
+/// Opt-in benchmark hooks (`RUNE_EXPLORER_BENCH`, `RUNE_EXPLORER_BENCH_EXIT`,
+/// `RUNE_EXPLORER_WINDOW_AT`, `RUNE_EXPLORER_WINDOW_SIZE`) and headless search / sort
+/// benchmark runners (`--bench-search`, `--bench-sort`) for 0.6 release measurements.
+namespace app.bench
+
+@derive(Copy)
+pub struct Config {
+    pub enabled: bool = false
+    pub exit: bool = false
+    pub window_at: Option<(f32, f32)> = .None
+    pub window_size: Option<(f32, f32)> = .None
+}
+
+priv fn parse_pair(raw: str) -> Option<(f32, f32)> {
+    let parts: Vec<str> = raw.split(",")
+    if parts.len() != 2u64 { return .None }
+    let a: f64 = try { std.num.parse_f64(parts[0].trim())? } catch { std.Malformed { .. } => return .None }
+    let b: f64 = try { std.num.parse_f64(parts[1].trim())? } catch { std.Malformed { .. } => return .None }
+    .Some((a.to_f32(), b.to_f32()))
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
+    let enabled: bool = std.sys.Env.var("RUNE_EXPLORER_BENCH").is_some()
+    let exit: bool = std.sys.Env.var("RUNE_EXPLORER_BENCH_EXIT").is_some()
+    let window_at: Option<(f32, f32)> = match std.sys.Env.var("RUNE_EXPLORER_WINDOW_AT") {
+        .Some(v) => parse_pair(v)
+        .None => .None
+    }
+    let window_size: Option<(f32, f32)> = match std.sys.Env.var("RUNE_EXPLORER_WINDOW_SIZE") {
+        .Some(v) => match parse_pair(v) {
+            .Some((w, h)) => if w > 0.0 && h > 0.0 { .Some((w, h)) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    Config { enabled, exit, window_at, window_size }
+}
+
+priv fn fmt_ms(ns: u64) -> str {
+    let whole: u64 = ns / 1_000_000u64
+    let frac: u64 = (ns % 1_000_000u64) / 10_000u64
+    if frac < 10u64 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+pub fn report_first_frame(elapsed_ns: u64, rows: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bench first_frame_ms=${fmt_ms(elapsed_ns)} rows=${rows}")
+}
+
+pub fn report_loaded(elapsed_ns: u64, rows: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bench loaded_ms=${fmt_ms(elapsed_ns)} rows=${rows}")
+}
+
+priv fn percentile_ns(sorted: Vec<u64>, pct: u64) -> u64 {
+    let n: u64 = sorted.len()
+    if n == 0u64 { return 0u64 }
+    let idx: u64 = ((n * pct) + 99u64) / 100u64
+    if idx == 0u64 { sorted[0] } else if idx >= n { sorted[n - 1u64] } else { sorted[idx - 1u64] }
+}
+
+priv fn sort_u64(mut xs: Vec<u64>) {
+    xs.sort()
+}
+
+priv fn run_one_search(
+    root: str,
+    what: app.search.What,
+    text: str,
+) -> (Option<u64>, u64, u64) needs { app.World } {
+    let events = std.sync.Channel.unbounded<app.Event>()
+    let sink = events.sink()
+    let gauges = app.Gauges.new()
+    let t0: u64 = std.sys.Clock.now()
+    let first_ns: Option<u64> = .None
+    let total: u64 = 0u64
+    let done_ns: u64 = 0u64
+    scope {
+        let task = fork {
+            let ctx = app.Ctx {
+                id: app.TaskId { n: 1u64 },
+                gauges: gauges.share(),
+                out: sink.share(),
+                wake: app.Wake {},
+            }
+            let query = app.search.Query {
+                root: root.clone(),
+                text: text.clone(),
+                what,
+                hidden: false,
+            }
+            let _ = app.search.built_in.run(query, move ctx)
+            let s2 = sink.share()
+            let end_ev = app.Event { task: app.TaskId { n: 1u64 }, news: .Ended }
+            let _ = s2.send(move end_ev)
+            std.sync.Sink.release<app.Event>(move s2)
+        }
+        loop {
+            match events.try_recv() {
+                .Ok(ev) => {
+                    let now_ns: u64 = std.sys.Clock.now()
+                    let elapsed: u64 = if now_ns > t0 { now_ns - t0 } else { 0u64 }
+                    match move ev.news {
+                        .Read(upd) => match move upd {
+                            .Entries(batch) => {
+                                if batch.len() > 0u64 {
+                                    if first_ns is .None { first_ns = .Some(elapsed) }
+                                    total += batch.len()
+                                }
+                            }
+                            _ => {}
+                        }
+                        .Ended => {
+                            done_ns = elapsed
+                            break
+                        }
+                        _ => {}
+                    }
+                }
+                .Err(_) => {
+                    std.time.sleep(std.time.Duration { ns: 200_000i64 })
+                }
+            }
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+    std.sync.Sink.release<app.Event>(move sink)
+    Shared.release<app.Gauges>(move gauges)
+    std.sync.Channel.release<app.Event>(move events)
+    (first_ns, done_ns, total)
+}
+
+/// Runs the built-in search benchmark on a fixture created by `scripts/make-search-fixture.py`.
+/// Prints a JSON object with `cases` (p50/p95 first_ms and done_ms) to stdout.
+pub fn run_search_bench(fixture: str, runs: u64) -> u8 needs { app.World } {
+    let manifest_path: str = app.join(fixture, ".manifest.json")
+    let raw: str = try {
+        std.sys.Fs.read_text(manifest_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bench-search: cannot read ${manifest_path}")
+            return 1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bench-search: invalid utf8 in ${manifest_path}")
+            return 1u8
+        }
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let needles = try { cur.field("needles")? } catch { std.json.Bad { .. } => {
+        std.sys.Stdio.eprintln("bench-search: missing needles in manifest")
+        return 1u8
+    } }
+    let reps: u64 = if runs < 2u64 { 2u64 } else { runs }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"engine\":\"blood\",\"version\":\"0.6.0\",\"runs\":")
+    out.push_u64(reps)
+    out.push_str(",\"cases\":[")
+    let first_case: bool = true
+    let whats: Vec<(str, app.search.What)> = [
+        ("names", app.search.What.Names),
+        ("contents", app.search.What.Contents),
+    ]
+    let kinds: Vec<str> = ["rare", "common", "none"]
+    for (wname, what) in whats {
+        let wcur = try { needles.field(wname)? } catch { std.json.Bad { .. } => continue }
+        for kname in kinds {
+            let kcur = try { wcur.field(kname)? } catch { std.json.Bad { .. } => continue }
+            let text: str = try { kcur.field("text")?.as_str()? } catch { std.json.Bad { .. } => continue }
+            let expected: u64 = try { kcur.field("expected")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+            let firsts: Vec<u64> = []
+            let dones: Vec<u64> = []
+            let last_count: u64 = 0u64
+            for r in 0..reps {
+                let (f_opt, d_ns, cnt) = run_one_search(fixture, what, text)
+                last_count = cnt
+                if r > 0u64 {
+                    if f_opt is .Some(f_ns) { firsts.push(f_ns) }
+                    dones.push(d_ns)
+                }
+            }
+            sort_u64(mut firsts)
+            sort_u64(mut dones)
+            if !first_case { out.push_str(",") }
+            first_case = false
+            out.push_str("{\"what\":\"")
+            out.push_str(wname)
+            out.push_str("\",\"needle\":\"")
+            out.push_str(kname)
+            out.push_str("\",\"expected\":")
+            out.push_u64(expected)
+            out.push_str(",\"got\":")
+            out.push_u64(last_count)
+            out.push_str(",\"first_p50_ms\":")
+            if firsts.len() > 0u64 { out.push_str(fmt_ms(percentile_ns(firsts, 50u64))) } else { out.push_str("null") }
+            out.push_str(",\"first_p95_ms\":")
+            if firsts.len() > 0u64 { out.push_str(fmt_ms(percentile_ns(firsts, 95u64))) } else { out.push_str("null") }
+            out.push_str(",\"done_p50_ms\":")
+            out.push_str(fmt_ms(percentile_ns(dones, 50u64)))
+            out.push_str(",\"done_p95_ms\":")
+            out.push_str(fmt_ms(percentile_ns(dones, 95u64)))
+            out.push_str("}")
+            let f_str: str = if firsts.len() > 0u64 { fmt_ms(percentile_ns(firsts, 50u64)) } else { "-" }
+            std.sys.Stdio.eprintln("bench-search ${wname}/${kname}: got=${last_count}/${expected} first_p50=${f_str}ms done_p50=${fmt_ms(percentile_ns(dones, 50u64))}ms")
+        }
+    }
+    out.push_str("]}\n")
+    let _ = std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => {} }
+    0u8
+}
+
+/// Times `app.listing.Listing.push` of all entries in `fixture` over `runs` repetitions.
+pub fn run_sort_bench(fixture: str, runs: u64) -> u8 needs { app.World } {
+    let events = std.sync.Channel.unbounded<app.Event>()
+    let sink = events.sink()
+    let gauges = app.Gauges.new()
+    let ctx = app.Ctx {
+        id: app.TaskId { n: 1u64 },
+        gauges: gauges.share(),
+        out: sink.share(),
+        wake: app.Wake {},
+    }
+    app.reader.run(fixture, ctx)
+    app.Ctx.release(move ctx)
+    let batches: Vec<Vec<app.reader.Entry>> = []
+    let total_rows: u64 = 0u64
+    loop {
+        match events.try_recv() {
+            .Ok(ev) => match move ev.news {
+                .Read(upd) => match move upd {
+                    .Entries(b) => {
+                        total_rows += b.len()
+                        batches.push(move b)
+                    }
+                    _ => {}
+                }
+                _ => {}
+            }
+            .Err(_) => break
+        }
+    }
+    std.sync.Sink.release<app.Event>(move sink)
+    Shared.release<app.Gauges>(move gauges)
+    std.sync.Channel.release<app.Event>(move events)
+
+    let reps: u64 = if runs < 2u64 { 2u64 } else { runs }
+    let times: Vec<u64> = []
+    for r in 0..reps {
+        let cloned: Vec<Vec<app.reader.Entry>> = batches.clone()
+        let listing = app.listing.Listing.new(false, app.listing.Sort {})
+        let t0: u64 = std.sys.Clock.now()
+        for b in move cloned {
+            listing.push(move b)
+        }
+        listing.finish()
+        let t1: u64 = std.sys.Clock.now()
+        let dt: u64 = if t1 > t0 { t1 - t0 } else { 0u64 }
+        if r > 0u64 { times.push(dt) }
+    }
+    sort_u64(mut times)
+    let p50: u64 = percentile_ns(times, 50u64)
+    let p95: u64 = percentile_ns(times, 95u64)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"engine\":\"blood\",\"version\":\"0.6.0\",\"rows\":")
+    out.push_u64(total_rows)
+    out.push_str(",\"runs\":")
+    out.push_u64(reps)
+    out.push_str(",\"p50_ms\":")
+    out.push_str(fmt_ms(p50))
+    out.push_str(",\"p95_ms\":")
+    out.push_str(fmt_ms(p95))
+    out.push_str("}\n")
+    let _ = std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => {} }
+    0u8
+}
