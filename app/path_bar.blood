@@ -184,13 +184,17 @@ pub fn home() -> str needs { std.sys.Env } {
     std.sys.Env.var("HOME") ?? "/"
 }
 
-/// Each prefix of `path` with its label; the root is "Macintosh HD".
+priv fn root_label() -> str {
+    if std.os.target() is .MacOs { "Macintosh HD" } else { "/" }
+}
+
+/// Each prefix of `path` with its label; the root is "Macintosh HD" on macOS and "/" elsewhere.
 pub fn breadcrumbs(path: str) -> Vec<Crumb> {
     let out: Vec<Crumb> = Vec.new()
     let n: u64 = path.len()
     let prefix: str = ""
     if n > 0u64 && path.byte(0u64) == '/' {
-        out.push(Crumb { label: "Macintosh HD", path: "/" })
+        out.push(Crumb { label: root_label(), path: "/" })
         prefix = "/"
     }
     let i: u64 = 0u64
@@ -217,7 +221,7 @@ pub fn breadcrumbs(path: str) -> Vec<Crumb> {
         }
     }
     if out.len() == 0u64 {
-        out.push(Crumb { label: "Macintosh HD", path: "/" })
+        out.push(Crumb { label: root_label(), path: "/" })
     }
     out
 }
@@ -262,12 +266,12 @@ test "fold collapses dots and parent steps" {
 test "breadcrumbs label each prefix and the root" {
     let crumbs: Vec<Crumb> = breadcrumbs("/Users/x/Docs")
     assert crumbs.len() == 4u64
-    assert crumbs[0].label == "Macintosh HD" && crumbs[0].path == "/"
+    assert crumbs[0].label == root_label() && crumbs[0].path == "/"
     assert crumbs[1].label == "Users" && crumbs[1].path == "/Users"
     assert crumbs[2].label == "x" && crumbs[2].path == "/Users/x"
     assert crumbs[3].label == "Docs" && crumbs[3].path == "/Users/x/Docs"
     let root: Vec<Crumb> = breadcrumbs("/")
-    assert root.len() == 1u64 && root[0].label == "Macintosh HD" && root[0].path == "/"
+    assert root.len() == 1u64 && root[0].label == root_label() && root[0].path == "/"
     let empty: Vec<Crumb> = breadcrumbs("")
     assert empty.len() == 1u64 && empty[0].path == "/"
     let trailing: Vec<Crumb> = breadcrumbs("/a//b/")
