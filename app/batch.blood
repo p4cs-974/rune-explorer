@@ -1,0 +1,520 @@
+/// Renaming several items at once: what to find in each name, what to put in its place, and a
+/// pattern for the whole name, with every new name shown before anything changes.
+///
+/// The model is pure apart from `new` (which asks whether an item is a folder) and `plan`
+/// (which asks whether a new path is taken). `new_with` and `plan_with` take those checks as
+/// arguments so the rules can be tested without touching the disk.
+namespace app.batch
+
+/// New names shown at most; clashes are looked for in all of them.
+pub const SHOWN: u64 = 200
+
+/// The key of the field that gets the keyboard first.
+pub const FIRST: str = "batch-find"
+
+/// Which transformation the fields build a new name with.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Find and replace text in the name.
+    ReplaceText
+    /// Put text before or after the name.
+    AddText
+    /// Build the whole name from a pattern with `{name}` and a counter.
+    Format
+}
+
+/// Where Add Text puts its text, relative to the name.
+@derive(Copy, Eq, Show)
+pub enum Position {
+    Before
+    After
+}
+
+/// The editable fields, for a UI that changes one at a time.
+@derive(Copy, Eq, Show)
+pub enum Field {
+    Find
+    Replace
+    Pattern
+    Add
+}
+
+/// One item of the batch.
+pub struct Item {
+    pub path: str
+    pub stem: str
+    /// With its dot, or empty. It stays whatever the pattern says.
+    pub ext: str
+}
+
+@derive(Eq)
+priv struct PlanKey {
+    find: str
+    replace: str
+    pattern: str
+    mode: Mode
+    regex: bool
+    case_sensitive: bool
+    add: str
+    add_at: Position
+    start: u64
+    padding: u64
+}
+
+pub struct Batch {
+    pub items: Vec<Item>
+    pub mode: Mode = .ReplaceText
+    pub find: str = ""
+    pub replace: str = ""
+    pub pattern: str = "{name}"
+    pub regex: bool = false
+    pub case_sensitive: bool = true
+    pub add: str = ""
+    pub add_at: Position = .After
+    pub start: u64 = 1
+    pub padding: u64 = 0
+    /// What the fields said when `names` and `problems` were worked out.
+    priv planned: Option<PlanKey> = .None
+    pub names: Vec<str> = []
+    pub problems: Vec<Option<str>> = []
+}
+
+/// The path's last component, or "" for the root as Rust's `Path::file_name` gives.
+priv fn item_name(path: str) -> str {
+    if path == "/" { return "" }
+    app.leaf(path)
+}
+
+/// Builds the batch from item paths, asking `is_dir` and `exists` for filesystem facts.
+pub fn Batch.new_with(
+    items: Vec<str>, is_dir: (str) -> bool, exists: (str) -> bool
+) -> Batch {
+    let out: Vec<Item> = Vec.with_capacity<Item>(items.len())
+    for path in items {
+        let leaf: str = item_name(path)
+        let dir: bool = is_dir(path)
+        let (stem, _without_dot) = app.ops.names.split_ext(leaf, dir)
+        let ext: str = leaf[stem.len()..leaf.len()].clone()
+        out.push(Item { path: path.clone(), stem, ext })
+    }
+    let batch = Batch {
+        items: move out,
+        mode: .ReplaceText,
+        find: "",
+        replace: "",
+        pattern: "{name}",
+        regex: false,
+        case_sensitive: true,
+        add: "",
+        add_at: .After,
+        start: 1u64,
+        padding: 0u64,
+        planned: .None,
+        names: [],
+        problems: [],
+    }
+    let _ = batch.plan_with(exists)
+    batch
+}
+
+/// Builds the batch from item paths on disk.
+pub fn Batch.new(items: Vec<str>) -> Batch needs { app.World } {
+    Batch.new_with(
+        items,
+        { path => app.ops.fs.is_dir(path) },
+        { path => app.ops.fs.exists(path) },
+    )
+}
+
+/// The text of one editable field.
+pub fn Batch.field_text(b: Batch, which: Field) -> str {
+    match which {
+        .Find => b.find.clone(),
+        .Replace => b.replace.clone(),
+        .Pattern => b.pattern.clone(),
+        .Add => b.add.clone(),
+    }
+}
+
+/// Sets one editable field.
+pub fn Batch.set_field(mut b: Batch, which: Field, text: str) {
+    match which {
+        .Find => { b.find = text.clone() }
+        .Replace => { b.replace = text.clone() }
+        .Pattern => { b.pattern = text.clone() }
+        .Add => { b.add = text.clone() }
+    }
+}
+
+priv fn plan_key(b: Batch) -> PlanKey {
+    PlanKey {
+        find: b.find.clone(),
+        replace: b.replace.clone(),
+        pattern: b.pattern.clone(),
+        mode: b.mode,
+        regex: b.regex,
+        case_sensitive: b.case_sensitive,
+        add: b.add.clone(),
+        add_at: b.add_at,
+        start: b.start,
+        padding: b.padding,
+    }
+}
+
+priv fn plan_unchanged(b: Batch) -> bool {
+    match b.planned {
+        .Some(old) => {
+            old.find == b.find
+                && old.replace == b.replace
+                && old.pattern == b.pattern
+                && old.mode == b.mode
+                && old.regex == b.regex
+                && old.case_sensitive == b.case_sensitive
+                && old.add == b.add
+                && old.add_at == b.add_at
+                && old.start == b.start
+                && old.padding == b.padding
+        },
+        .None => false,
+    }
+}
+
+priv fn is_regex_meta(b: u8) -> bool {
+    b == '\\' || b == '.' || b == '+' || b == '*' || b == '?' || b == '(' || b == ')'
+        || b == '|' || b == '[' || b == ']' || b == '{' || b == '}' || b == '^' || b == '$'
+        || b == '#' || b == '&' || b == '-' || b == '~'
+}
+
+priv fn escape_regex(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len() + 8u64)
+    for c: u32 in s.chars() {
+        if c < 128u32 {
+            let b: u8 = c.to_u8()
+            if is_regex_meta(b) { std.text.push_byte(mut out, '\\') }
+            std.text.push_byte(mut out, b)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn replace_regex(stem: str, find: str, replace: str, regex_mode: bool, case_sensitive: bool) -> str {
+    let body: str = if regex_mode { find.clone() } else { escape_regex(find) }
+    let source: str = if case_sensitive { body } else { "(?i)${body}" }
+    let m: regex.Matcher = try {
+        regex.Matcher.compile(source, regex.CompileOptions {})?
+    } catch {
+        regex.Refused { .. } => return stem.clone(),
+    }
+    let out: str = std.text.with_capacity(stem.len() + 16u64)
+    let last: u64 = 0u64
+    let at: u64 = 0u64
+    while at <= stem.len() {
+        let found: Option<regex.Span> = regex.find_at(m, stem, at)
+        let .Some(span) = found else { break }
+        std.text.push(mut out, stem[last..span.lo])
+        std.text.push(mut out, replace)
+        last = span.hi
+        if span.hi == span.lo {
+            if span.lo >= stem.len() {
+                break
+            }
+            let d: std.text.Decoded = std.text.decode_char(stem, span.lo)
+            at = span.lo + d.len
+        } else {
+            at = span.hi
+        }
+    }
+    if last < stem.len() {
+        std.text.push(mut out, stem[last..stem.len()])
+    }
+    out
+}
+
+priv fn replace_in_stem(stem: str, b: Batch) -> str {
+    if b.find.len() == 0u64 { return stem.clone() }
+    if b.regex || !b.case_sensitive {
+        replace_regex(stem, b.find, b.replace, b.regex, b.case_sensitive)
+    } else {
+        stem.replace(b.find, b.replace)
+    }
+}
+
+priv fn add_to_stem(stem: str, add: str, at: Position) -> str {
+    if add.len() == 0u64 { return stem.clone() }
+    match at {
+        .Before => "${add}${stem}",
+        .After => "${stem}${add}",
+    }
+}
+
+priv fn numbered(n: u64, padding: u64) -> str {
+    let raw: str = "${n}"
+    if padding <= raw.len() { return raw }
+    let out: str = std.text.with_capacity(padding)
+    let zeros: u64 = padding - raw.len()
+    let i: u64 = 0u64
+    while i < zeros {
+        std.text.push_byte(mut out, 48u8)
+        i += 1u64
+    }
+    std.text.push(mut out, raw)
+    out
+}
+
+/// The new leaf name for `item`, counting from `start` with `padding` digits.
+pub fn new_name(b: Batch, item: Item, index: u64) -> str {
+    let replaced: str = replace_in_stem(item.stem, b)
+    let added: str = if b.mode is .AddText {
+        add_to_stem(replaced, b.add, b.add_at)
+    } else {
+        replaced
+    }
+    let count: u64 = std.u64.saturating_add(b.start, index)
+    let count_text: str = numbered(count, b.padding)
+    // {n} first: a name that holds "{n}" itself stays as it is.
+    let with_n: str = b.pattern.replace("{n}", count_text)
+    let with_name: str = with_n.replace("{name}", added)
+    "${with_name}${item.ext}"
+}
+
+priv fn compute_names(b: Batch) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(b.items.len())
+    let i: u64 = 0u64
+    while i < b.items.len() {
+        out.push(new_name(b, b.items[i], i))
+        i += 1u64
+    }
+    out
+}
+
+/// Works out the new names after an edit, asking `exists` about taken paths; true when they
+/// changed.
+pub fn Batch.plan_with(mut b: Batch, exists: (str) -> bool) -> bool {
+    if plan_unchanged(b) { return false }
+    let names: Vec<str> = compute_names(b)
+    b.names = move names
+    let changes: Vec<(str, str)> = b.changes()
+    b.problems = app.ops.names.batch_problems(changes, exists)
+    b.planned = .Some(plan_key(b))
+    true
+}
+
+/// Works out the new names after an edit on disk; true when they changed.
+pub fn Batch.plan(mut b: Batch) -> bool needs { app.World } {
+    b.plan_with({ path => app.ops.fs.exists(path) })
+}
+
+/// The live preview: every `(from_path, new_name)` pair.
+pub fn Batch.changes(b: Batch) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(b.items.len())
+    let n: u64 = if b.names.len() < b.items.len() { b.names.len() } else { b.items.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out.push((b.items[i].path.clone(), b.names[i].clone()))
+        i += 1u64
+    }
+    out
+}
+
+/// How many new names can't be used yet.
+pub fn Batch.clashes(b: Batch) -> u64 {
+    let count: u64 = 0u64
+    for problem in b.problems {
+        if problem is .Some(_) { count += 1u64 }
+    }
+    count
+}
+
+/// Whether every new name can be used.
+pub fn Batch.is_valid(b: Batch) -> bool {
+    for problem in b.problems {
+        if problem is .Some(_) { return false }
+    }
+    true
+}
+
+/// The request to rename the batch, or `None` while any name clashes or is invalid.
+pub fn Batch.request(b: Batch) -> Option<app.ops.Request> {
+    if !b.is_valid() { return .None }
+    .Some(.BatchRename { items: b.changes() })
+}
+
+test "default plan keeps every name and extension" {
+    let dirs: Set<str> = Set.new<str>()
+    let _ = dirs.insert("/d/Folder.app")
+    let existing: Set<str> = Set.new<str>()
+    let b = Batch.new_with(
+        ["/d/a.txt", "/d/Folder.app", "/d/.zshrc"],
+        { p => dirs.contains(p) },
+        { p => existing.contains(p) },
+    )
+    assert b.names.len() == 3u64
+    assert b.names[0] == "a.txt"
+    assert b.names[1] == "Folder.app"
+    assert b.names[2] == ".zshrc"
+    assert b.is_valid()
+    assert b.changes() == [("/d/a.txt", "a.txt"), ("/d/Folder.app", "Folder.app"), ("/d/.zshrc", ".zshrc")]
+}
+
+test "find and replace works on the stem only" {
+    let existing: Set<str> = Set.new<str>()
+    let b = Batch.new_with(["/d/txt one.txt", "/d/txt two.txt"], { _ => false }, { p => existing.contains(p) })
+    b.set_field(.Find, "txt")
+    b.set_field(.Replace, "doc")
+    assert b.plan_with({ p => existing.contains(p) })
+    assert b.names == ["doc one.txt", "doc two.txt"]
+    assert !b.plan_with({ p => existing.contains(p) })
+}
+
+test "case sensitivity and plain versus regex matching" {
+    let existing: Set<str> = Set.new<str>()
+    let paths: Vec<str> = ["/d/Txt File12.txt", "/d/axb.txt", "/d/a.b.txt"]
+
+    let sensitive = Batch.new_with(paths.clone(), { _ => false }, { p => existing.contains(p) })
+    sensitive.set_field(.Find, "txt")
+    sensitive.set_field(.Replace, "doc")
+    sensitive.plan_with({ p => existing.contains(p) })
+    assert sensitive.names[0] == "Txt File12.txt"
+
+    let insensitive = Batch.new_with(paths.clone(), { _ => false }, { p => existing.contains(p) })
+    insensitive.set_field(.Find, "txt")
+    insensitive.set_field(.Replace, "doc")
+    insensitive.case_sensitive = false
+    assert insensitive.plan_with({ p => existing.contains(p) })
+    assert insensitive.names[0] == "doc File12.txt"
+
+    // Plain matching treats regex metacharacters literally.
+    let plain = Batch.new_with(paths.clone(), { _ => false }, { p => existing.contains(p) })
+    plain.set_field(.Find, "a.b")
+    plain.set_field(.Replace, "x")
+    assert plain.plan_with({ p => existing.contains(p) })
+    assert plain.names[1] == "axb.txt"
+    assert plain.names[2] == "x.txt"
+
+    // Regex matching reads them, and . is not matched literally.
+    let regex_b = Batch.new_with(paths.clone(), { _ => false }, { p => existing.contains(p) })
+    regex_b.set_field(.Find, "a.b")
+    regex_b.set_field(.Replace, "x")
+    regex_b.regex = true
+    assert regex_b.plan_with({ p => existing.contains(p) })
+    assert regex_b.names[1] == "x.txt"
+    assert regex_b.names[2] == "x.txt"
+
+    // A regex replacing every number.
+    let numbering = Batch.new_with(paths.clone(), { _ => false }, { p => existing.contains(p) })
+    numbering.set_field(.Find, "[0-9]+")
+    numbering.set_field(.Replace, "#")
+    numbering.regex = true
+    assert numbering.plan_with({ p => existing.contains(p) })
+    assert numbering.names[0] == "Txt File#.txt"
+}
+
+test "add text before or after the name" {
+    let existing: Set<str> = Set.new<str>()
+    let b = Batch.new_with(["/d/a.txt"], { _ => false }, { p => existing.contains(p) })
+    b.mode = .AddText
+    b.add = "pre_"
+    b.add_at = .Before
+    assert b.plan_with({ p => existing.contains(p) })
+    assert b.names == ["pre_a.txt"]
+    b.add_at = .After
+    assert b.plan_with({ p => existing.contains(p) })
+    assert b.names == ["apre_.txt"]
+    // Outside AddText mode the text is not applied.
+    b.mode = .ReplaceText
+    assert b.plan_with({ p => existing.contains(p) })
+    assert b.names == ["a.txt"]
+}
+
+test "format numbering starts where asked and pads" {
+    let existing: Set<str> = Set.new<str>()
+    let b = Batch.new_with(["/d/a.txt", "/d/b.txt"], { _ => false }, { p => existing.contains(p) })
+    b.mode = .Format
+    b.set_field(.Pattern, "Photo {n}")
+    assert b.plan_with({ p => existing.contains(p) })
+    assert b.names == ["Photo 1.txt", "Photo 2.txt"]
+    b.start = 5u64
+    b.padding = 3u64
+    assert b.plan_with({ p => existing.contains(p) })
+    assert b.names == ["Photo 005.txt", "Photo 006.txt"]
+    b.set_field(.Pattern, "{name} {n}")
+    assert b.plan_with({ p => existing.contains(p) })
+    assert b.names == ["a 005.txt", "b 006.txt"]
+}
+
+test "a name holding {n} keeps it" {
+    let existing: Set<str> = Set.new<str>()
+    let b = Batch.new_with(["/d/x{n}.txt"], { _ => false }, { p => existing.contains(p) })
+    assert b.names == ["x{n}.txt"]
+    b.set_field(.Pattern, "{name}-{n}")
+    assert b.plan_with({ p => existing.contains(p) })
+    assert b.names == ["x{n}-1.txt"]
+}
+
+test "batch problems report invalid, shared and taken names" {
+    let existing: Set<str> = Set.new<str>()
+    let _ = existing.insert("/d/occupied.txt")
+    let changes: Vec<(str, str)> = [
+        ("/d/a.txt", "b.txt"),
+        ("/d/b.txt", "e\u{0301}.txt"),
+        ("/d/c.txt", "é.txt"),
+        ("/d/d.txt", "bad/name"),
+        ("/d/e.txt", "occupied.txt"),
+        ("/d/taken.txt", "taken.txt"),
+    ]
+    let problems: Vec<Option<str>> = app.ops.names.batch_problems(changes, { p => existing.contains(p) })
+    assert problems[0] is .None
+    assert problems[1] == .Some("Two items would share this name.")
+    assert problems[2] == .Some("Two items would share this name.")
+    assert problems[3] == .Some("A name can’t contain “/”.")
+    assert problems[4] == .Some("This name is taken.")
+    assert problems[5] is .None
+
+    // A named target that already exists is reported by plan and blocks submit.
+    let one = Batch.new_with(["/d/a.txt"], { _ => false }, { p => existing.contains(p) })
+    one.set_field(.Find, "a")
+    one.set_field(.Replace, "occupied")
+    assert one.plan_with({ p => existing.contains(p) })
+    assert one.names == ["occupied.txt"]
+    assert !one.is_valid()
+    assert one.request() is .None
+
+    // Two items sharing a target are reported too.
+    let both = Batch.new_with(["/d/a.txt", "/d/b.txt"], { _ => false }, { p => existing.contains(p) })
+    both.set_field(.Pattern, "same")
+    assert both.plan_with({ p => existing.contains(p) })
+    assert both.names == ["same.txt", "same.txt"]
+    assert both.clashes() == 2u64
+    assert both.request() is .None
+}
+
+test "a valid batch builds a BatchRename request" {
+    let existing: Set<str> = Set.new<str>()
+    let b = Batch.new_with(["/d/a.txt", "/d/b.txt"], { _ => false }, { p => existing.contains(p) })
+    b.set_field(.Pattern, "Photo {n}")
+    assert b.plan_with({ p => existing.contains(p) })
+    let request: Option<app.ops.Request> = b.request()
+    let .Some(.BatchRename { items }) = request else {
+        assert false
+        return
+    }
+    assert items == [("/d/a.txt", "Photo 1.txt"), ("/d/b.txt", "Photo 2.txt")]
+}
+
+test "batch new reads folders on disk" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("batch-new")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let folder: str = std.path.join(root, "Foo.app")
+        std.sys.Fs.make_dir_all(folder)?
+        let file: str = std.path.join(root, "a.txt")
+        std.sys.write_text(file, "x")?
+        let b = Batch.new([folder, file])
+        assert b.items[0].stem == "Foo" && b.items[0].ext == ".app"
+        assert b.items[1].stem == "a" && b.items[1].ext == ".txt"
+        assert b.names == ["Foo.app", "a.txt"]
+    }
+}
