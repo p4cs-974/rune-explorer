@@ -1,0 +1,266 @@
+/// The Undo History: every file operation since the app opened, across all its windows, with
+/// no step limit, kept in memory only (cleared on quit). Pure: it stores what jobs report and
+/// says what reversing a record means; `job` does the reversing.
+///
+/// Every change is one of six `Step`s, and the inverse of each is another of the six, so an
+/// undo is a job that reverses a record last step first and whose own steps are the redo record,
+/// and a redo is the same again:
+///
+/// | Step            | Undo runs              | which records   |
+/// |-----------------|------------------------|-----------------|
+/// | Moved a → b     | move b → a             | Moved b → a     |
+/// | Copied p        | trash p                | Trashed p → t   |
+/// | Created p       | remove p if empty      | Removed p       |
+/// | Removed p       | create folder p        | Created p       |
+/// | Trashed p → t   | move t → p             | Untrashed t → p |
+/// | Untrashed t → p | trash p                | Trashed p → t′  |
+///
+/// Before each, the item must still be the one the step recorded (`FileId`), and the place it
+/// goes must be free; otherwise that item is skipped and the outcome says why.
+namespace app.ops.undo
+
+/// The item, for messages: where reversing this finds it or puts it back, never the Trash.
+pub fn Step.item(s: app.ops.Step) -> str {
+    match s {
+        .Moved { to, .. } => to.clone(),
+        .Copied { to, .. } => to.clone(),
+        .Untrashed { to, .. } => to.clone(),
+        .Created { path, .. } => path.clone(),
+        .Removed { path, .. } => path.clone(),
+        .Trashed { from, .. } => from.clone(),
+    }
+}
+
+priv fn undo_step_id(s: app.ops.Step) -> app.ops.FileId {
+    match s {
+        .Moved { id, .. } | .Copied { id, .. } | .Created { id, .. }
+        | .Removed { id, .. } | .Trashed { id, .. } | .Untrashed { id, .. } => id,
+    }
+}
+
+priv fn undo_step_with_id(s: app.ops.Step, id: app.ops.FileId) -> app.ops.Step {
+    match s {
+        .Moved { from, to, .. } => .Moved { from: from.clone(), to: to.clone(), id },
+        .Copied { to, .. } => .Copied { to: to.clone(), id },
+        .Created { path, .. } => .Created { path: path.clone(), id },
+        .Removed { path, .. } => .Removed { path: path.clone(), id },
+        .Trashed { from, in_trash, .. } => .Trashed { from: from.clone(), in_trash: in_trash.clone(), id },
+        .Untrashed { in_trash, to, .. } => .Untrashed { in_trash: in_trash.clone(), to: to.clone(), id },
+    }
+}
+
+priv fn undo_remap_records(mut records: Vec<app.ops.Record>, was: app.ops.FileId, now: app.ops.FileId) {
+    for record in mut records {
+        for i in 0..record.steps.len() {
+            let step = record.steps[i].clone()
+            if undo_step_id(step) == was {
+                let changed = undo_step_with_id(step, now)
+                record.steps[i] = changed
+            }
+        }
+    }
+}
+
+/// Undo and redo stacks.
+pub struct History {
+    pub done: Vec<app.ops.Record> = []
+    pub undone: Vec<app.ops.Record> = []
+}
+
+pub fn History.new() -> History { History { done: [], undone: [] } }
+
+/// An undo or redo recreated items (a new folder made again, a move back across volumes),
+/// so they have new identities: every record that knows an old one learns the new one. Without
+/// this, redoing New Folder and then Rename would find a folder it doesn't recognise.
+priv fn History.remap(mut h: History, remapped: Vec<(app.ops.FileId, app.ops.FileId)>) {
+    for (was, now) in remapped {
+        undo_remap_records(mut h.done, was, now)
+        undo_remap_records(mut h.undone, was, now)
+    }
+}
+
+/// A new operation finished: push it for undo and clear redo. A record with no steps (a
+/// Delete, a fully skipped or failed job) is ignored and clears nothing.
+priv fn History.record(mut h: History, move record: app.ops.Record) {
+    if record.steps.is_empty() { return }
+    h.done.push(move record)
+    h.undone.clear()
+}
+
+/// The label the Edit menu shows after "Undo ", if anything can be undone.
+pub fn History.undo_label(h: History) -> Option<str> {
+    if h.done.is_empty() { return .None }
+    .Some(h.done[h.done.len() - 1].label.clone())
+}
+
+pub fn History.redo_label(h: History) -> Option<str> {
+    if h.undone.is_empty() { return .None }
+    .Some(h.undone[h.undone.len() - 1].label.clone())
+}
+
+/// Takes the newest record to undo; the caller runs `Request.Revert` with it and hands the
+/// result to `undone` when it finishes.
+pub fn History.take_undo(mut h: History) -> Option<app.ops.Record> { h.done.try_pop() }
+
+/// Takes the newest record to redo; the result goes to `redone`.
+pub fn History.take_redo(mut h: History) -> Option<app.ops.Record> { h.undone.try_pop() }
+
+/// Puts back a record taken for undo, or what is left of one (a cancelled undo, a step that
+/// failed), keeping redo.
+priv fn History.redone(mut h: History, move record: app.ops.Record) {
+    if !record.steps.is_empty() { h.done.push(move record) }
+}
+
+/// An undo finished, having made `record`'s steps: they are what a redo reverses.
+priv fn History.undone(mut h: History, move record: app.ops.Record) {
+    if !record.steps.is_empty() { h.undone.push(move record) }
+}
+
+/// Files away a finished job: a new operation, or an undo or redo whose steps go on the
+/// other stack and whose unfinished part goes back where it came from.
+pub fn History.settle(mut h: History, direction: app.ops.Direction, move outcome: app.ops.Outcome) {
+    let app.ops.Outcome { label, steps, remaining, remapped, .. } = move outcome
+    let made = app.ops.Record { label: label.clone(), steps: move steps }
+    let left = app.ops.Record { label: label, steps: move remaining }
+    match direction {
+        .Forward => h.record(move made),
+        .Undo => { h.redone(move left); h.undone(move made) }
+        .Redo => { h.undone(move left); h.redone(move made) }
+    }
+    h.remap(remapped)
+}
+
+test "record_and_undo_stack" {
+    let h = History {}
+    assert h.undo_label() is .None
+    assert h.redo_label() is .None
+    assert h.take_undo() is .None
+    assert h.take_redo() is .None
+
+    h.record(undo_rec("Copy", [app.ops.Step.Copied { to: "/a", id: undo_fid(1) }]))
+    h.record(undo_rec("Move", [app.ops.Step.Moved { from: "/a", to: "/b", id: undo_fid(1) }]))
+    assert h.undo_label() is .Some("Move")
+    assert h.redo_label() is .None
+
+    let record = h.take_undo() ?? undo_rec("", [])
+    assert record.label == "Move"
+    assert h.undo_label() is .Some("Copy")
+    h.undone(move record)
+    assert h.redo_label() is .Some("Move")
+
+    let record = h.take_undo() ?? undo_rec("", [])
+    assert record.label == "Copy"
+    assert h.undo_label() is .None
+    h.undone(move record)
+    assert h.redo_label() is .Some("Copy")
+
+    let record = h.take_redo() ?? undo_rec("", [])
+    assert record.label == "Copy"
+    assert h.redo_label() is .Some("Move")
+    h.redone(move record)
+    assert h.undo_label() is .Some("Copy")
+    assert h.redo_label() is .Some("Move")
+
+    let record = h.take_redo() ?? undo_rec("", [])
+    assert record.label == "Move"
+    h.redone(move record)
+    assert h.undo_label() is .Some("Move")
+    assert h.redo_label() is .None
+}
+
+test "new_record_clears_redo" {
+    let h = History {}
+    h.record(undo_rec("Copy", [app.ops.Step.Copied { to: "/a", id: undo_fid(1) }]))
+    let record = h.take_undo() ?? undo_rec("", [])
+    h.undone(move record)
+    assert h.redo_label() is .Some("Copy")
+
+    h.record(undo_rec("New Folder", [app.ops.Step.Created { path: "/n", id: undo_fid(2) }]))
+    assert h.redo_label() is .None
+    assert h.take_redo() is .None
+    assert h.undo_label() is .Some("New Folder")
+}
+
+test "redone_keeps_rest_of_redo" {
+    let h = History {}
+    let a = undo_rec("Copy", [app.ops.Step.Copied { to: "/a", id: undo_fid(1) }])
+    let b = undo_rec("Move", [app.ops.Step.Moved { from: "/a", to: "/b", id: undo_fid(1) }])
+    h.record(move a)
+    h.record(move b)
+    let b = h.take_undo() ?? undo_rec("", [])
+    let a = h.take_undo() ?? undo_rec("", [])
+    let expect_a = a.clone()
+    h.undone(a.clone())
+    h.undone(b.clone())
+    assert h.redo_label() is .Some("Move")
+
+    let first = h.take_redo() ?? undo_rec("", [])
+    assert first == b
+    h.redone(move first)
+    assert h.undo_label() is .Some("Move")
+    assert h.redo_label() is .Some("Copy")
+    assert h.take_redo() == .Some(expect_a)
+}
+
+test "empty_records_are_ignored" {
+    let h = History {}
+    h.record(undo_rec("Delete", []))
+    assert h.undo_label() is .None
+    assert h.take_undo() is .None
+
+    h.record(undo_rec("Copy", [app.ops.Step.Copied { to: "/a", id: undo_fid(1) }]))
+    let record = h.take_undo() ?? undo_rec("", [])
+    h.undone(move record)
+    assert h.redo_label() is .Some("Copy")
+
+    h.record(undo_rec("Delete", []))
+    assert h.redo_label() is .Some("Copy")
+
+    h.undone(undo_rec("Copy", []))
+    let redo = h.take_redo() ?? undo_rec("", [])
+    assert redo.label == "Copy"
+    assert h.take_redo() is .None
+
+    h.redone(undo_rec("Copy", []))
+    assert h.undo_label() is .None
+}
+
+/// New Folder then Rename, both undone, then both redone: the folder made again has a new
+/// identity, and the Rename record must follow it.
+test "remapped_identities_reach_every_record" {
+    let h = History {}
+    let outcome = app.ops.Outcome {
+        label: "New Folder"
+        steps: [app.ops.Step.Created { path: "/n", id: undo_fid(8) }]
+        remapped: [(undo_fid(1), undo_fid(8))]
+    }
+    h.undone(undo_rec("Rename", [app.ops.Step.Moved { from: "/m", to: "/n", id: undo_fid(1) }]))
+    h.settle(.Redo, move outcome)
+    let redone = h.take_redo() ?? undo_rec("", [])
+    assert redone.steps == [app.ops.Step.Moved { from: "/m", to: "/n", id: undo_fid(8) }]
+}
+
+test "an_unfinished_undo_keeps_what_is_left" {
+    let h = History {}
+    let made: Vec<app.ops.Step> = [app.ops.Step.Trashed { from: "/b", in_trash: "/t/b", id: undo_fid(2) }]
+    let left: Vec<app.ops.Step> = [app.ops.Step.Copied { to: "/a", id: undo_fid(1) }]
+    let outcome = app.ops.Outcome {
+        label: "Copy"
+        steps: made.clone()
+        remaining: left.clone()
+        cancelled: true
+    }
+    h.settle(.Undo, move outcome)
+    let undo = h.take_undo() ?? undo_rec("", [])
+    let redo = h.take_redo() ?? undo_rec("", [])
+    assert undo.steps == left
+    assert redo.steps == made
+}
+
+priv fn undo_fid(ino: u64) -> app.ops.FileId {
+    app.ops.FileId { dev: 1, ino, size: 0, mtime_ns: 0 }
+}
+
+priv fn undo_rec(label: str, steps: Vec<app.ops.Step>) -> app.ops.Record {
+    app.ops.Record { label: label.clone(), steps: steps.clone() }
+}

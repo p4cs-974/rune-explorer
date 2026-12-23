@@ -1,0 +1,2114 @@
+/// Runs one `Request` to an `Outcome` on the calling (worker) thread: plans, counts totals,
+/// does the work through `fs` and `zip`, asks about Name Clashes, honours cancel, and records
+/// every `Step` it made.
+///
+/// Pure decisions (names, clash policy, undo inverses) live in `names`, `undo` and the small
+/// helpers here; all I/O goes through `fs` and `zip`.
+///
+/// Per request:
+/// - Copy: for each item, the destination is `into/name`; an item whose parent is `into` gets
+///   `names::copy_name` via `first_free` and never asks. A folder copied into itself or its own
+///   descendant is an error for that item. Otherwise a taken name is a clash (see below).
+///   Records `Copied` for each item put in place.
+/// - Move: an item whose parent is `into` is left alone (no step). Moving a folder into itself
+///   or a descendant is an error for that item. Same volume: `fs::rename_new`; across volumes:
+///   `fs::move_item`. Records `Moved`.
+/// - Duplicate: Copy beside itself (always `copy_name`). Records `Copied`.
+/// - Rename: `names::check_leaf(to)` failing, or `to` taken (`fs::exists`, and not just a case
+///   change of the same item: `a.txt` → `A.txt` is allowed when both name the same `FileId`),
+///   sets `Outcome::refused` and changes nothing. Else `rename_item` (a case-only rename on a
+///   case-insensitive volume goes through a temporary name in the same folder). Records `Moved`.
+/// - BatchRename: all of the names are checked before the first rename (`batch_problems`).
+///   Records `Moved` for each.
+/// - NewFolder: `first_free(into, 1, untitled_folder)`, `fs::create_dir`. Records `Created`.
+/// - Compress, Extract: ZIP work through `zip`, staging in the destination. Record `Copied` for
+///   the archive or each extracted item.
+/// - Trash: `fs::trash` each. Records `Trashed`.
+/// - Delete: `fs::remove_all` each. Records nothing.
+/// - Revert(record): runs the inverse of each step, last first. For each, the item must exist
+///   with the expected `FileId` (else skipped) and the target must be free (else skipped); a
+///   non-empty folder for `Created` is skipped ("it’s no longer empty"). Records each step it
+///   made. Label is the record’s label.
+///
+/// Clashes (Copy and Move into another folder): with no standing policy, send `Clash` and wait
+/// for the packed `Answer` (or cancel). KeepBoth: `first_free(into, 2, keep_both_name)`.
+/// Replace: `fs::trash` the existing item (record `Trashed`), then place the incoming one.
+/// Skip: nothing. Merge (both folders): for each child of the incoming folder, the same rules
+/// one level down (clashes inside ask again unless a policy stands); a Move then removes the
+/// emptied source folder (`fs::remove_empty_dir`, record `Removed`). `apply_to_all` stores the
+/// choice for folder-folder clashes if it is Merge, and for every clash otherwise; Merge never
+/// applies to a clash that isn’t folder-folder (that one asks).
+///
+/// Progress: totals for copies and cross-volume moves are counted up front in `ctx.gauges`;
+/// messages go out at most every 100 ms, plus one at the start; each is followed by a wake.
+///
+/// Errors: one failing item adds a line to `errors` and the job goes on with the next item.
+/// Cancel: stop at the next check, set `cancelled`, keep the steps made so far.
+namespace app.ops.job
+
+priv const PROGRESS_EVERY_NS: u64 = 100_000_000u64
+/// How often to look for another free name when something else keeps taking it.
+priv const RACES: u32 = 20u32
+
+/// Bytes moved at a time while reading entries; cancel is checked between chunks.
+priv const CHUNK: u64 = 65_536u64
+/// Deepest archive path Rune accepts, in components.
+priv const MAX_DEPTH: u64 = 128u64
+/// Longest decoded entry name, in bytes.
+priv const MAX_NAME_BYTES: u64 = 4096u64
+/// Longest single path component, in bytes (the usual filesystem limit).
+priv const MAX_COMPONENT_BYTES: u64 = 255u64
+/// An archive may expand to this, or to `MAX_EXPANSION` times its own size if that is more.
+priv const FREE_EXPANSION: u64 = 1_073_741_824u64
+priv const MAX_EXPANSION: u64 = 200u64
+/// How many free names to try before giving up.
+priv const NAME_TRIES: u32 = 10_000u32
+/// How many staging names to try before giving up.
+priv const TEMP_TRIES: u32 = 1_000u32
+
+priv const S_IFMT: u32 = 0o170000u32
+priv const S_IFDIR: u32 = 0o040000u32
+priv const S_IFREG: u32 = 0o100000u32
+priv const S_IFLNK: u32 = 0o120000u32
+
+/// The title the operations strip shows for `request`.
+pub fn title(request: app.ops.Request) -> str {
+    match request {
+        .Copy { items, into } => "Copying ${what(items)} to “${app.leaf(into)}”",
+        .Move { items, into } => "Moving ${what(items)} to “${app.leaf(into)}”",
+        .Duplicate { items } => "Duplicating ${what(items)}",
+        .Rename { item, to } => "Renaming “${app.leaf(item)}” to “${to}”",
+        .BatchRename { items } => "Renaming ${items.len()} items",
+        .NewFolder { into } => "Creating a folder in “${app.leaf(into)}”",
+        .Compress { items, .. } => "Compressing ${what(items)}",
+        .Extract { items } => "Extracting ${what(items)}",
+        .Trash { items } => "Moving ${what(items)} to the Trash",
+        .Delete { items } => "Deleting ${what(items)}",
+        .Revert(record) => "Reversing ${record.label}",
+    }
+}
+
+/// "“a.txt”" for one item, "3 items" for more.
+priv fn what(items: Vec<str>) -> str {
+    if items.len() == 1u64 {
+        "“${app.leaf(items[0])}”"
+    } else {
+        "${items.len()} items"
+    }
+}
+
+priv fn job_label(request: app.ops.Request) -> str {
+    match request {
+        .Copy { .. } => "Copy",
+        .Move { .. } => "Move",
+        .Duplicate { .. } => "Duplicate",
+        .Rename { .. } => "Rename",
+        .BatchRename(_) => "Batch Rename",
+        .NewFolder { .. } => "New Folder",
+        .Compress { .. } => "Compress",
+        .Extract { .. } => "Extract",
+        .Trash { .. } => "Move to Trash",
+        .Delete { .. } => "Delete",
+        .Revert(record) => record.label.clone(),
+    }
+}
+
+/// Why one inverse didn't run.
+priv enum Stop {
+    /// Something else changed or moved the item since.
+    Skip { why: str }
+    Failed { fault: app.Fault }
+}
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Copy
+    Move
+}
+
+@derive(Copy, Eq)
+priv enum FreeStyle {
+    CopyName
+    KeepBoth
+}
+
+/// "Apply to all": the standing answers for the rest of the job.
+@derive(Copy)
+priv struct Policy {
+    priv merge_folders: bool = false
+    priv every: Option<app.ops.Choice> = .None
+}
+
+priv fn Policy.standing(p: Policy, can_merge: bool) -> Option<app.ops.Choice> {
+    if p.merge_folders && can_merge {
+        .Some(app.ops.Choice.Merge)
+    } else {
+        p.every
+    }
+}
+
+priv fn Policy.remember(mut p: Policy, choice: app.ops.Choice) {
+    match choice {
+        .Merge => p.merge_folders = true,
+        _ => p.every = .Some(choice),
+    }
+}
+
+priv struct Job {
+    priv out: app.ops.Outcome
+    priv policy: Policy
+}
+
+priv struct Pending {
+    priv from: str
+    priv to: str
+    priv id: app.ops.FileId
+}
+
+/// Runs `request` to its outcome on this thread, sending `Progress`, `Clash`, `Finished` and
+/// `Ended` news through `ctx`, and always releases `ctx` before returning.
+pub fn run(move request: app.ops.Request, move ctx: app.Ctx) -> app.ops.Outcome needs { app.World } {
+    defer app.Ctx.release(move ctx)
+    Shared.with<app.Gauges, ()>(ctx.gauges) { g =>
+        g.items_done.store(0u64, .Relaxed)
+        g.bytes_done.store(0u64, .Relaxed)
+        g.items_total.store(0u64, .Relaxed)
+        g.bytes_total.store(0u64, .Relaxed)
+        g.reported.store(0i64, .Relaxed)
+    }
+    let job = Job {
+        out: app.ops.Outcome { label: job_label(request) },
+        policy: Policy {},
+    }
+    let outcome = dispatch(mut job, ctx, request)
+    ctx.send(.Finished(outcome.clone()))
+    ctx.send(.Ended)
+    outcome
+}
+
+priv fn dispatch(mut job: Job, ctx: app.Ctx, request: app.ops.Request) -> app.ops.Outcome needs { app.World } {
+    match request {
+        .Copy { items, into } => job.transfer_all(ctx, items, into, .Copy),
+        .Move { items, into } => job.transfer_all(ctx, items, into, .Move),
+        .Duplicate { items } => {
+            count(ctx, items)
+            for i in 0..items.len() {
+                if job.stopped(ctx) { break }
+                job.report(ctx)
+                let item = items[i].clone()
+                let folder = app.parent(item)
+                job.copy_beside(ctx, item, folder)
+            }
+        }
+        .Rename { item, to } => job.rename(ctx, item, to),
+        .BatchRename { items } => match job.batch_rename(ctx, items) {
+            .Ok => (),
+            .Err(message) => job.out.errors.push(message),
+        },
+        .NewFolder { into } => job.new_folder(ctx, into),
+        .Compress { items, into } => job.compress(ctx, items, into),
+        .Extract { items } => {
+            for i in 0..items.len() {
+                if job.stopped(ctx) { break }
+                job.report(ctx)
+                let item = items[i].clone()
+                let into = app.parent(item)
+                let extracted: Result<str, app.Fault> = try {
+                    .Ok(archive_extract(item, into, ctx)?)
+                } catch { e => .Err(e) }
+                match extracted {
+                    .Ok(path) => match job.made(path) {
+                        .Ok => (),
+                        .Err(e) => job.fail("extract", item, "", e),
+                    },
+                    .Err(e) => job.fail("extract", item, "", e),
+                }
+            }
+        }
+        .Trash { items } => job.trash_all(ctx, items),
+        .Delete { items } => job.delete_all(ctx, items),
+        .Revert(record) => job.revert(ctx, record),
+    }
+    job.out.clone()
+}
+
+// --- Faults and helpers ---
+
+priv fn reason(fault: app.Fault) -> str {
+    if fault.message.len > 0u64 {
+        fault.message.clone()
+    } else {
+        fault.kind.message()
+    }
+}
+
+priv fn is_exists(fault: app.Fault) -> bool {
+    match fault.kind {
+        .Exists => true,
+        .Other { code } => code == std.os.EEXIST,
+        _ => false,
+    }
+}
+
+priv fn is_not_found(fault: app.Fault) -> bool {
+    match fault.kind {
+        .NotFound => true,
+        .Other { code } => code == std.os.ENOENT,
+        _ => false,
+    }
+}
+
+priv fn is_not_empty(fault: app.Fault) -> bool {
+    match fault.kind {
+        .NotEmpty => true,
+        .Other { code } => code == std.os.ENOTEMPTY,
+        _ => false,
+    }
+}
+
+priv fn is_exdev(fault: app.Fault) -> bool {
+    match fault.kind {
+        .Other { code } => code == std.os.EXDEV,
+        _ => false,
+    }
+}
+
+priv fn invalid_fault(message: str) -> app.Fault {
+    app.Fault { kind: .Invalid, message: message.clone() }
+}
+
+priv fn taken_stop(fault: app.Fault) -> Stop {
+    if is_exists(fault) {
+        Stop.Skip { why: "something else is there now" }
+    } else {
+        Stop.Failed { fault: fault.clone() }
+    }
+}
+
+priv fn identity_res(path: str) -> Result<app.ops.FileId, app.Fault> needs { app.World } {
+    let result: Result<app.ops.FileId, app.Fault> = try {
+        .Ok(app.ops.fs.identity(path)?)
+    } catch { e => .Err(e) }
+    result
+}
+
+priv fn identity_opt(path: str) -> Option<app.ops.FileId> needs { app.World } {
+    match identity_res(path) {
+        .Ok(id) => .Some(id),
+        .Err(_) => .None,
+    }
+}
+
+priv fn count(ctx: app.Ctx, items: Vec<str>) needs { app.World } {
+    let count_items: u64 = 0u64
+    let count_bytes: u64 = 0u64
+    for i in 0..items.len() {
+        if ctx.cancelled() { break }
+        let (items_here, bytes_here) = app.ops.fs.measure(items[i], ctx)
+        count_items += items_here
+        count_bytes += bytes_here
+    }
+    Shared.with<app.Gauges, ()>(ctx.gauges) { g =>
+        g.items_total.store(count_items, .Relaxed)
+        g.bytes_total.store(count_bytes, .Relaxed)
+    }
+}
+
+priv fn set_items_total(ctx: app.Ctx, total: u64) {
+    Shared.with<app.Gauges, ()>(ctx.gauges) { g => g.items_total.store(total, .Relaxed) }
+}
+
+// --- Job state ---
+
+priv fn Job.stopped(mut job: Job, ctx: app.Ctx) -> bool {
+    if ctx.cancelled() { job.out.cancelled = true }
+    job.out.cancelled
+}
+
+priv fn Job.report(job: Job, ctx: app.Ctx) needs { app.World } {
+    let now: u64 = std.sys.Clock.now()
+    let last: i64 = Shared.with<app.Gauges, i64>(ctx.gauges) { g => g.reported.load(.Relaxed) }
+    if last != 0i64 {
+        let last_ns: u64 = if last > 0i64 { last.to_u64() } else { 0u64 }
+        if now >= last_ns && now - last_ns < PROGRESS_EVERY_NS { return }
+    }
+    let progress: app.ops.Progress = Shared.with<app.Gauges, app.ops.Progress>(ctx.gauges) { g =>
+        app.ops.Progress {
+            items_done: g.items_done.load(.Relaxed)
+            items_total: g.items_total.load(.Relaxed)
+            bytes_done: g.bytes_done.load(.Relaxed)
+            bytes_total: g.bytes_total.load(.Relaxed)
+        }
+    }
+    Shared.with<app.Gauges, ()>(ctx.gauges) { g => g.reported.store(now.to_i64(), .Relaxed) }
+    ctx.send(.Progress(progress))
+}
+
+priv fn Job.fail(mut job: Job, verb: str, item: str, rest: str, fault: app.Fault) {
+    if app.Fault.is_cancelled(fault) {
+        job.out.cancelled = true
+        return
+    }
+    job.out.errors.push("Couldn’t ${verb} “${app.leaf(item)}”${rest}: ${reason(fault)}")
+}
+
+priv fn Job.remap(mut job: Job, was: app.ops.FileId, now: app.ops.FileId) {
+    if was != now { job.out.remapped.push((was, now)) }
+}
+
+// --- Free names ---
+
+priv fn free_name(style: FreeStyle, name: str, is_dir: bool, n: u32) -> str {
+    match style {
+        .CopyName => app.ops.names.copy_name(name, is_dir, n),
+        .KeepBoth => app.ops.names.keep_both_name(name, is_dir, n),
+    }
+}
+
+priv fn first_free_name(
+    folder: str, start: u32, style: FreeStyle, name: str, is_dir: bool
+) -> str needs { app.World } {
+    let last: str = app.join(folder, free_name(style, name, is_dir, start))
+    let offset: u32 = 0u32
+    while offset < 10_000u32 {
+        let n: u32 = std.u32.saturating_add(start, offset)
+        let candidate: str = app.join(folder, free_name(style, name, is_dir, n))
+        if !app.ops.fs.exists(candidate) { return candidate }
+        last = candidate
+        offset += 1u32
+    }
+    last
+}
+
+priv fn first_free_aside(folder: str) -> str needs { app.World } {
+    let offset: u32 = 0u32
+    while offset < 10_000u32 {
+        let n: u32 = std.u32.saturating_add(1u32, offset)
+        let candidate: str = app.join(folder, ".rename-${n}")
+        if !app.ops.fs.exists(candidate) { return candidate }
+        offset += 1u32
+    }
+    app.join(folder, ".rename-10000")
+}
+
+priv fn first_free_untitled(folder: str) -> str needs { app.World } {
+    let offset: u32 = 0u32
+    while offset < 10_000u32 {
+        let n: u32 = std.u32.saturating_add(1u32, offset)
+        let candidate: str = app.join(folder, app.ops.names.untitled_folder(n))
+        if !app.ops.fs.exists(candidate) { return candidate }
+        offset += 1u32
+    }
+    app.join(folder, "untitled folder 10000")
+}
+
+// --- Client operations ---
+
+priv fn Job.put(
+    mut job: Job, ctx: app.Ctx, from: str, to: str, mode: Mode
+) -> () needs { app.World } fails { app.Fault } {
+    match mode {
+        .Copy => {
+            app.ops.fs.copy_item(from, to, ctx)?
+            let id: app.ops.FileId = app.ops.fs.identity(to)?
+            job.out.steps.push(app.ops.Step.Copied { to: to.clone(), id })
+        }
+        .Move => {
+            let before: app.ops.FileId = app.ops.fs.identity(from)?
+            app.ops.fs.move_item(from, to, ctx)?
+            let id: app.ops.FileId = app.ops.fs.identity(to)?
+            job.remap(before, id)
+            job.out.steps.push(app.ops.Step.Moved { from: from.clone(), to: to.clone(), id })
+        }
+    }
+}
+
+priv fn Job.put_free(
+    mut job: Job,
+    ctx: app.Ctx,
+    from: str,
+    folder: str,
+    mode: Mode,
+    start: u32,
+    style: FreeStyle,
+    name: str,
+    is_dir: bool
+) -> Result<str, app.Fault> needs { app.World } {
+    let attempt: u32 = 0u32
+    loop {
+        let to: str = first_free_name(folder, start, style, name, is_dir)
+        let put: Result<(), app.Fault> = try {
+            job.put(ctx, from, to, mode)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match put {
+            .Ok => return .Ok(to),
+            .Err(e) => {
+                if is_exists(e) && attempt + 1u32 < RACES {
+                    attempt += 1u32
+                    continue
+                }
+                return .Err(e)
+            }
+        }
+    }
+}
+
+priv fn Job.copy_beside(mut job: Job, ctx: app.Ctx, item: str, folder: str) needs { app.World } {
+    let name: str = app.leaf(item)
+    let is_dir: bool = app.ops.fs.is_dir(item)
+    let put = job.put_free(ctx, item, folder, .Copy, 1u32, .CopyName, name, is_dir)
+    match put {
+        .Ok(dest) => job.out.placed.push(dest),
+        .Err(e) => job.fail("copy", item, "", e),
+    }
+}
+
+priv fn Job.transfer_all(
+    mut job: Job, ctx: app.Ctx, items: Vec<str>, into: str, mode: Mode
+) needs { app.World } {
+    let needs_count: bool = mode is .Copy
+    if !needs_count {
+        for i in 0..items.len() {
+            if !app.ops.fs.same_volume(items[i], into) {
+                needs_count = true
+                break
+            }
+        }
+    }
+    if needs_count {
+        count(ctx, items)
+    } else {
+        set_items_total(ctx, items.len())
+    }
+    for i in 0..items.len() {
+        if job.stopped(ctx) { break }
+        job.report(ctx)
+        let item: str = items[i].clone()
+        let parent: str = app.parent(item)
+        if app.ops.fs.same_folder(parent, into) {
+            if mode is .Copy { job.copy_beside(ctx, item, into) }
+            continue
+        }
+        if app.ops.fs.contains(item, into) {
+            let verb: str = if mode is .Copy { "copy" } else { "move" }
+            job.out.errors.push("Couldn’t ${verb} “${app.leaf(item)}” into itself.")
+            continue
+        }
+        match job.transfer(ctx, item, into, mode) {
+            .Some(dest) => job.out.placed.push(dest),
+            .None => (),
+        }
+    }
+}
+
+priv fn Job.transfer(
+    mut job: Job, ctx: app.Ctx, from: str, into: str, mode: Mode
+) -> Option<str> needs { app.World } {
+    let name: str = app.leaf(from)
+    if name == "/" { return .None }
+    let dest: str = app.join(into, name)
+    let verb: str = if mode is .Copy { "copy" } else { "move" }
+    job.report(ctx)
+    loop {
+        if job.stopped(ctx) { return .None }
+        if !app.ops.fs.exists(dest) {
+            let put: Result<(), app.Fault> = try {
+                job.put(ctx, from, dest, mode)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            match put {
+                .Ok => return .Some(dest),
+                .Err(e) => {
+                    if is_exists(e) { continue }
+                    job.fail(verb, from, "", e)
+                    return .None
+                }
+            }
+        }
+        let clash = app.ops.Clash {
+            name: app.leaf(from),
+            into: into.clone(),
+            incoming_is_dir: app.ops.fs.is_dir(from),
+            existing_is_dir: app.ops.fs.is_dir(dest),
+        }
+        let can_merge: bool = clash.can_merge()
+        let choice: app.ops.Choice = match job.choose(ctx, clash) {
+            .Some(c) => c,
+            .None => return .None,
+        }
+        let result: Result<str, app.Fault> = match choice {
+            .Skip => return .None,
+            .Replace => {
+                if app.ops.fs.contains(dest, from) {
+                    job.out.errors.push(
+                        "Couldn’t ${verb} “${app.leaf(from)}” over the folder that holds it."
+                    )
+                    return .None
+                }
+                job.replace(ctx, from, dest, mode)
+            }
+            .Merge => {
+                if app.ops.fs.contains(dest, from) {
+                    job.out.errors.push(
+                        "Couldn’t ${verb} “${app.leaf(from)}” over the folder that holds it."
+                    )
+                    return .None
+                }
+                if can_merge {
+                    job.merge(ctx, from, dest, mode)
+                    return .Some(dest)
+                }
+                let existing_name: str = app.leaf(from)
+                let incoming_dir: bool = app.ops.fs.is_dir(from)
+                job.put_free(
+                    ctx, from, into, mode, 2u32, .KeepBoth, existing_name, incoming_dir
+                )
+            }
+            .KeepBoth => {
+                let existing_name: str = app.leaf(from)
+                let incoming_dir: bool = app.ops.fs.is_dir(from)
+                job.put_free(
+                    ctx, from, into, mode, 2u32, .KeepBoth, existing_name, incoming_dir
+                )
+            }
+        }
+        match result {
+            .Ok(found) => return .Some(found),
+            .Err(e) => {
+                job.fail(verb, from, "", e)
+                return .None
+            }
+        }
+    }
+}
+
+priv fn Job.choose(
+    mut job: Job, ctx: app.Ctx, clash: app.ops.Clash
+) -> Option<app.ops.Choice> needs { app.World } {
+    let can_merge: bool = clash.can_merge()
+    match job.policy.standing(can_merge) {
+        .Some(choice) => return .Some(choice),
+        .None => (),
+    }
+    ctx.send(.Clash(clash.clone()))
+    loop {
+        if job.stopped(ctx) { return .None }
+        let raw: u8 = Shared.with<app.Gauges, u8>(ctx.gauges) { g => g.answer.load(.Relaxed) }
+        if raw != 0u8 {
+            Shared.with<app.Gauges, ()>(ctx.gauges) { g => g.answer.store(0u8, .Relaxed) }
+            if job.stopped(ctx) { return .None }
+            match app.ops.Answer.unpack(raw) {
+                .Some(answer) => {
+                    if answer.apply_to_all { job.policy.remember(answer.choice) }
+                    return .Some(answer.choice)
+                }
+                .None => (),
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+priv fn Job.replace(
+    mut job: Job, ctx: app.Ctx, from: str, dest: str, mode: Mode
+) -> Result<str, app.Fault> needs { app.World } {
+    let in_trash: str = match job.trash(ctx, dest) {
+        .Ok(path) => path,
+        .Err(e) => return .Err(e),
+    }
+    let put: Result<(), app.Fault> = try {
+        job.put(ctx, from, dest, mode)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if put.is_err() {
+        let restored: bool = try {
+            app.ops.fs.rename_new(in_trash, dest)?
+            true
+        } catch { app.Fault { .. } => false }
+        if restored { let _ = job.out.steps.try_pop() }
+    }
+    match put {
+        .Ok => .Ok(dest.clone()),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn Job.merge(
+    mut job: Job, ctx: app.Ctx, from: str, dest: str, mode: Mode
+) needs { app.World } {
+    let kids: Result<Vec<str>, app.Fault> = try {
+        .Ok(app.ops.fs.children(from)?)
+    } catch { e => .Err(e) }
+    let list: Vec<str> = match kids {
+        .Ok(list) => list,
+        .Err(e) => {
+            job.fail("read", from, "", e)
+            return
+        }
+    }
+    for i in 0..list.len() {
+        if job.stopped(ctx) { return }
+        let child: str = list[i].clone()
+        let settings: bool = app.leaf(child) == ".DS_Store"
+        if settings && app.ops.fs.exists(app.join(dest, ".DS_Store")) {
+            if mode is .Move {
+                match job.trash(ctx, child) {
+                    .Ok(_) => (),
+                    .Err(e) => job.fail("move", child, "", e),
+                }
+            }
+            continue
+        }
+        let _ = job.transfer(ctx, child, dest, mode)
+    }
+    if mode is .Move && !job.stopped(ctx) {
+        match identity_opt(from) {
+            .Some(id) => {
+                let removed: bool = try {
+                    app.ops.fs.remove_empty_dir(from)?
+                    true
+                } catch { app.Fault { .. } => false }
+                if removed {
+                    job.out.steps.push(app.ops.Step.Removed { path: from.clone(), id })
+                }
+            }
+            .None => (),
+        }
+    }
+}
+
+priv fn Job.trash(
+    mut job: Job, ctx: app.Ctx, item: str
+) -> Result<str, app.Fault> needs { app.World } {
+    let before: app.ops.FileId = match identity_res(item) {
+        .Ok(id) => id,
+        .Err(e) => return .Err(e),
+    }
+    let trashed: Result<str, app.Fault> = try {
+        .Ok(app.ops.fs.trash(item)?)
+    } catch { e => .Err(e) }
+    let in_trash: str = match trashed {
+        .Ok(path) => path,
+        .Err(e) => return .Err(e),
+    }
+    let id: app.ops.FileId = identity_opt(in_trash) ?? before
+    job.out.steps.push(app.ops.Step.Trashed {
+        from: item.clone(),
+        in_trash: in_trash.clone(),
+        id,
+    })
+    .Ok(in_trash)
+}
+
+priv fn Job.trash_all(mut job: Job, ctx: app.Ctx, items: Vec<str>) needs { app.World } {
+    set_items_total(ctx, items.len())
+    for i in 0..items.len() {
+        if job.stopped(ctx) { break }
+        job.report(ctx)
+        let item: str = items[i].clone()
+        match job.trash(ctx, item) {
+            .Ok(_) => (),
+            .Err(e) => job.fail("move", item, " to the Trash", e),
+        }
+        ctx.did(1u64, 0u64)
+    }
+}
+
+priv fn Job.delete_all(mut job: Job, ctx: app.Ctx, items: Vec<str>) needs { app.World } {
+    set_items_total(ctx, items.len())
+    for i in 0..items.len() {
+        if job.stopped(ctx) { break }
+        job.report(ctx)
+        let item: str = items[i].clone()
+        job.out.deleted.push(item.clone())
+        let removed: Result<(), app.Fault> = try {
+            app.ops.fs.remove_all(item)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match removed {
+            .Ok => (),
+            .Err(e) => job.fail("delete", item, "", e),
+        }
+        ctx.did(1u64, 0u64)
+    }
+}
+
+priv fn job_rename(
+    mut job: Job, item: str, to: str
+) needs { app.World } {
+    match leaf_problem(to) {
+        .Some(message) => {
+            job.out.refused = .Some(message)
+            return
+        }
+        .None => (),
+    }
+    let dest: str = app.join(app.parent(item), to)
+    if dest == item {
+        job.out.placed.push(dest)
+        return
+    }
+    let renamed: Result<(), app.Fault> = try {
+        rename_item(item, dest)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match renamed {
+        .Ok => match identity_res(dest) {
+            .Ok(id) => {
+                job.out.steps.push(app.ops.Step.Moved {
+                    from: item.clone(),
+                    to: dest.clone(),
+                    id,
+                })
+                job.out.placed.push(dest)
+            }
+            .Err(e) => job.fail("rename", item, "", e),
+        },
+        .Err(e) => {
+            if is_exists(e) {
+                job.out.refused = .Some("“${to}” is already taken.")
+            } else {
+                job.out.refused = .Some("Couldn’t rename it: ${reason(e)}")
+            }
+        }
+    }
+}
+
+priv fn Job.rename(mut job: Job, ctx: app.Ctx, item: str, to: str) needs { app.World } {
+    let _ = ctx
+    job_rename(mut job, item, to)
+}
+
+// --- Batch Rename ---
+
+priv fn leaf_problem(name: str) -> Option<str> {
+    let result: Result<(), app.Fault> = try {
+        app.ops.names.check_leaf(name)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match result {
+        .Ok => .None,
+        .Err(e) => .Some(e.message.clone()),
+    }
+}
+
+priv fn path_depth(path: str) -> u64 {
+    let bytes: [u8] = path
+    let depth: u64 = 0u64
+    let in_segment: bool = false
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b == 47u8 {
+            in_segment = false
+        } else if !in_segment {
+            in_segment = true
+            depth += 1u64
+        }
+        i += 1u64
+    }
+    depth
+}
+
+priv fn path_starts_with(path: str, prefix: str) -> bool {
+    if path == prefix { return true }
+    if prefix == "/" { return path.starts_with("/") }
+    if path.len() <= prefix.len() { return false }
+    if !path.starts_with(prefix) { return false }
+    path.byte(prefix.len()) == 47u8
+}
+
+priv fn batch_problems(changes: Vec<(str, str)>) -> Vec<Option<str>> needs { app.World } {
+    let count: u64 = changes.len()
+    let targets: Vec<str> = Vec.with_capacity<str>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let from: str = changes[i].0.clone()
+        let to: str = changes[i].1.clone()
+        targets.push(app.join(app.parent(from), to))
+        i += 1u64
+    }
+    let wanted: Map<str, u32> = Map.new<str, u32>()
+    let j: u64 = 0u64
+    while j < count {
+        let key: str = app.ops.names.folded(targets[j])
+        let seen: u32 = wanted.lookup(key) ?? 0u32
+        wanted.insert(key, seen + 1u32)
+        j += 1u64
+    }
+    let ours: Set<str> = Set.new<str>()
+    let k: u64 = 0u64
+    while k < count {
+        let key: str = app.ops.names.folded(changes[k].0)
+        let _ = ours.insert(key)
+        k += 1u64
+    }
+    let out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(count)
+    let m: u64 = 0u64
+    while m < count {
+        let name: str = changes[m].1.clone()
+        let from: str = changes[m].0.clone()
+        let to: str = targets[m].clone()
+        match leaf_problem(name) {
+            .Some(message) => {
+                out.push(.Some(message))
+                m += 1u64
+                continue
+            }
+            .None => (),
+        }
+        let key: str = app.ops.names.folded(to)
+        let shared: u32 = wanted.lookup(key) ?? 0u32
+        if shared > 1u32 {
+            out.push(.Some("Two items would share this name."))
+        } else if from != to && !ours.contains(key) && app.ops.fs.exists(to) {
+            out.push(.Some("This name is taken."))
+        } else {
+            out.push(.None)
+        }
+        m += 1u64
+    }
+    out
+}
+
+priv fn Job.batch_rename(
+    mut job: Job, ctx: app.Ctx, items: Vec<(str, str)>
+) -> Result<(), str> needs { app.World } {
+    let problems: Vec<Option<str>> = batch_problems(items)
+    let bad_at: Option<u64> = .None
+    for i in 0..problems.len() {
+        if problems[i] is .Some(_) {
+            bad_at = .Some(i)
+            break
+        }
+    }
+    if bad_at is .Some(i) {
+        let why: str = match problems[i] {
+            .Some(message) => message.clone(),
+            .None => "",
+        }
+        let at_name: str = items[i].1.clone()
+        return .Err("“${at_name}”: ${why} Nothing was renamed.")
+    }
+    let pending: Vec<Pending> = Vec.new()
+    for i in 0..items.len() {
+        let from: str = items[i].0.clone()
+        let name: str = items[i].1.clone()
+        let to: str = app.join(app.parent(from), name)
+        if from != to {
+            match identity_res(from) {
+                .Ok(id) => pending.push(Pending { from, to, id }),
+                .Err(e) => {
+                    return .Err(
+                        "“${app.leaf(from)}”: ${reason(e)}. Nothing was renamed."
+                    )
+                }
+            }
+        }
+    }
+    set_items_total(ctx, pending.len())
+    // The item moved aside: it never stays there.
+    let aside: Option<(str, str)> = .None
+    while pending.len() > 0u64 {
+        // What is inside a folder goes before the folder.
+        pending.sort_by { a, b => path_depth(b.from).cmp(path_depth(a.from)) }
+        let before: u64 = pending.len()
+        let waiting: Vec<Pending> = Vec.new()
+        for idx in 0..pending.len() {
+            let from: str = pending[idx].from.clone()
+            let to: str = pending[idx].to.clone()
+            let id: app.ops.FileId = pending[idx].id
+            if aside is .None && job.stopped(ctx) {
+                return .Ok(())
+            }
+            match identity_opt(from) {
+                .Some(current) => if current != id {
+                    job.put_back(move aside)
+                    return .Err(
+                        "“${app.leaf(from)}” changed, so the rest keep their names."
+                    )
+                },
+                .None => {
+                    job.put_back(move aside)
+                    return .Err(
+                        "“${app.leaf(from)}” changed, so the rest keep their names."
+                    )
+                },
+            }
+            // A folder goes once nothing in it waits for a name, or the paths would be off.
+            let from_depth: u64 = path_depth(from)
+            let deeper_inside: bool = false
+            for w in 0..waiting.len() {
+                let wait_path: str = waiting[w].from.clone()
+                if path_depth(wait_path) <= from_depth { break }
+                if path_starts_with(wait_path, from) {
+                    deeper_inside = true
+                    break
+                }
+            }
+            if deeper_inside {
+                waiting.push(Pending { from, to, id })
+                continue
+            }
+            let renamed: Result<(), app.Fault> = try {
+                rename_item(from, to)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            match renamed {
+                .Ok => {
+                    if aside is .Some((at, _home)) && at == from {
+                        aside = .None
+                    }
+                    job.out.placed.push(to.clone())
+                    job.out.steps.push(app.ops.Step.Moved { from, to, id })
+                    ctx.did(1u64, 0u64)
+                    job.report(ctx)
+                }
+                .Err(e) => {
+                    if is_exists(e) {
+                        waiting.push(Pending { from, to, id })
+                    } else {
+                        job.put_back(move aside)
+                        return .Err(
+                            "“${app.leaf(from)}”: ${reason(e)}. The rest keep their names."
+                        )
+                    }
+                }
+            }
+        }
+        // The other way round next: a run of numbers moves up or down in one pass.
+        waiting.reverse()
+        if waiting.len() == before {
+            waiting.sort_by { a, b => path_depth(b.from).cmp(path_depth(a.from)) }
+            let first: Pending = waiting.remove(0u64) catch {
+                std.NotFound { .. } => return .Err("Nothing was renamed.")
+            }
+            if aside is .Some(_) {
+                job.put_back(move aside)
+                return .Err(
+                    "“${app.leaf(first.to)}” was taken meanwhile. The rest keep their names."
+                )
+            }
+            let folder: str = app.parent(first.from)
+            let at: str = first_free_aside(folder)
+            let moved: Result<(), app.Fault> = try {
+                app.ops.fs.rename_new(first.from, at)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            match moved {
+                .Ok => (),
+                .Err(e) => return .Err("“${app.leaf(first.from)}”: ${reason(e)}"),
+            }
+            job.out.steps.push(app.ops.Step.Moved {
+                from: first.from.clone(),
+                to: at.clone(),
+                id: first.id,
+            })
+            aside = .Some((at.clone(), first.from.clone()))
+            waiting.push(Pending { from: at, to: first.to, id: first.id })
+        }
+        pending = waiting
+    }
+    .Ok(())
+}
+
+priv fn Job.put_back(mut job: Job, move aside: Option<(str, str)>) needs { app.World } {
+    let pair = match aside {
+        .Some(pair) => pair,
+        .None => return,
+    }
+    let at: str = pair.0.clone()
+    let home: str = pair.1.clone()
+    let restored: Result<app.ops.FileId, app.Fault> = try {
+        app.ops.fs.rename_new(at, home)?
+        .Ok(app.ops.fs.identity(home)?)
+    } catch { e => .Err(e) }
+    match restored {
+        .Ok(id) => job.out.steps.push(app.ops.Step.Moved {
+            from: at,
+            to: home,
+            id,
+        }),
+        .Err(_) => job.out.errors.push("“${app.leaf(home)}” is now “${app.leaf(at)}”."),
+    }
+}
+
+// --- Rename one item ---
+
+/// `fs::rename_new`, plus a change of letter case only (`a.txt` → `A.txt`), where a
+/// case-insensitive volume says the new name is taken by the item itself.
+priv fn rename_item(from: str, to: str) -> () needs { app.World } fails { app.Fault } {
+    let same_item: bool = app.parent(from) == app.parent(to)
+        && app.ops.names.folded(app.leaf(from)) == app.ops.names.folded(app.leaf(to))
+        && same_item_ids(from, to)
+    if !same_item {
+        app.ops.fs.rename_new(from, to)?
+        return
+    }
+    let folder: str = app.parent(from)
+    let aside: str = first_free_aside(folder)
+    app.ops.fs.rename_new(from, aside)?
+    let moved: Result<(), app.Fault> = try {
+        app.ops.fs.rename_new(aside, to)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match moved {
+        .Ok => (),
+        .Err(e) => {
+            let _ = try { app.ops.fs.rename_new(aside, from)?; 0i32 } catch { app.Fault { .. } => -1i32 }
+            fail e
+        }
+    }
+}
+
+priv fn same_item_ids(a: str, b: str) -> bool needs { app.World } {
+    match (identity_opt(a), identity_opt(b)) {
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+// --- New Folder, Compress, Extract ---
+
+priv fn Job.made(mut job: Job, path: str) -> Result<(), app.Fault> needs { app.World } {
+    match identity_res(path) {
+        .Ok(id) => {
+            job.out.steps.push(app.ops.Step.Copied { to: path.clone(), id })
+            job.out.placed.push(path.clone())
+            .Ok(())
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn Job.new_folder(mut job: Job, ctx: app.Ctx, into: str) needs { app.World } {
+    let _ = ctx
+    let path: str = first_free_untitled(into)
+    let made: Result<app.ops.FileId, app.Fault> = try {
+        app.ops.fs.create_dir(path)?
+        .Ok(app.ops.fs.identity(path)?)
+    } catch { e => .Err(e) }
+    match made {
+        .Ok(id) => {
+            job.out.steps.push(app.ops.Step.Created { path: path.clone(), id })
+            job.out.placed.push(path)
+        }
+        .Err(e) => job.fail("create", path, "", e),
+    }
+}
+
+priv fn Job.compress(
+    mut job: Job, ctx: app.Ctx, items: Vec<str>, into: str
+) needs { app.World } {
+    count(ctx, items)
+    job.report(ctx)
+    let compressed: Result<(str, Vec<str>), app.Fault> = try {
+        .Ok(archive_compress(items, into, ctx)?)
+    } catch { e => .Err(e) }
+    let first: str = if items.len() > 0u64 { items[0].clone() } else { into.clone() }
+    match compressed {
+        .Ok(pair) => {
+            let path: str = pair.0
+            let left_out: Vec<str> = pair.1
+            let skipped: Vec<(str, str)> = Vec.new()
+            for i in 0..left_out.len() {
+                skipped.push((left_out[i].clone(), "a ZIP can’t hold it"))
+            }
+            job.out.skipped = skipped
+            match job.made(path) {
+                .Ok => (),
+                .Err(e) => job.fail("compress", first, "", e),
+            }
+        }
+        .Err(e) => job.fail("compress", first, "", e),
+    }
+}
+
+// --- Revert ---
+
+priv fn Job.revert(mut job: Job, ctx: app.Ctx, record: app.ops.Record) needs { app.World } {
+    set_items_total(ctx, record.steps.len())
+    let i: u64 = record.steps.len()
+    while i > 0u64 {
+        i -= 1u64
+        let step: app.ops.Step = record.steps[i].clone()
+        if job.stopped(ctx) {
+            job.out.remaining.push(step)
+            continue
+        }
+        let reversed: Result<(), Stop> = try {
+            job.reverse(ctx, move step.clone())?
+            .Ok(())
+        } catch { s => .Err(s) }
+        match reversed {
+            .Ok => (),
+            .Err(stop) => match stop {
+                .Skip { why } => {
+                    let item: str = app.ops.undo.Step.item(step)
+                    job.out.skipped.push((item, why))
+                }
+                .Failed { fault } => {
+                    let item: str = app.ops.undo.Step.item(step)
+                    job.fail("restore", item, "", fault)
+                    job.out.remaining.push(step.clone())
+                }
+            },
+        }
+        ctx.did(1u64, 0u64)
+        job.report(ctx)
+    }
+    job.out.remaining.reverse()
+}
+
+priv fn unchanged(path: str, expect: app.ops.FileId) -> Result<(), Stop> needs { app.World } {
+    match identity_res(path) {
+        .Ok(id) => if id == expect {
+            .Ok(())
+        } else {
+            .Err(Stop.Skip { why: "it has changed since" })
+        },
+        .Err(e) => if is_not_found(e) {
+            .Err(Stop.Skip { why: "it’s no longer there" })
+        } else {
+            .Err(Stop.Failed { fault: e })
+        },
+    }
+}
+
+priv fn Job.move_back(
+    mut job: Job, ctx: app.Ctx, from: str, to: str, expect: app.ops.FileId
+) -> Result<app.ops.FileId, Stop> needs { app.World } {
+    match unchanged(from, expect) {
+        .Err(stop) => return .Err(stop),
+        .Ok => (),
+    }
+    let folder: str = app.parent(to)
+    if !app.ops.fs.exists(folder) {
+        return .Err(Stop.Skip { why: "the folder it was in is gone" })
+    }
+    let renamed: Result<(), app.Fault> = try {
+        rename_item(from, to)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match renamed {
+        .Ok => (),
+        .Err(e) => {
+            if is_exdev(e) {
+                let moved: Result<(), app.Fault> = try {
+                    app.ops.fs.move_item(from, to, ctx)?
+                    .Ok(())
+                } catch { e2 => .Err(e2) }
+                match moved {
+                    .Ok => (),
+                    .Err(e2) => return .Err(taken_stop(e2)),
+                }
+            } else {
+                return .Err(taken_stop(e))
+            }
+        }
+    }
+    match identity_res(to) {
+        .Ok(id) => {
+            job.remap(expect, id)
+            job.out.placed.push(to.clone())
+            .Ok(id)
+        }
+        .Err(e) => .Err(Stop.Failed { fault: e }),
+    }
+}
+
+priv fn Job.reverse(
+    mut job: Job, ctx: app.Ctx, move step: app.ops.Step
+) -> Result<(), Stop> needs { app.World } {
+    match step {
+        .Moved { from, to, id } => {
+            let moved_id: app.ops.FileId = match job.move_back(ctx, to, from, id) {
+                .Ok(new_id) => new_id,
+                .Err(stop) => return .Err(stop),
+            }
+            job.out.steps.push(app.ops.Step.Moved {
+                from: to,
+                to: from,
+                id: moved_id,
+            })
+            .Ok(())
+        }
+        .Trashed { from, in_trash, id } => {
+            let back_id: app.ops.FileId = match job.move_back(ctx, in_trash, from, id) {
+                .Ok(new_id) => new_id,
+                .Err(stop) => return .Err(stop),
+            }
+            job.out.steps.push(app.ops.Step.Untrashed {
+                in_trash,
+                to: from,
+                id: back_id,
+            })
+            .Ok(())
+        }
+        .Copied { to, id } => {
+            match unchanged(to, id) {
+                .Err(stop) => return .Err(stop),
+                .Ok => (),
+            }
+            match job.trash(ctx, to) {
+                .Ok(_) => .Ok(()),
+                .Err(e) => .Err(Stop.Failed { fault: e }),
+            }
+        }
+        .Untrashed { in_trash, to, id } => {
+            let _ = in_trash
+            match unchanged(to, id) {
+                .Err(stop) => return .Err(stop),
+                .Ok => (),
+            }
+            match job.trash(ctx, to) {
+                .Ok(_) => .Ok(()),
+                .Err(e) => .Err(Stop.Failed { fault: e }),
+            }
+        }
+        .Created { path, id } => {
+            match unchanged(path, id) {
+                .Err(stop) => return .Err(stop),
+                .Ok => (),
+            }
+            let removed: Result<(), app.Fault> = try {
+                app.ops.fs.remove_empty_dir(path)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            match removed {
+                .Ok => {
+                    job.out.steps.push(app.ops.Step.Removed { path, id })
+                    .Ok(())
+                }
+                .Err(e) => if is_not_empty(e) {
+                    .Err(Stop.Skip { why: "it’s no longer empty" })
+                } else {
+                    .Err(Stop.Failed { fault: e })
+                },
+            }
+        }
+        .Removed { path, id: was } => {
+            let made: Result<(), app.Fault> = try {
+                app.ops.fs.create_dir(path)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            match made {
+                .Err(e) => return .Err(taken_stop(e)),
+                .Ok => (),
+            }
+            let id: app.ops.FileId = match identity_res(path) {
+                .Ok(id) => id,
+                .Err(e) => return .Err(Stop.Failed { fault: e }),
+            }
+            job.remap(was, id)
+            job.out.placed.push(path.clone())
+            job.out.steps.push(app.ops.Step.Created { path, id })
+            .Ok(())
+        }
+    }
+}
+
+// --- ZIP archives ---
+
+priv struct TopItem {
+    priv path: str
+    priv name: str
+    priv is_dir: bool
+}
+
+priv struct ParsedName {
+    priv components: Vec<str>
+    priv is_dir: bool
+}
+
+priv struct ArchiveEntry {
+    priv at: u64
+    priv components: Vec<str>
+    priv is_dir: bool
+    priv size: u64
+    priv executable: bool
+    priv modified: Option<i64>
+}
+
+priv fn temp_name(prefix: str, n: u32) -> str needs { app.World } {
+    let pid: u32 = std.sys.Process.pid()
+    let nanos: u64 = std.sys.Clock.now() % 1_000_000_000u64
+    ".${prefix}-${pid}-${n}-${nanos}.tmp"
+}
+
+priv fn zip_time(st: std.sys.Stat) -> Option<i64> {
+    let secs: i64 = st.modified.ns / 1_000_000_000i64
+    // A ZIP holds dates as local time, from 1980 on and to two seconds.
+    if secs >= 315_532_800i64 && secs <= 4_354_819_198i64 {
+        .Some(secs)
+    } else {
+        .None
+    }
+}
+
+priv fn zip_candidate(base: str, n: u32) -> str {
+    if n == 1u32 {
+        "${base}.zip"
+    } else {
+        "${base} ${n}.zip"
+    }
+}
+
+priv fn is_whitespace_str(s: str) -> bool {
+    for c: u32 in s.chars() {
+        if !std.text.is_whitespace(std.text.Char(c)) { return false }
+    }
+    true
+}
+
+priv fn archive_leaf(name: str) -> str needs { app.World } fails { app.Fault } {
+    match leaf_problem(name) {
+        .Some(message) => fail invalid_fault(message),
+        .None => (),
+    }
+    if std.text.contains(name, "\\") {
+        fail invalid_fault("An item’s name contains “\\”, so it can’t go in a ZIP archive.")
+    }
+    name.clone()
+}
+
+priv fn plan_items(items: Vec<str>) -> Vec<TopItem> needs { app.World } fails { app.Fault } {
+    if items.len() == 0u64 {
+        fail invalid_fault("Nothing to compress.")
+    }
+    let plan: Vec<TopItem> = Vec.with_capacity<TopItem>(items.len())
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item: str = items[i].clone()
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(item)?
+        } catch { e => fail app.Fault.of(e) }
+        if st.kind is std.sys.FileKind.Symlink {
+            fail invalid_fault("Symbolic links can’t be compressed.")
+        }
+        let is_dir: bool = st.kind is std.sys.FileKind.Dir
+        let is_file: bool = st.kind is std.sys.FileKind.File
+        if !is_dir && !is_file {
+            fail invalid_fault("Only files and folders can be compressed.")
+        }
+        let leaf: str = app.leaf(item)
+        if leaf == "/" || leaf.len() == 0u64 {
+            fail invalid_fault("That item can’t be compressed.")
+        }
+        let name: str = archive_leaf(leaf)?
+        let key: str = app.ops.names.folded(name)
+        if !seen.insert(key) {
+            fail invalid_fault("Two items would both be called “${name}” in the archive.")
+        }
+        let parent: str = app.parent(item)
+        let real_parent: str = try {
+            std.sys.Fs.resolve(parent)?
+        } catch { e => fail app.Fault.of(e) }
+        plan.push(TopItem {
+            path: app.join(real_parent, leaf),
+            name,
+            is_dir,
+        })
+        i += 1u64
+    }
+    plan
+}
+
+priv fn archive_base(plan: Vec<TopItem>) -> str {
+    if plan.len() == 1u64 {
+        let one: TopItem = plan[0].clone()
+        let (stem, _ext) = app.ops.names.split_ext(one.name, one.is_dir)
+        let base: str = if stem.len() == 0u64 { one.name.clone() } else { stem }
+        if is_whitespace_str(base) { "Archive" } else { base }
+    } else {
+        "Archive"
+    }
+}
+
+priv fn create_staged_file(into: str) -> (str, std.os.Fd) needs { app.World } fails { app.Fault } {
+    let i: u32 = 0u32
+    while i < TEMP_TRIES {
+        let path: str = app.join(into, temp_name("rune-archive", i))
+        let opened: Result<std.os.Fd, app.Fault> = try {
+            .Ok(std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?)
+        } catch { e => .Err(app.Fault.of(e)) }
+        match opened {
+            .Ok(fd) => return (path, fd),
+            .Err(e) => {
+                if is_exists(e) {
+                    i += 1u32
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    fail app.Fault {
+        kind: .Exists,
+        message: "Couldn’t create a temporary file for the archive.",
+    }
+}
+
+priv fn add_file(
+    mut w: app.ops.zip.Writer, path: str, rel: str, ctx: app.Ctx
+) needs { app.World } fails { app.Fault } {
+    if ctx.cancelled() { fail app.Fault.cancelled() }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch { e => fail app.Fault.of(e) }
+    defer std.sys.close_quiet(move fd)
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch { e => fail app.Fault.of(e) }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail invalid_fault("Only a regular file can be opened here.")
+    }
+    let mode: u32 = if (st.mode.to_u32() & 0o100u32) != 0u32 { 0o755u32 } else { 0o644u32 }
+    w.start_file(rel, app.ops.zip.EntryOptions {
+        method: .Deflated,
+        mode,
+        modified: zip_time(st),
+    }, ctx)?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(CHUNK)
+    loop {
+        if ctx.cancelled() { fail app.Fault.cancelled() }
+        buf.clear()
+        let got: u64 = try {
+            std.sys.Fs.read_some(fd, mut buf)?
+        } catch { e => fail app.Fault.of(e) }
+        if got == 0u64 { break }
+        let data: [u8] = buf.view_of()
+        w.write(data, ctx)?
+    }
+    w.finish_file(ctx)?
+}
+
+priv fn write_archive(
+    move fd: std.os.Fd, plan: Vec<TopItem>, ctx: app.Ctx
+) -> Vec<str> needs { app.World } fails { app.Fault } {
+    defer std.sys.close_quiet(move fd)
+    let w: app.ops.zip.Writer = app.ops.zip.Writer.new(fd, ctx)?
+    let left_out: Vec<str> = Vec.new()
+    for i in 0..plan.len() {
+        if ctx.cancelled() { fail app.Fault.cancelled() }
+        let top: TopItem = plan[i].clone()
+        if top.is_dir {
+            let folders: Vec<(str, str)> = Vec.new()
+            folders.push((top.path.clone(), top.name.clone()))
+            let fi: u64 = 0u64
+            while fi < folders.len() {
+                let folder: str = folders[fi].0.clone()
+                let rel: str = folders[fi].1.clone()
+                fi += 1u64
+                if ctx.cancelled() { fail app.Fault.cancelled() }
+                let st: std.sys.Stat = try {
+                    std.sys.Fs.stat(folder)?
+                } catch { e => fail app.Fault.of(e) }
+                if !(st.kind is std.sys.FileKind.Dir) {
+                    fail invalid_fault("A folder changed while it was compressed.")
+                }
+                w.directory(rel, app.ops.zip.EntryOptions {
+                    method: .Stored,
+                    mode: 0o755u32,
+                    modified: zip_time(st),
+                }, ctx)?
+                let children: Vec<std.sys.DirEntry> = try {
+                    std.sys.Fs.list(folder)?
+                } catch { e => fail app.Fault.of(e) }
+                children.sort_by { a, b => a.name.cmp(b.name) }
+                for ci in 0..children.len() {
+                    if ctx.cancelled() { fail app.Fault.cancelled() }
+                    let child_name: str = children[ci].name.clone()
+                    let child: str = app.join(folder, child_name)
+                    let stored_name: str = archive_leaf(child_name)?
+                    let rel_child: str = "${rel}/${stored_name}"
+                    let cst: std.sys.Stat = try {
+                        std.sys.Fs.stat(child)?
+                    } catch { e => fail app.Fault.of(e) }
+                    if cst.kind is std.sys.FileKind.Dir {
+                        folders.push((child, rel_child))
+                    } else if cst.kind is std.sys.FileKind.File {
+                        add_file(mut w, child, rel_child, ctx)?
+                    } else {
+                        left_out.push(child)
+                    }
+                }
+            }
+        } else {
+            add_file(mut w, top.path, top.name, ctx)?
+        }
+    }
+    w.finish(ctx)?
+    left_out
+}
+
+priv fn rename_fresh_zip(
+    staged: str, into: str, base: str
+) -> str needs { app.World } fails { app.Fault } {
+    let n: u32 = 1u32
+    while n <= NAME_TRIES {
+        let dest: str = app.join(into, zip_candidate(base, n))
+        let renamed: Result<(), app.Fault> = try {
+            app.ops.fs.rename_new(staged, dest)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match renamed {
+            .Ok => return dest,
+            .Err(e) => {
+                if is_exists(e) {
+                    n += 1u32
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    fail app.Fault {
+        kind: .Exists,
+        message: "Couldn’t find a free name for the result.",
+    }
+}
+
+priv fn archive_compress(
+    items: Vec<str>, into: str, ctx: app.Ctx
+) -> (str, Vec<str>) needs { app.World } fails { app.Fault } {
+    if ctx.cancelled() { fail app.Fault.cancelled() }
+    let plan: Vec<TopItem> = plan_items(items)?
+    if !app.ops.fs.is_dir(into) {
+        fail invalid_fault("The place to save the archive isn’t a folder.")
+    }
+    for i in 0..plan.len() {
+        if plan[i].is_dir && app.ops.fs.contains(plan[i].path, into) {
+            fail invalid_fault("A folder can’t be compressed into itself.")
+        }
+    }
+    let base: str = archive_base(plan)
+    let staged_pair = create_staged_file(into)?
+    let staged: str = staged_pair.0
+    let fd: std.os.Fd = staged_pair.1
+    let result: Result<(str, Vec<str>), app.Fault> = try {
+        let left: Vec<str> = write_archive(move fd, plan, ctx)?
+        let path: str = rename_fresh_zip(staged, into, base)?
+        .Ok((path, left))
+    } catch { e => .Err(e) }
+    match result {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            let _ = try {
+                std.sys.Fs.remove(staged)?
+                0i32
+            } catch { std.sys.IoError { .. } => -1i32 }
+            fail e
+        }
+    }
+}
+
+priv fn parse_entry_name(name: str) -> ParsedName fails { app.Fault } {
+    let unsafe_name: bool = name.len() == 0u64
+        || name.len() > MAX_NAME_BYTES
+        || std.text.contains(name, "\u{0000}")
+        || std.text.contains(name, "\\")
+    if unsafe_name {
+        fail invalid_fault("This archive has an unsafe item name: “${name}”.")
+    }
+    let is_dir: bool = name.ends_with("/")
+    let body: str = if is_dir {
+        name[0u64..name.len() - 1u64].clone()
+    } else {
+        name.clone()
+    }
+    if body.len() == 0u64 {
+        fail invalid_fault("This archive has an unsafe item name: “${name}”.")
+    }
+    let components: Vec<str> = Vec.new()
+    for part in body.split("/") {
+        if part.len() == 0u64 || part == "." || part == ".."
+            || part.len() > MAX_COMPONENT_BYTES {
+            fail invalid_fault("This archive has an unsafe item name: “${name}”.")
+        }
+        components.push(part.clone())
+    }
+    if components.len() > MAX_DEPTH {
+        fail invalid_fault("This archive has an unsafe item name: “${name}”.")
+    }
+    ParsedName { components, is_dir }
+}
+
+priv fn join_parts(parts: Vec<str>, count: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 { out.push("/") }
+        out.push(parts[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn entry_is_sidecar(entry: ArchiveEntry) -> bool {
+    if entry.is_dir { return true }
+    let last_index: u64 = entry.components.len() - 1u64
+    entry.components[last_index].starts_with("._")
+}
+
+priv fn entry_key(components: Vec<str>) -> str {
+    let key: str = ""
+    let i: u64 = 0u64
+    while i < components.len() {
+        if i > 0u64 { key.push("/") }
+        key.push(app.ops.names.folded(components[i]))
+        i += 1u64
+    }
+    key
+}
+
+priv fn validate_entries(
+    r: app.ops.zip.Reader, archive_len: u64, into: str, ctx: app.Ctx
+) -> Vec<ArchiveEntry> needs { app.World } fails { app.Fault } {
+    let _ = into
+    let count: u64 = app.ops.zip.Reader.len(r)
+    let all: [app.ops.zip.Entry] = app.ops.zip.Reader.entries(r)
+    let entries: Vec<ArchiveEntry> = Vec.with_capacity<ArchiveEntry>(count)
+    let total_declared: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        if ctx.cancelled() { fail app.Fault.cancelled() }
+        let from_utf8: Option<str> = try {
+            .Some(std.bytes.to_str(all[i].raw_name.view_of())?)
+        } catch { std.Malformed { .. } => .None }
+        let name: str = match from_utf8 {
+            .Some(text) => text,
+            .None => all[i].name.clone(),
+        }
+        let parsed: ParsedName = parse_entry_name(name)?
+        let unix_mode: Option<u32> = all[i].unix_mode
+        let type_bits: Option<u32> = match unix_mode {
+            .Some(mode) => .Some(mode & S_IFMT),
+            .None => .None,
+        }
+        if all[i].is_symlink {
+            fail invalid_fault(
+                "This archive contains a symbolic link (“${name}”), which Rune won’t extract."
+            )
+        }
+        match type_bits {
+            .Some(kind) => if kind == S_IFLNK {
+                fail invalid_fault(
+                    "This archive contains a symbolic link (“${name}”), which Rune won’t extract."
+                )
+            },
+            .None => (),
+        }
+        if all[i].is_dir != parsed.is_dir {
+            fail invalid_fault("This archive item has a misleading type: “${name}”.")
+        }
+        match type_bits {
+            .None => (),
+            .Some(kind) => {
+                if kind == 0u32 {
+                    ()
+                } else if parsed.is_dir && kind == S_IFDIR {
+                    ()
+                } else if !parsed.is_dir && kind == S_IFREG {
+                    ()
+                } else if parsed.is_dir {
+                    fail invalid_fault(
+                        "This archive has a folder entry with the wrong type: “${name}”."
+                    )
+                } else {
+                    fail invalid_fault(
+                        "This archive contains a special file (“${name}”), which Rune won’t extract."
+                    )
+                }
+            }
+        }
+        let size: u64 = all[i].size
+        if parsed.is_dir && size != 0u64 {
+            fail invalid_fault("A folder entry in this archive holds data (“${name}”).")
+        }
+        if !parsed.is_dir {
+            total_declared = std.u64.saturating_add(total_declared, size)
+        }
+        let executable: bool = match unix_mode {
+            .Some(mode) => (mode & 0o100u32) != 0u32,
+            .None => false,
+        }
+        let modified: Option<i64> = all[i].modified
+        entries.push(ArchiveEntry {
+            at: i,
+            components: parsed.components,
+            is_dir: parsed.is_dir,
+            size,
+            executable,
+            modified,
+        })
+        i += 1u64
+    }
+    let expand_limit: u64 = std.num.max<u64>(
+        FREE_EXPANSION,
+        std.u64.saturating_mul(archive_len, MAX_EXPANSION),
+    )
+    if total_declared > expand_limit {
+        fail invalid_fault(
+            "This archive expands far beyond its compressed size, so Rune won’t extract it."
+        )
+    }
+    // Finder keeps what a ZIP has no place for in a second tree of `._` files, of no use here.
+    let any_second: bool = false
+    let all_second: bool = true
+    let second_all_sidecar: bool = true
+    for i in 0..entries.len() {
+        let is_second: bool = entries[i].components[0] == "__MACOSX"
+        if is_second {
+            any_second = true
+            if !entry_is_sidecar(entries[i]) { second_all_sidecar = false }
+        } else {
+            all_second = false
+        }
+    }
+    let kept: Vec<ArchiveEntry> = Vec.with_capacity<ArchiveEntry>(entries.len())
+    let drop_second: bool = any_second && !all_second && second_all_sidecar
+    for i in 0..entries.len() {
+        let is_second: bool = entries[i].components[0] == "__MACOSX"
+        if !(drop_second && is_second) {
+            kept.push(entries[i].clone())
+        }
+    }
+    let kinds: Map<str, bool> = Map.new<str, bool>()
+    for i in 0..kept.len() {
+        let key: str = entry_key(kept[i].components)
+        if kinds.contains(key) {
+            let name: str = join_parts(kept[i].components, kept[i].components.len())
+            fail invalid_fault("This archive has more than one item named “${name}”.")
+        }
+        kinds.insert(key, kept[i].is_dir)
+    }
+    for i in 0..kept.len() {
+        let prefix: str = ""
+        let count_parts: u64 = kept[i].components.len()
+        for c in 0..count_parts {
+            if c > 0u64 { prefix.push("/") }
+            prefix.push(app.ops.names.folded(kept[i].components[c]))
+            if c + 1u64 < count_parts && kinds.lookup(prefix) is .Some(false) {
+                let name: str = join_parts(kept[i].components, count_parts)
+                fail invalid_fault(
+                    "“${name}” is inside another item that is a file, not a folder."
+                )
+            }
+        }
+    }
+    kept
+}
+
+priv fn create_folder_prefix(
+    stage: str, components: Vec<str>, count: u64
+) -> () needs { app.World } fails { app.Fault } {
+    let path: str = stage.clone()
+    let display: str = join_parts(components, count)
+    let i: u64 = 0u64
+    while i < count {
+        path = app.join(path, components[i].clone())
+        let made: Result<(), app.Fault> = try {
+            app.ops.fs.create_dir(path)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match made {
+            .Ok => (),
+            .Err(e) => {
+                if is_exists(e) {
+                    let st: std.sys.Stat = try {
+                        std.sys.Fs.stat(path)?
+                    } catch { e2 => fail app.Fault.of(e2) }
+                    if !(st.kind is std.sys.FileKind.Dir) {
+                        fail invalid_fault("“${display}” clashes with a file in this archive.")
+                    }
+                } else {
+                    fail e
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn extract_one_file(
+    r: app.ops.zip.Reader,
+    entry: ArchiveEntry,
+    dest: str,
+    display: str,
+    ctx: app.Ctx
+) -> () needs { app.World } fails { app.Fault } {
+    let opened: Result<std.os.Fd, app.Fault> = try {
+        .Ok(std.sys.Fs.open(dest, std.sys.OpenHow.CreateNew)?)
+    } catch { e => .Err(app.Fault.of(e)) }
+    let out_fd: std.os.Fd = match opened {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            if is_exists(e) {
+                fail invalid_fault("“${display}” clashes with another item in this archive.")
+            }
+            fail e
+        }
+    }
+    defer std.sys.close_quiet(move out_fd)
+    r.copy_entry(entry.at, out_fd, ctx)?
+    if entry.executable {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat_fd(out_fd)?
+        } catch { e => fail app.Fault.of(e) }
+        let mode: u32 = st.mode.to_u32()
+        let new_mode: u32 = (mode | ((mode & 0o444u32) >> 2u32)) & 0o777u32
+        try {
+            std.sys.set_file_mode(out_fd, new_mode)?
+        } catch { e => fail app.Fault.of(e) }
+    }
+    match entry.modified {
+        .Some(secs) => {
+            let when = std.time.Timestamp { ns: secs * 1_000_000_000i64 }
+            try {
+                std.sys.Fs.set_times_fd(
+                    out_fd, std.sys.FileTime.Omit, std.sys.FileTime.At { value: when }
+                )?
+            } catch { e => fail app.Fault.of(e) }
+        }
+        .None => (),
+    }
+    ctx.did(1u64, 0u64)
+}
+
+priv fn extract_entries(
+    r: app.ops.zip.Reader, entries: Vec<ArchiveEntry>, stage: str, ctx: app.Ctx
+) needs { app.World } fails { app.Fault } {
+    for i in 0..entries.len() {
+        if ctx.cancelled() { fail app.Fault.cancelled() }
+        let entry: ArchiveEntry = entries[i].clone()
+        if entry.is_dir {
+            create_folder_prefix(stage, entry.components, entry.components.len())?
+            continue
+        }
+        if entry.components.len() > 1u64 {
+            create_folder_prefix(stage, entry.components, entry.components.len() - 1u64)?
+        }
+        let display: str = join_parts(entry.components, entry.components.len())
+        let dest: str = stage.clone()
+        for c in 0..entry.components.len() {
+            dest = app.join(dest, entry.components[c].clone())
+        }
+        extract_one_file(r, entry, dest, display, ctx)?
+    }
+}
+
+priv fn extract_into(
+    stage: str, item: str, into: str, ctx: app.Ctx
+) -> () needs { app.World } fails { app.Fault } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(item, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch { e => fail app.Fault.of(e) }
+    defer std.sys.close_quiet(move fd)
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch { e => fail app.Fault.of(e) }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail invalid_fault("Only a regular file can be opened here.")
+    }
+    let archive_len: u64 = st.len
+    let r: app.ops.zip.Reader = app.ops.zip.Reader.open(
+        fd, app.ops.zip.Options.default(), ctx
+    )?
+    let entries: Vec<ArchiveEntry> = validate_entries(r, archive_len, into, ctx)?
+    extract_entries(r, entries, stage, ctx)?
+}
+
+priv fn archive_folder_name(item: str) -> str {
+    let leaf: str = app.leaf(item)
+    let n: u64 = leaf.len()
+    let dot: u64 = std.text.rfind(leaf, ".") catch { std.NotFound { .. } => n }
+    let name: str = if dot < n && dot > 0u64 {
+        let ext: str = leaf[dot + 1u64..n].clone()
+        let stem: str = leaf[0u64..dot].clone()
+        if ext.len() > 0u64 && std.text.ascii_lower_str(ext) == "zip" {
+            stem
+        } else {
+            leaf.clone()
+        }
+    } else {
+        leaf.clone()
+    }
+    let bytes: [u8] = name
+    let only_dots_spaces: bool = true
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b != 32u8 && b != 46u8 {
+            only_dots_spaces = false
+            break
+        }
+        i += 1u64
+    }
+    if only_dots_spaces { "Archive" } else { name }
+}
+
+priv fn create_staging_dir(into: str) -> str needs { app.World } fails { app.Fault } {
+    let i: u32 = 0u32
+    while i < TEMP_TRIES {
+        let path: str = app.join(into, temp_name("rune-extract", i))
+        let made: Result<(), app.Fault> = try {
+            app.ops.fs.create_dir(path)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match made {
+            .Ok => return path,
+            .Err(e) => {
+                if is_exists(e) {
+                    i += 1u32
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    fail app.Fault {
+        kind: .Exists,
+        message: "Couldn’t create a temporary folder for extracting.",
+    }
+}
+
+priv fn rename_fresh_extract(
+    from: str, into: str, name: str, is_dir: bool
+) -> str needs { app.World } fails { app.Fault } {
+    let n: u32 = 1u32
+    while n <= NAME_TRIES {
+        let candidate: str = if n == 1u32 {
+            name.clone()
+        } else {
+            app.ops.names.keep_both_name(name, is_dir, n)
+        }
+        let dest: str = app.join(into, candidate)
+        let renamed: Result<(), app.Fault> = try {
+            app.ops.fs.rename_new(from, dest)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match renamed {
+            .Ok => return dest,
+            .Err(e) => {
+                if is_exists(e) {
+                    n += 1u32
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    fail app.Fault {
+        kind: .Exists,
+        message: "Couldn’t find a free name for the result.",
+    }
+}
+
+// --- macOS quarantine ---
+
+priv fn get_quarantine(path: str) -> Option<Vec<u8>> needs { app.World } fails { app.Fault } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let found: Option<Vec<u8>> = provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(path)?
+        } catch { std.Malformed { .. } => fail app.Fault.other("path contains a NUL byte") }
+        let cn: std.ffi.CStr = try {
+            std.ffi.CStr.from_str("com.apple.quarantine")?
+        } catch { std.Malformed { .. } => fail app.Fault.other("mark name contains a NUL byte") }
+        let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(1024u64)
+        let got: i64 = try {
+            app.ops.fs.FsNative.getxattr_m(
+                cp, cn, mut raw.slice_mut(0u64, 1024u64), 1024u64, 0u32, 0i32
+            )?
+        } catch { std.os.Errno { code } => {
+            if code == 93i32 || code == std.os.ENOTSUP { return .None }
+            fail app.Fault.errno(code)
+        } }
+        if got < 0i64 { return .None }
+        let n: u64 = got.to_u64()
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        out.push_bytes(raw.view_of()[0u64..n])
+        .Some(out)
+    }
+    found
+}
+
+priv fn set_quarantine(path: str, mark: Vec<u8>) needs { app.World } fails { app.Fault } {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(path)?
+        } catch { std.Malformed { .. } => fail app.Fault.other("path contains a NUL byte") }
+        let cn: std.ffi.CStr = try {
+            std.ffi.CStr.from_str("com.apple.quarantine")?
+        } catch { std.Malformed { .. } => fail app.Fault.other("mark name contains a NUL byte") }
+        let rc: i32 = try {
+            app.ops.fs.FsNative.setxattr_m(
+                cp, cn, mark.view_of(), mark.len(), 0u32, 0i32
+            )?
+        } catch { std.os.Errno { code } => fail app.Fault.errno(code) }
+        if rc != 0i32 { fail app.Fault.other("Couldn’t mark the extracted items.") }
+    }
+    if app.ops.fs.is_dir(path) {
+        let kids: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(path)?
+        } catch { e => fail app.Fault.of(e) }
+        for i in 0..kids.len() {
+            set_quarantine(app.join(path, kids[i].name), mark)?
+        }
+    }
+}
+
+priv fn archive_extract(
+    item: str, into: str, ctx: app.Ctx
+) -> str needs { app.World } fails { app.Fault } {
+    if ctx.cancelled() { fail app.Fault.cancelled() }
+    let meta: std.sys.Stat = try {
+        std.sys.Fs.stat(item)?
+    } catch { e => fail app.Fault.of(e) }
+    if !(meta.kind is std.sys.FileKind.File) {
+        fail invalid_fault("Only a ZIP file can be extracted.")
+    }
+    if !app.ops.fs.is_dir(into) {
+        fail invalid_fault("The place to extract into isn’t a folder.")
+    }
+    let staged: str = create_staging_dir(into)?
+    let result: Result<str, app.Fault> = try {
+        extract_into(staged, item, into, ctx)?
+        if std.os.target() is .MacOs {
+            match get_quarantine(item)? {
+                .Some(mark) => set_quarantine(staged, mark)?,
+                .None => (),
+            }
+        }
+        let made: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(staged)?
+        } catch { e => fail app.Fault.of(e) }
+        let from: str = ""
+        let name: str = ""
+        let is_dir: bool = true
+        if made.len() == 1u64 {
+            from = app.join(staged, made[0].name)
+            name = made[0].name.clone()
+            is_dir = made[0].kind is std.sys.FileKind.Dir
+        } else {
+            from = staged.clone()
+            name = archive_folder_name(item)
+            is_dir = true
+        }
+        .Ok(rename_fresh_extract(from, into, name, is_dir)?)
+    } catch { e => .Err(e) }
+    if app.ops.fs.exists(staged) {
+        let _ = try {
+            app.ops.fs.remove_all(staged)?
+            0i32
+        } catch { app.Fault { .. } => -1i32 }
+    }
+    match result {
+        .Ok(path) => path,
+        .Err(e) => fail e,
+    }
+}

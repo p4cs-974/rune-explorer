@@ -1,0 +1,2034 @@
+/// The filesystem boundary for file operations: every system call `job` makes goes through here.
+///
+/// Rules: nothing here follows symlinks (a symlink is copied, moved, trashed or deleted as the
+/// link itself); nothing here ever replaces an existing item (callers trash it first); every
+/// function is safe on any thread.
+namespace app.ops.fs
+
+/// Calls that exist on only one system, plus the small C shims the systems need.
+shareable extern service FsNative {
+    @target(os: "linux")
+    fn renameat2(
+        olddirfd: i32,
+        oldpath: std.ffi.CStr,
+        newdirfd: i32,
+        newpath: std.ffi.CStr,
+        flags: u32
+    ) -> i32 fails { std.os.Errno } = "renameat2";
+    fn rex_ficlone(dst_fd: i32, src_fd: i32) -> i32 = "rex_ficlone";
+    @target(os: "linux")
+    fn copy_file_range_l(
+        fd_in: i32,
+        mut off_in: i64,
+        fd_out: i32,
+        mut off_out: i64,
+        len: u64,
+        flags: u32
+    ) -> i64 fails { std.os.Errno } = "copy_file_range";
+    @target(os: "linux")
+    fn getxattr_l(
+        path: std.ffi.CStr,
+        name: std.ffi.CStr,
+        @ptr mut value: [u8],
+        size: u64
+    ) -> i64 fails { std.os.Errno } = "getxattr";
+    @target(os: "linux")
+    fn lgetxattr_l(
+        path: std.ffi.CStr,
+        name: std.ffi.CStr,
+        @ptr mut value: [u8],
+        size: u64
+    ) -> i64 fails { std.os.Errno } = "lgetxattr";
+    @target(os: "linux")
+    fn setxattr_l(
+        path: std.ffi.CStr,
+        name: std.ffi.CStr,
+        @ptr value: [u8],
+        size: u64,
+        flags: i32
+    ) -> i32 fails { std.os.Errno } = "setxattr";
+    @target(os: "linux")
+    fn lsetxattr_l(
+        path: std.ffi.CStr,
+        name: std.ffi.CStr,
+        @ptr value: [u8],
+        size: u64,
+        flags: i32
+    ) -> i32 fails { std.os.Errno } = "lsetxattr";
+    @target(os: "linux")
+    fn listxattr_l(path: std.ffi.CStr, @ptr mut list: [u8], size: u64) -> i64 fails { std.os.Errno } = "listxattr";
+    @target(os: "linux")
+    fn llistxattr_l(path: std.ffi.CStr, @ptr mut list: [u8], size: u64) -> i64 fails { std.os.Errno } = "llistxattr";
+    @target(os: "macos")
+    fn clonefile(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
+    @target(os: "macos")
+    fn renamex_np(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
+    @target(os: "macos")
+    fn getxattr_m(
+        path: std.ffi.CStr,
+        name: std.ffi.CStr,
+        @ptr mut value: [u8],
+        size: u64,
+        position: u32,
+        options: i32
+    ) -> i64 fails { std.os.Errno } = "getxattr";
+    @target(os: "macos")
+    fn setxattr_m(
+        path: std.ffi.CStr,
+        name: std.ffi.CStr,
+        @ptr value: [u8],
+        size: u64,
+        position: u32,
+        options: i32
+    ) -> i32 fails { std.os.Errno } = "setxattr";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    @target(os: "macos")
+    fn rex_getxattr_size(path: std.ffi.CStr, name: std.ffi.CStr, nofollow: i32) -> i64 = "rex_getxattr_size";
+    @target(os: "macos")
+    fn rex_copy_metadata(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "rex_copy_metadata";
+    @target(os: "macos")
+    fn rex_trash(path: std.ffi.CStr, mut out: [u8]) -> i32 = "rex_trash";
+}
+
+const COPY_CHUNK: u64 = 65_536;
+const RENAME_NOREPLACE: u32 = 1;
+const RENAME_EXCL: u32 = 4;
+const CLONE_NOFOLLOW: u32 = 1;
+
+/// `lstat` of `path` as a `FileId`. A folder's size and modification time are reported as 0.
+pub fn identity(path: str) -> app.ops.FileId needs { app.World } fails { app.Fault } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    if st.kind is std.sys.FileKind.Dir {
+        app.ops.FileId { dev: st.dev, ino: st.inode, size: 0u64, mtime_ns: 0i64 }
+    } else {
+        app.ops.FileId { dev: st.dev, ino: st.inode, size: st.len, mtime_ns: st.modified.ns }
+    }
+}
+
+/// Whether anything (a symlink included, even a dangling one) is at `path`.
+pub fn exists(path: str) -> bool needs { app.World } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether `path` is a real folder (a symlink to a folder is not one).
+pub fn is_dir(path: str) -> bool needs { app.World } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is std.sys.FileKind.Dir
+}
+
+priv fn follow_id(path: str) -> Option<(u64, u64)> needs { app.World } {
+    let op: std.path.OsPath = std.path.OsPath.from_str(path)
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(op)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some((st.dev, st.inode))
+}
+
+/// Whether `a` and the folder `into` are on the same volume.
+pub fn same_volume(a: str, into: str) -> bool needs { app.World } {
+    let sa: std.sys.Stat = try { std.sys.Fs.stat(a)? } catch { std.sys.IoError { .. } => return false }
+    let sb: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(into))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    sa.dev == sb.dev
+}
+
+priv fn chmod_code(path: str, mode: u32) -> i32 needs { std.os.Libc, FsNative } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(path)?
+        } catch {
+            std.Malformed { .. } => return std.os.EINVAL,
+        }
+        try { FsNative.chmod(cp, mode)?; 0i32 } catch { std.os.Errno { code } => code }
+    }
+}
+
+priv fn rename_atomic_linux(from: str, to: str) -> i32 needs { std.os.Libc, FsNative } {
+    if std.os.target() is .MacOs {
+        return std.os.ENOSYS
+    } else {
+        provide { std.mem.Arena } {
+            let cf: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(from)?
+            } catch {
+                std.Malformed { .. } => return std.os.EINVAL,
+            }
+            let ct: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(to)?
+            } catch {
+                std.Malformed { .. } => return std.os.EINVAL,
+            }
+            try {
+                FsNative.renameat2(std.os.AT_FDCWD, cf, std.os.AT_FDCWD, ct, RENAME_NOREPLACE)?
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            }
+        }
+    }
+}
+
+priv fn link_code(from: str, to: str) -> i32 needs { std.os.Libc } {
+    try { std.os.link(from, to)?; 0i32 } catch { std.os.Errno { code } => code }
+}
+
+priv fn unlink_code(path: str) -> i32 needs { std.os.Libc } {
+    try { std.os.unlink(path)?; 0i32 } catch { std.os.Errno { code } => code }
+}
+
+/// A filesystem that refuses `RENAME_NOREPLACE` (EINVAL/ENOTSUP/ENOSYS) still gets a rename that
+/// never replaces an existing item: link then unlink for a non-folder, or check absent then rename.
+priv fn rename_atomic_fallback(from: str, to: str) -> () needs { app.World } fails { app.Fault } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(from)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        let code: i32 = link_code(from, to)
+        if code == 0i32 {
+            let removed: i32 = unlink_code(from)
+            if removed != 0i32 {
+                let _ = unlink_code(to)
+                fail app.Fault.errno(removed)
+            }
+            return
+        }
+        if code == std.os.EEXIST { fail app.Fault.errno(code) }
+        if code != std.os.EPERM && code != std.os.ENOTSUP && code != std.os.ENOSYS
+            && code != std.os.EXDEV && code != std.os.EINVAL {
+            fail app.Fault.errno(code)
+        }
+    }
+    if exists(to) { fail app.Fault { kind: .Exists, message: "destination already exists" } }
+    try {
+        std.os.rename(from, to)?
+    } catch {
+        std.os.Errno { code } => fail app.Fault.errno(code),
+    }
+}
+
+priv fn rename_atomic_linux_fault(from: str, to: str) -> () needs { app.World } fails { app.Fault } {
+    let code: i32 = rename_atomic_linux(from, to)
+    if code == 0i32 { return }
+    if code == std.os.EXDEV || code == std.os.EEXIST || code == std.os.ENOTDIR || code == std.os.EISDIR
+        || code == std.os.ENOTEMPTY || code == std.os.ENOENT || code == std.os.EACCES || code == std.os.EPERM {
+        fail app.Fault.errno(code)
+    }
+    if code == std.os.EINVAL || code == std.os.ENOTSUP || code == std.os.ENOSYS {
+        rename_atomic_fallback(from, to)?
+        return
+    }
+    fail app.Fault.errno(code)
+}
+
+priv fn rename_atomic_mac(from: str, to: str) -> () needs { std.os.Libc, FsNative } fails { app.Fault } {
+    if std.os.target() is .MacOs {
+        let code: i32 = provide { std.mem.Arena } {
+            let cf: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(from)?
+            } catch {
+                std.Malformed { .. } => fail app.Fault.other("path contains a NUL byte"),
+            }
+            let ct: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(to)?
+            } catch {
+                std.Malformed { .. } => fail app.Fault.other("path contains a NUL byte"),
+            }
+            try { FsNative.renamex_np(cf, ct, RENAME_EXCL)?; 0i32 } catch { std.os.Errno { code } => code }
+        }
+        if code != 0i32 { fail app.Fault.errno(code) }
+    } else {
+        fail app.Fault.errno(std.os.ENOSYS)
+    }
+}
+
+/// Removes the `.trashinfo` of an item that left the FreeDesktop Trash.
+priv fn remove_trash_info(from: str) needs { app.World } {
+    let parent: str = app.parent(from)
+    if app.leaf(parent) != "files" { return }
+    let root: str = app.parent(parent)
+    let root_name: str = app.leaf(root)
+    if root_name != "Trash" && !root_name.starts_with(".Trash") { return }
+    let name: str = app.leaf(from)
+    let info: str = std.path.join(std.path.join(root, "info"), "${name}.trashinfo")
+    let _ = try { std.sys.Fs.remove(info)?; 0i32 } catch { std.sys.IoError { .. } => -1i32 }
+}
+
+/// Renames `from` to `to` without ever replacing anything. Fails `Exists` if `to` exists, and
+/// with `EXDEV` across volumes, which callers answer with copy then delete.
+pub fn rename_new(from: str, to: str) -> () needs { app.World } fails { app.Fault } {
+    if std.os.target() is .MacOs {
+        rename_atomic_mac(from, to)?
+    } else {
+        rename_atomic_linux_fault(from, to)?
+    }
+    remove_trash_info(from)
+}
+
+/// Creates the folder `path` (not its parents); `Exists` if anything is there.
+pub fn create_dir(path: str) -> () needs { app.World } fails { app.Fault } {
+    try {
+        std.sys.Fs.create_dir(path)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+}
+
+/// Removes the folder `path` only if it is empty (`rmdir`).
+pub fn remove_empty_dir(path: str) -> () needs { app.World } fails { app.Fault } {
+    try {
+        std.os.rmdir(path)?
+    } catch {
+        std.os.Errno { code } => fail app.Fault.errno(code),
+    }
+}
+
+/// Deletes `path` outright: a file or symlink is unlinked, a folder removed with everything in it
+/// (never following symlinks inside). Not undoable.
+pub fn remove_all(path: str) -> () needs { app.World } fails { app.Fault } {
+    let _ = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+}
+
+/// Whether `a` and `b` name one folder, whatever symlinks their paths go through.
+pub fn same_folder(a: str, b: str) -> bool needs { app.World } {
+    if a == b { return true }
+    match (follow_id(a), follow_id(b)) {
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Whether folder `outer` is `path` itself or holds it, at any depth.
+pub fn contains(outer: str, path: str) -> bool needs { app.World } {
+    if !is_dir(outer) { return false }
+    let op: std.path.OsPath = std.path.OsPath.from_str(path)
+    let _ = try { std.sys.Fs.stat_follow_os(op)? } catch { std.sys.IoError { .. } => return false }
+    let real: str = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let folder: str = real.clone()
+    while folder != "/" {
+        if same_folder(folder, outer) { return true }
+        let up: str = app.parent(folder)
+        if up == folder { return false }
+        folder = up
+    }
+    same_folder(folder, outer)
+}
+
+/// What is directly inside folder `path`, in no particular order.
+pub fn children(path: str) -> Vec<str> needs { app.World } fails { app.Fault } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    let out: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        out.push(std.path.join(path, entry.name))
+    }
+    out
+}
+
+// --- Extended attributes ---
+
+priv fn xattr_get_size(path: str, name: str, nofollow: bool) -> i64 needs { app.World } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return -1i64 }
+        let cn: std.ffi.CStr = try { std.ffi.CStr.from_str(name)? } catch { std.Malformed { .. } => return -1i64 }
+        let scratch: [u8; 1] = [0u8; 1]
+        if std.os.target() is .MacOs {
+            let options: i32 = if nofollow { 1i32 } else { 0i32 }
+            FsNative.rex_getxattr_size(cp, cn, options)
+        } else {
+            try {
+                if nofollow {
+                    FsNative.lgetxattr_l(cp, cn, mut scratch, 0u64)?
+                } else {
+                    FsNative.getxattr_l(cp, cn, mut scratch, 0u64)?
+                }
+            } catch {
+                std.os.Errno { .. } => -1i64,
+            }
+        }
+    }
+}
+
+/// The value of extended attribute `name` at `path`, or `None` when absent or unreadable.
+priv fn xattr_get(path: str, name: str, nofollow: bool) -> Option<Vec<u8>> needs { app.World } {
+    let size: i64 = xattr_get_size(path, name, nofollow)
+    if size < 0i64 { return .None }
+    if size == 0i64 { return .Some(Vec.new()) }
+    let want: u64 = size.to_u64()
+    let buf: Vec<u8> = Vec.filled(want, 0u8)
+    let got: i64 = provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return .None }
+        let cn: std.ffi.CStr = try { std.ffi.CStr.from_str(name)? } catch { std.Malformed { .. } => return .None }
+        if std.os.target() is .MacOs {
+            let options: i32 = if nofollow { 1i32 } else { 0i32 }
+            try {
+                FsNative.getxattr_m(cp, cn, mut buf.slice_mut(0u64, want), want, 0u32, options)?
+            } catch {
+                std.os.Errno { .. } => -1i64,
+            }
+        } else {
+            try {
+                if nofollow {
+                    FsNative.lgetxattr_l(cp, cn, mut buf.slice_mut(0u64, want), want)?
+                } else {
+                    FsNative.getxattr_l(cp, cn, mut buf.slice_mut(0u64, want), want)?
+                }
+            } catch {
+                std.os.Errno { .. } => -1i64,
+            }
+        }
+    }
+    if got < 0i64 { return .None }
+    buf.truncate(got.to_u64())
+    .Some(buf)
+}
+
+/// Sets extended attribute `name` on `path`; returns 0 or the errno.
+priv fn xattr_set_code(path: str, name: str, value: [u8], nofollow: bool) -> i32 needs { app.World } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(path)?
+        } catch {
+            std.Malformed { .. } => return std.os.EINVAL,
+        }
+        let cn: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(name)?
+        } catch {
+            std.Malformed { .. } => return std.os.EINVAL,
+        }
+        if std.os.target() is .MacOs {
+            let options: i32 = if nofollow { 1i32 } else { 0i32 }
+            try {
+                FsNative.setxattr_m(cp, cn, value, value.len, 0u32, options)?
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            }
+        } else {
+            try {
+                if nofollow {
+                    FsNative.lsetxattr_l(cp, cn, value, value.len, 0i32)?
+                } else {
+                    FsNative.setxattr_l(cp, cn, value, value.len, 0i32)?
+                }
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            }
+        }
+    }
+}
+
+priv fn xattr_list_bytes_linux(path: str, nofollow: bool) -> Vec<u8> needs { app.World } {
+    if std.os.target() is .MacOs {
+        return Vec.new()
+    }
+    let size: i64 = provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return Vec.new() }
+        let scratch: [u8; 1] = [0u8; 1]
+        if std.os.target() is .MacOs {
+            0i64
+        } else {
+            try {
+                if nofollow {
+                    FsNative.llistxattr_l(cp, mut scratch, 0u64)?
+                } else {
+                    FsNative.listxattr_l(cp, mut scratch, 0u64)?
+                }
+            } catch {
+                std.os.Errno { .. } => 0i64,
+            }
+        }
+    }
+    if size <= 0i64 { return Vec.new() }
+    let want: u64 = size.to_u64()
+    let buf: Vec<u8> = Vec.filled(want, 0u8)
+    let got: i64 = provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return Vec.new() }
+        if std.os.target() is .MacOs {
+            -1i64
+        } else {
+            try {
+                if nofollow {
+                    FsNative.llistxattr_l(cp, mut buf.slice_mut(0u64, want), want)?
+                } else {
+                    FsNative.listxattr_l(cp, mut buf.slice_mut(0u64, want), want)?
+                }
+            } catch {
+                std.os.Errno { .. } => -1i64,
+            }
+        }
+    }
+    if got <= 0i64 { return Vec.new() }
+    buf.truncate(got.to_u64())
+    buf
+}
+priv fn xattr_names_linux(path: str, nofollow: bool) -> Vec<str> needs { app.World } {
+    let bytes: Vec<u8> = xattr_list_bytes_linux(path, nofollow)
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let end: u64 = bytes.len()
+    for i: u64 in 0..end {
+        if bytes[i] == 0u8 {
+            if i > start {
+                let name: str = try {
+                    std.bytes.to_str(bytes.view_of()[start..i])?
+                } catch {
+                    std.Malformed { .. } => continue,
+                }
+                if name.len > 0 { out.push(name) }
+            }
+            start = i + 1
+        }
+    }
+    out
+}
+
+priv fn xattr_skip_set_errno(code: i32) -> bool {
+    code == std.os.ENOTSUP || code == std.os.ENOSYS || code == std.os.EPERM
+        || code == std.os.EACCES || code == std.os.EINVAL
+}
+
+priv fn copy_xattrs_linux(from: str, to: str, nofollow: bool) -> () needs { app.World } fails { app.Fault } {
+    let names: Vec<str> = xattr_names_linux(from, nofollow)
+    for name in names {
+        let value: Option<Vec<u8>> = xattr_get(from, name, nofollow)
+        match value {
+            .Some(v) => {
+                let code: i32 = xattr_set_code(to, name, v.view_of(), nofollow)
+                if code != 0i32 && !xattr_skip_set_errno(code) { fail app.Fault.errno(code) }
+            },
+            .None => (),
+        }
+    }
+}
+
+// --- Measuring and copying ---
+
+/// Item and byte counts of everything under `path` (itself included), by an `lstat` walk that
+/// doesn't follow symlinks; stops early (with the counts so far) once `ctx` is cancelled.
+pub fn measure(path: str, ctx: app.Ctx) -> (u64, u64) needs { app.World } {
+    let counts: (u64, u64) = (0u64, 0u64)
+    measure_into(path, ctx, mut counts, true)
+    counts
+}
+
+priv fn measure_into(path: str, ctx: app.Ctx, mut counts: (u64, u64), honour_cancel: bool) -> () needs { app.World } {
+    if honour_cancel && ctx.cancelled() { return }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    counts.0 += 1u64
+    if st.kind is std.sys.FileKind.Dir {
+        let entries: Option<Vec<std.sys.DirEntry>> = try {
+            Option.Some(std.sys.Fs.list(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match entries {
+            .Some(list) => {
+                for entry in list {
+                    if honour_cancel && ctx.cancelled() { return }
+                    measure_into(std.path.join(path, entry.name), ctx, mut counts, honour_cancel)
+                }
+            },
+            .None => (),
+        }
+    } else {
+        counts.1 += st.len
+    }
+}
+
+priv fn should_cancel(ctx: app.Ctx, cancel_at: u64) -> bool {
+    if ctx.cancelled() { return true }
+    if cancel_at == 0u64 { return false }
+    let done: u64 = Shared.with<app.Gauges, u64>(ctx.gauges) { g => g.items_done.load(.Relaxed) }
+    done >= cancel_at
+}
+
+priv fn check_absent(to: str) -> () needs { app.World } fails { app.Fault } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(to)?
+    } catch {
+        e => {
+            if e.kind is std.sys.IoKind.NotFound { return }
+            fail app.Fault.of(e)
+        },
+    }
+    let _ = st
+    fail app.Fault { kind: .Exists, message: "destination already exists" }
+}
+
+priv fn destination_parent(to: str) -> str {
+    app.parent(to)
+}
+
+priv fn mac_clone_fallback(code: i32) -> bool {
+    code == std.os.ENOTSUP || code == std.os.EXDEV || code == std.os.EINVAL
+}
+
+priv fn linux_clone_fallback(code: i32) -> bool {
+    std.os.clone_unsupported(code) || code == std.os.ENOTTY
+}
+
+priv fn mac_clone_entry(from: str, to: str) -> () needs { std.os.Libc, FsNative } fails { app.Fault } {
+    if std.os.target() is .MacOs {
+        let code: i32 = provide { std.mem.Arena } {
+            let cf: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(from)?
+            } catch {
+                std.Malformed { .. } => fail app.Fault.other("path contains a NUL byte"),
+            }
+            let ct: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(to)?
+            } catch {
+                std.Malformed { .. } => fail app.Fault.other("path contains a NUL byte"),
+            }
+            try { FsNative.clonefile(cf, ct, CLONE_NOFOLLOW)?; 0i32 } catch { std.os.Errno { code } => code }
+        }
+        if code != 0i32 { fail app.Fault.errno(code) }
+    } else {
+        fail app.Fault.errno(std.os.ENOSYS)
+    }
+}
+
+/// Copies `from` (a file, symlink or whole folder tree) to the new path `to`, which must not
+/// exist. Keeps metadata, extended attributes and ACLs. On one APFS volume it clones; otherwise
+/// it copies data with progress. A failed or cancelled copy removes what it created at `to`.
+pub fn copy_item(from: str, to: str, ctx: app.Ctx) -> () needs { app.World } fails { app.Fault } {
+    check_absent(to)?
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(from)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    if ctx.cancelled() { fail app.Fault.cancelled() }
+    if std.os.target() is .MacOs {
+        if same_volume(from, destination_parent(to)) {
+            let cloned: Result<(), app.Fault> = try {
+                mac_clone_entry(from, to)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            match cloned {
+                .Ok => {
+                    let counts: (u64, u64) = (0u64, 0u64)
+                    measure_into(from, ctx, mut counts, false)
+                    ctx.did(counts.0, counts.1)
+                    return
+                },
+                .Err(e) => {
+                    let fallback: bool = match e.kind {
+                        .Invalid => true,
+                        .Other { code } => mac_clone_fallback(code),
+                        _ => false,
+                    }
+                    if !fallback { fail e }
+                },
+            }
+        }
+    }
+    copy_by_entry_known(from, to, st, ctx, 0u64)?
+}
+
+priv fn copy_by_entry(from: str, to: str, ctx: app.Ctx) -> () needs { app.World } fails { app.Fault } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(from)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    copy_by_entry_known(from, to, st, ctx, 0u64)?
+}
+
+priv fn copy_by_entry_known(
+    from: str,
+    to: str,
+    st: std.sys.Stat,
+    ctx: app.Ctx,
+    cancel_at: u64
+) -> () needs { app.World } fails { app.Fault } {
+    let result: Result<(), app.Fault> = try {
+        copy_entry_at(from, to, st, ctx, cancel_at)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match result {
+        .Ok => (),
+        .Err(e) => {
+            if !(e.kind is .Exists) {
+                let _ = try { remove_all(to)?; 0i32 } catch { app.Fault { .. } => -1i32 }
+            }
+            fail e
+        },
+    }
+}
+
+priv fn copy_by_entry_at(
+    from: str,
+    to: str,
+    ctx: app.Ctx,
+    cancel_at: u64
+) -> () needs { app.World } fails { app.Fault } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(from)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    copy_by_entry_known(from, to, st, ctx, cancel_at)?
+}
+
+priv fn copy_entry_at(
+    from: str,
+    to: str,
+    st: std.sys.Stat,
+    ctx: app.Ctx,
+    cancel_at: u64
+) -> () needs { app.World } fails { app.Fault } {
+    if should_cancel(ctx, cancel_at) { fail app.Fault.cancelled() }
+    if st.kind is std.sys.FileKind.Symlink {
+        let target: str = try {
+            std.sys.Fs.read_link(from)?
+        } catch {
+            e => fail app.Fault.of(e),
+        }
+        try {
+            std.sys.Fs.symlink(target, to)?
+        } catch {
+            e => fail app.Fault.of(e),
+        }
+        if !(std.os.target() is .MacOs) {
+            let src_st: std.sys.CStat = try {
+                std.os.lstat(from)?
+            } catch {
+                std.os.Errno { code } => fail app.Fault.errno(code),
+            }
+            copy_meta_linux_st(from, to, true, src_st)?
+        }
+        ctx.did(1u64, st.len)
+    } else if st.kind is std.sys.FileKind.Dir {
+        try {
+            std.sys.Fs.create_dir(to)?
+        } catch {
+            e => fail app.Fault.of(e),
+        }
+        ctx.did(1u64, 0u64)
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(from)?
+        } catch {
+            e => fail app.Fault.of(e),
+        }
+        for entry in entries {
+            if should_cancel(ctx, cancel_at) { fail app.Fault.cancelled() }
+            let child_from: str = std.path.join(from, entry.name)
+            let child_to: str = std.path.join(to, entry.name)
+            let child_st: std.sys.Stat = try {
+                std.sys.Fs.stat(child_from)?
+            } catch {
+                e => fail app.Fault.of(e),
+            }
+            let child_ok: Result<(), app.Fault> = try {
+                copy_entry_at(child_from, child_to, child_st, ctx, cancel_at)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            match child_ok {
+                .Ok => (),
+                .Err(e) => {
+                    if e.kind is .Exists {
+                        fail app.Fault.other("Two items would both be called “${app.leaf(child_to)}” there.")
+                    }
+                    fail e
+                },
+            }
+        }
+        if should_cancel(ctx, cancel_at) { fail app.Fault.cancelled() }
+        if std.os.target() is .MacOs {
+            copy_dir_metadata_mac(from, to)?
+        } else {
+            copy_meta_linux(from, to, false)?
+        }
+    } else if st.kind is std.sys.FileKind.File {
+        if std.os.target() is .MacOs {
+            copy_file_mac(from, to, st, ctx, cancel_at)?
+        } else {
+            copy_file_linux(from, to, st, ctx, cancel_at)?
+        }
+    } else {
+        fail app.Fault.other("Pipes, sockets and devices can’t be copied there.")
+    }
+}
+
+priv fn copy_dir_metadata_mac(from: str, to: str) -> () needs { app.World } fails { app.Fault } {
+    let code: i32 = if std.os.target() is .MacOs {
+        provide { std.mem.Arena } {
+            let cf: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(from)?
+            } catch {
+                std.Malformed { .. } => fail app.Fault.other("path contains a NUL byte"),
+            }
+            let ct: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(to)?
+            } catch {
+                std.Malformed { .. } => fail app.Fault.other("path contains a NUL byte"),
+            }
+            FsNative.rex_copy_metadata(cf, ct)
+        }
+    } else {
+        38i32
+    }
+    if code != 0i32 { fail app.Fault.errno(code) }
+}
+
+priv fn copy_meta_linux(from: str, to: str, nofollow: bool) -> () needs { app.World } fails { app.Fault } {
+    let st: std.sys.CStat = try {
+        std.os.lstat(from)?
+    } catch {
+        std.os.Errno { code } => fail app.Fault.errno(code),
+    }
+    copy_meta_linux_st(from, to, nofollow, st)?
+}
+
+priv fn copy_meta_linux_st(
+    from: str,
+    to: str,
+    nofollow: bool,
+    st: std.sys.CStat
+) -> () needs { app.World } fails { app.Fault } {
+    copy_xattrs_linux(from, to, nofollow)?
+    if !nofollow {
+        let mode: u32 = (std.sys.stat_mode(st).to_u32() & 4095u32)
+        let code: i32 = chmod_code(to, mode)
+        if code != 0i32 { fail app.Fault.errno(code) }
+    }
+    let at: std.os.Timespec = std.sys.stat_atime(st)
+    let mt: std.os.Timespec = std.sys.stat_mtime(st)
+    let flags: i32 = if nofollow { std.os.AT_SYMLINK_NOFOLLOW } else { 0i32 }
+    try {
+        std.os.utimens(to, std.os.FileTimes { access: at, modified: mt }, flags)?
+    } catch {
+        std.os.Errno { code } => fail app.Fault.errno(code),
+    }
+}
+
+priv fn copy_range_linux(
+    src: std.os.Fd,
+    dst: std.os.Fd,
+    mut at: u64,
+    ctx: app.Ctx,
+    cancel_at: u64,
+) -> bool needs { app.World } fails { app.Fault } {
+    if std.os.target() is .MacOs {
+        return false
+    } else {
+        let off_in: i64 = at.to_i64()
+        let off_out: i64 = at.to_i64()
+        while true {
+            if should_cancel(ctx, cancel_at) { fail app.Fault.cancelled() }
+            let step: Result<i64, i32> = try {
+                let n: i64 = FsNative.copy_file_range_l(
+                    src.borrow().raw_fd(), mut off_in,
+                    dst.borrow().raw_fd(), mut off_out,
+                    262_144u64, 0u32,
+                )?
+                .Ok(n)
+            } catch {
+                std.os.Errno { code } => .Err(code),
+            }
+            match step {
+                .Ok(n) => {
+                    if n == 0i64 {
+                        at = off_in.to_u64()
+                        return true
+                    }
+                    let moved: u64 = n.to_u64()
+                    at = off_in.to_u64()
+                    ctx.did(0u64, moved)
+                    if should_cancel(ctx, cancel_at) { fail app.Fault.cancelled() }
+                },
+                .Err(code) => {
+                    if code == std.os.EINTR { continue }
+                    if std.os.copy_range_unsupported(code) {
+                        at = off_in.to_u64()
+                        return false
+                    }
+                    fail app.Fault.errno(code)
+                },
+            }
+        }
+        return true
+    }
+}
+
+priv fn copy_file_linux(
+    from: str,
+    to: str,
+    st: std.sys.Stat,
+    ctx: app.Ctx,
+    cancel_at: u64,
+) -> () needs { app.World } fails { app.Fault } {
+    let src_st: std.sys.CStat = try {
+        std.os.lstat(from)?
+    } catch {
+        std.os.Errno { code } => fail app.Fault.errno(code),
+    }
+    let src: std.os.Fd = try {
+        std.sys.Fs.open(from, std.sys.OpenHow.Read)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    defer std.sys.Fs.close_quiet(move src)
+    let dst: std.os.Fd = try {
+        std.sys.Fs.open(to, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    defer std.sys.Fs.close_quiet(move dst)
+
+    let cloned: bool = if std.os.target() is .MacOs {
+        false
+    } else {
+        let rc: i32 = FsNative.rex_ficlone(dst.borrow().raw_fd(), src.borrow().raw_fd())
+        if rc == 0i32 {
+            true
+        } else if linux_clone_fallback(rc) {
+            false
+        } else {
+            fail app.Fault.errno(rc)
+        }
+    }
+    if cloned {
+        if should_cancel(ctx, cancel_at) { fail app.Fault.cancelled() }
+        copy_meta_linux_st(from, to, false, src_st)?
+        ctx.did(1u64, st.len)
+        return
+    }
+
+    let at: u64 = 0u64
+    let done: bool = copy_range_linux(src, dst, mut at, ctx, cancel_at)?
+    if !done {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+        while true {
+            if should_cancel(ctx, cancel_at) { fail app.Fault.cancelled() }
+            buf.clear()
+            let n: u64 = try {
+                std.sys.Fs.read_at(src, at, COPY_CHUNK, mut buf)?
+            } catch {
+                e => fail app.Fault.of(e),
+            }
+            if n == 0u64 { break }
+            try {
+                std.sys.Fs.write_at(dst, at, buf.view_of()[0u64..n])?
+            } catch {
+                e => fail app.Fault.of(e),
+            }
+            at += n
+            ctx.did(0u64, n)
+            if should_cancel(ctx, cancel_at) { fail app.Fault.cancelled() }
+        }
+    }
+    copy_meta_linux_st(from, to, false, src_st)?
+    ctx.did(1u64, 0u64)
+}
+
+priv fn copy_file_mac(
+    from: str,
+    to: str,
+    st: std.sys.Stat,
+    ctx: app.Ctx,
+    cancel_at: u64,
+) needs { app.World } fails { app.Fault } {
+    let src: std.os.Fd = try {
+        std.sys.Fs.open(from, std.sys.OpenHow.Read)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    defer std.sys.Fs.close_quiet(move src)
+    let dst: std.os.Fd = try {
+        std.sys.Fs.open(to, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    defer std.sys.Fs.close_quiet(move dst)
+    let at: u64 = 0u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    while true {
+        if should_cancel(ctx, cancel_at) { fail app.Fault.cancelled() }
+        buf.clear()
+        let n: u64 = try {
+            std.sys.Fs.read_at(src, at, COPY_CHUNK, mut buf)?
+        } catch {
+            e => fail app.Fault.of(e),
+        }
+        if n == 0u64 { break }
+        try {
+            std.sys.Fs.write_at(dst, at, buf.view_of()[0u64..n])?
+        } catch {
+            e => fail app.Fault.of(e),
+        }
+        at += n
+        ctx.did(0u64, n)
+        if should_cancel(ctx, cancel_at) { fail app.Fault.cancelled() }
+    }
+    let code: i32 = if std.os.target() is .MacOs {
+        provide { std.mem.Arena } {
+            let cf: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(from)?
+            } catch {
+                std.Malformed { .. } => fail app.Fault.other("path contains a NUL byte"),
+            }
+            let ct: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(to)?
+            } catch {
+                std.Malformed { .. } => fail app.Fault.other("path contains a NUL byte"),
+            }
+            FsNative.rex_copy_metadata(cf, ct)
+        }
+    } else {
+        38i32
+    }
+    if code != 0i32 { fail app.Fault.errno(code) }
+    let _ = st
+    ctx.did(1u64, 0u64)
+}
+
+/// Moves `from` to the new path `to` on any volume: rename on the same volume; across volumes
+/// copy then remove (the source is removed only after the copy fully succeeded).
+pub fn move_item(from: str, to: str, ctx: app.Ctx) -> () needs { app.World } fails { app.Fault } {
+    if same_volume(from, destination_parent(to)) {
+        let moved: Result<(), app.Fault> = try {
+            rename_new(from, to)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match moved {
+            .Ok => return,
+            .Err(e) => {
+                if !(e.kind is .Other { code } && code == std.os.EXDEV) { fail e }
+            },
+        }
+    }
+    copy_item(from, to, ctx)?
+    let removed: Result<(), app.Fault> = try {
+        remove_all(from)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match removed {
+        .Ok => (),
+        .Err(e) => fail app.Fault.other("It was copied, but the original couldn’t be removed: ${e.message}"),
+    }
+    remove_trash_info(from)
+}
+
+// --- Trash ---
+
+priv fn ensure_dir_mode(path: str, mode: u32) -> () needs { app.World } fails { app.Fault } {
+    let made: Result<(), app.Fault> = try {
+        std.sys.Fs.create_dir_mode(path, mode)?
+        .Ok(())
+    } catch {
+        e => .Err(app.Fault.of(e)),
+    }
+    match made {
+        .Ok => (),
+        .Err(e) => {
+            if !(e.kind is .Exists) { fail e }
+            let st: std.sys.Stat = try {
+                std.sys.Fs.stat(path)?
+            } catch {
+                e2 => fail app.Fault.of(e2),
+            }
+            if !(st.kind is std.sys.FileKind.Dir) { fail e }
+        },
+    }
+}
+
+priv fn topdir_of(path: str, dev: u64) -> str needs { app.World } {
+    let cur: str = path.clone()
+    while cur != "/" {
+        let up: str = app.parent(cur)
+        if up == cur { return cur }
+        let st: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.stat(up)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match st {
+            .Some(info) => if info.dev != dev { return cur },
+            .None => return cur,
+        }
+        cur = up
+    }
+    "/"
+}
+
+priv fn nearest_dev(path: str) -> Option<u64> needs { app.World } {
+    let cur: str = path.clone()
+    while cur != "/" {
+        let st: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.stat(cur)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match st {
+            .Some(info) => return .Some(info.dev),
+            .None => (),
+        }
+        let up: str = app.parent(cur)
+        if up == cur { return .None }
+        cur = up
+    }
+    let last: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat("/")?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match last {
+        .Some(info) => .Some(info.dev),
+        .None => .None,
+    }
+}
+
+priv fn is_unreserved_path_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || b == 47u8
+}
+
+/// A path as FreeDesktop `.trashinfo` writes it: `/` and URL-unreserved bytes stay, others `%XX`.
+priv fn percent_encode_path(p: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: str = std.text.with_capacity(p.len + 16u64)
+    for i: u64 in 0..p.len {
+        let b: u8 = p.byte(i)
+        if is_unreserved_path_byte(b) {
+            out.push_byte(b & 127u8)
+        } else {
+            let hi: u64 = (b >> 4u8).to_u64()
+            let lo: u64 = (b & 15u8).to_u64()
+            out.push("%")
+            out.push_byte(hex.byte(hi) & 127u8)
+            out.push_byte(hex.byte(lo) & 127u8)
+        }
+    }
+    out
+}
+
+priv fn deletion_date() -> str needs { app.World } {
+    let t: std.time.Timestamp = std.sys.Clock.wall()
+    let dt: std.time.DateTime = try {
+        std.time.local(t)?
+    } catch {
+        std.sys.IoError { .. } => std.time.utc(t),
+    }
+    let day: str = std.time.format_civil(dt, "%F")
+    let tick: str = std.time.format_civil(dt, "%T")
+    "${day}T${tick}"
+}
+
+priv fn home_trash_root(home: Option<str>, xdg_data_home: Option<str>) -> Option<str> {
+    match xdg_data_home {
+        .Some(x) => if x.len > 0 && x.starts_with("/") { return .Some(std.path.join(x, "Trash")) },
+        .None => (),
+    }
+    match home {
+        .Some(h) => if h.len > 0 && h.starts_with("/") {
+            return .Some(std.path.join(std.path.join(std.path.join(h, ".local"), "share"), "Trash"))
+        },
+        .None => (),
+    }
+    .None
+}
+
+priv fn trash_linux(
+    path: str,
+    home: Option<str>,
+    xdg_data_home: Option<str>
+) -> str needs { app.World } fails { app.Fault } {
+    let item_st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    let home_root: Option<str> = home_trash_root(home, xdg_data_home)
+    let mut_root: str = ""
+    let mut_is_home: bool = false
+    match home_root {
+        .Some(root) => {
+            let dev: Option<u64> = nearest_dev(root)
+            match dev {
+                .Some(d) => if d == item_st.dev {
+                    mut_root = root.clone()
+                    mut_is_home = true
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if mut_is_home {
+        let parent: str = app.parent(mut_root)
+        try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail app.Fault.of(e) }
+    } else {
+        let top: str = topdir_of(path, item_st.dev)
+        let uid: u32 = std.os.current_euid() ?? 0u32
+        let uid_s: str = "${uid.to_u64()}"
+        let candidate: str = std.path.join(top, ".Trash-${uid_s}")
+        let made: Result<(), app.Fault> = try {
+            ensure_dir_mode(candidate, 448u32)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match made {
+            .Ok => mut_root = candidate,
+            .Err(_) => {
+                let shared_trash: str = std.path.join(top, ".Trash")
+                ensure_dir_mode(shared_trash, 1023u32)?
+                let mine: str = std.path.join(shared_trash, uid_s)
+                ensure_dir_mode(mine, 448u32)?
+                mut_root = mine
+            },
+        }
+    }
+    ensure_dir_mode(mut_root, 448u32)?
+    let files_dir: str = std.path.join(mut_root, "files")
+    let info_dir: str = std.path.join(mut_root, "info")
+    ensure_dir_mode(files_dir, 448u32)?
+    ensure_dir_mode(info_dir, 448u32)?
+    let leaf: str = app.leaf(path)
+    if leaf == "/" || leaf.len == 0 { fail app.Fault.other("Couldn’t move the folder to the Trash.") }
+    let date: str = deletion_date()
+    let info_text: str = "[Trash Info]\nPath=${percent_encode_path(path)}\nDeletionDate=${date}\n"
+    let info_bytes: Vec<u8> = std.bytes.of_str(info_text)
+    let base: str = leaf.clone()
+    let idx: u64 = 0u64
+    loop {
+        let suffix: str = if idx == 0u64 {
+            ""
+        } else {
+            let s: str = "."
+            s.push_u64(idx)
+            s
+        }
+        let name: str = std.text.concat(base, suffix)
+        let dest: str = std.path.join(files_dir, name)
+        let info_path: str = std.path.join(info_dir, "${name}.trashinfo")
+        if exists(dest) {
+            idx += 1u64
+            continue
+        }
+        let opened: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Fs.open(info_path, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => Option.None,
+            e => fail app.Fault.of(e),
+        }
+        let .Some(fd) = opened else {
+            idx += 1u64
+            continue
+        }
+        let wrote: Result<(), app.Fault> = try {
+            std.sys.Fs.write_all(fd, info_bytes.view_of())?
+            .Ok(())
+        } catch {
+            e => .Err(app.Fault.of(e)),
+        }
+        std.sys.Fs.close_quiet(move fd)
+        match wrote {
+            .Ok => (),
+            .Err(e) => {
+                let _ = try { std.sys.Fs.remove(info_path)?; 0i32 } catch { std.sys.IoError { .. } => -1i32 }
+                fail e
+            },
+        }
+        let moved: Result<(), app.Fault> = try {
+            if std.os.target() is .MacOs {
+                rename_atomic_mac(path, dest)?
+            } else {
+                rename_atomic_linux_fault(path, dest)?
+            }
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match moved {
+            .Ok => return dest,
+            .Err(e) => {
+                let _ = try { std.sys.Fs.remove(info_path)?; 0i32 } catch { std.sys.IoError { .. } => -1i32 }
+                if e.kind is .Exists {
+                    idx += 1u64
+                    continue
+                }
+                fail e
+            },
+        }
+    }
+}
+
+priv fn trash_mac(path: str) -> str needs { app.World } fails { app.Fault } {
+    let out_buf: [u8; 4096] = [0u8; 4096]
+    let rc: i32 = if std.os.target() is .MacOs {
+        provide { std.mem.Arena } {
+            let cp: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(path)?
+            } catch {
+                std.Malformed { .. } => fail app.Fault.other("path contains a NUL byte"),
+            }
+            FsNative.rex_trash(cp, mut out_buf)
+        }
+    } else {
+        -1i32
+    }
+    let n: u64 = for i: u64 in 0..4096u64 {
+        if out_buf[i] == 0u8 { break i }
+    } else {
+        4096u64
+    }
+    let text: str = try {
+        std.bytes.to_str(out_buf[0..n])?
+    } catch {
+        std.Malformed { .. } => fail app.Fault.other("trash path is not valid UTF-8"),
+    }
+    if rc == 0i32 { return text }
+    if text.len > 0 { fail app.Fault.other(text) }
+    fail app.Fault.other("trash failed")
+}
+
+/// Moves `path` to the Trash and returns where it went.
+pub fn trash(path: str) -> str needs { app.World } fails { app.Fault } {
+    if std.os.target() is .MacOs {
+        return trash_mac(path)?
+    }
+    trash_linux(path, std.sys.Env.var("HOME"), std.sys.Env.var("XDG_DATA_HOME"))?
+}
+
+// --- Tests ---
+
+@derive(Eq)
+priv struct TestSnap {
+    kind: u8
+    mode: u32
+    mtime_ns: i64
+    xattr: Option<Vec<u8>>
+    content: Option<Vec<u8>>
+    link: str
+}
+
+priv fn test_xattr_name() -> str {
+    if std.os.target() is .MacOs { "com.rex.test" } else { "user.com.rex.test" }
+}
+
+priv fn test_ctx() -> (app.Ctx, std.sync.Channel<app.Event>) {
+    let events = std.sync.Channel.unbounded<app.Event>()
+    let ctx = app.Ctx {
+        id: app.TaskId { n: 1u64 },
+        gauges: app.Gauges.new(),
+        out: events.sink(),
+        wake: app.Wake {},
+    }
+    (ctx, events)
+}
+
+priv fn test_counts(ctx: app.Ctx) -> (u64, u64) {
+    Shared.with<app.Gauges, (u64, u64)>(ctx.gauges) { g =>
+        (g.items_done.load(.Relaxed), g.bytes_done.load(.Relaxed))
+    }
+}
+
+priv fn test_set_mtime(path: str, secs: u64) needs { app.World } fails { std.sys.IoError } {
+    let when = std.time.Timestamp { ns: secs.to_i64() * 1_000_000_000i64 }
+    std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: when })?
+}
+
+priv fn test_write(path: str, bytes: [u8]) needs { app.World } fails { std.sys.IoError } {
+    let v: Vec<u8> = Vec.with_capacity(bytes.len)
+    v.push_bytes(bytes)
+    std.sys.Fs.write(path, v)?
+}
+
+priv fn test_put(path: str, text: str) needs { app.World } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn test_set_xattr(path: str, text: str) needs { app.World } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let code: i32 = xattr_set_code(path, test_xattr_name(), bytes.view_of(), false)
+    assert code == 0i32
+}
+
+priv fn test_xattr(path: str) -> Option<Vec<u8>> needs { app.World } {
+    xattr_get(path, test_xattr_name(), false)
+}
+
+priv fn test_age_files(path: str, secs: u64) needs { app.World } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    if st.kind is std.sys.FileKind.Dir {
+        let kids: Vec<std.sys.DirEntry> = std.sys.Fs.list(path)?
+        let i: u64 = 0u64
+        for kid in kids {
+            test_age_files(std.path.join(path, kid.name), secs + i)?
+            i += 1u64
+        }
+        test_set_mtime(path, secs)?
+    } else if st.kind is std.sys.FileKind.File {
+        test_set_mtime(path, secs)?
+    }
+}
+
+priv fn test_snapshot_walk(path: str, rel: str, mut out: Vec<(str, TestSnap)>) needs { app.World } fails { app.Fault } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail app.Fault.of(e),
+    }
+    let xname: str = test_xattr_name()
+    let snap: TestSnap = if st.kind is std.sys.FileKind.Symlink {
+        let target: str = try { std.sys.Fs.read_link(path)? } catch { e => fail app.Fault.of(e) }
+        TestSnap {
+            kind: 2u8, mode: 0u32, mtime_ns: 0i64, xattr: .None, content: .None, link: target,
+        }
+    } else if st.kind is std.sys.FileKind.Dir {
+        TestSnap {
+            kind: 0u8,
+            mode: st.mode.to_u32(),
+            mtime_ns: st.modified.ns,
+            xattr: xattr_get(path, xname, false),
+            content: .None,
+            link: "",
+        }
+    } else {
+        let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { e => fail app.Fault.of(e) }
+        TestSnap {
+            kind: 1u8,
+            mode: st.mode.to_u32(),
+            mtime_ns: st.modified.ns,
+            xattr: xattr_get(path, xname, false),
+            content: .Some(bytes),
+            link: "",
+        }
+    }
+    out.push((rel.clone(), snap))
+    if st.kind is std.sys.FileKind.Dir {
+        let kids: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path)? } catch { e => fail app.Fault.of(e) }
+        for kid in kids {
+            let child_rel: str = if rel.len == 0 { kid.name.clone() } else { "${rel}/${kid.name}" }
+            test_snapshot_walk(std.path.join(path, kid.name), child_rel, mut out)?
+        }
+    }
+}
+
+priv fn test_snapshots(root: str) -> Vec<(str, TestSnap)> needs { app.World } fails { app.Fault } {
+    let out: Vec<(str, TestSnap)> = Vec.new()
+    test_snapshot_walk(root, "", mut out)?
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn test_make_fifo(path: str) -> i32 needs { app.World } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return -1i32 }
+        app.native.Native.mkfifo(cp, 420u32)
+    }
+}
+
+test "identity survives rename and differs between files" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-id")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let a: str = std.path.join(root, "a.txt")
+        let b: str = std.path.join(root, "b.txt")
+        let renamed: str = std.path.join(root, "renamed.txt")
+        test_write(a, std.bytes.of_str("hello").view_of())?
+        test_write(b, std.bytes.of_str("world").view_of())?
+        let id_a: app.ops.FileId = identity(a)?
+        let id_b: app.ops.FileId = identity(b)?
+        assert id_a != id_b
+        rename_new(a, renamed)?
+        assert !exists(a)
+        assert identity(renamed)? == id_a
+    }
+}
+
+test "rename new refuses existing target and leaves both intact" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-rename")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let a: str = std.path.join(root, "a.txt")
+        let b: str = std.path.join(root, "b.txt")
+        test_write(a, std.bytes.of_str("original").view_of())?
+        test_write(b, std.bytes.of_str("existing").view_of())?
+        let id_a: app.ops.FileId = identity(a)?
+        let id_b: app.ops.FileId = identity(b)?
+        let err: Option<app.Fault> = try { rename_new(a, b)?; Option<app.Fault>.None } catch { e => Option.Some(e) }
+        let .Some(e) = err else { assert false; return }
+        assert e.kind is std.sys.IoKind.Exists
+        assert std.sys.Fs.read(a)? == std.bytes.of_str("original")
+        assert std.sys.Fs.read(b)? == std.bytes.of_str("existing")
+        assert identity(a)? == id_a
+        assert identity(b)? == id_b
+    }
+}
+
+test "copy item copies a file with contents and mtime" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-copyfile")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let from: str = std.path.join(root, "from.txt")
+        let to: str = std.path.join(root, "to.txt")
+        test_write(from, std.bytes.of_str("contents of the file").view_of())?
+        test_set_mtime(from, 1_600_000_000u64)?
+        let src_id: app.ops.FileId = identity(from)?
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        copy_item(from, to, ctx)?
+        assert std.sys.Fs.read(to)? == std.sys.Fs.read(from)?
+        let dst_id: app.ops.FileId = identity(to)?
+        assert dst_id.size == src_id.size
+        assert dst_id.mtime_ns == src_id.mtime_ns
+        let counts: (u64, u64) = test_counts(ctx)
+        assert counts.0 == 1u64
+        assert counts.1 == src_id.size
+    }
+}
+
+test "copy item copies a symlink as a link without copying its target" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-symlink")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let outside: str = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let target: str = std.path.join(outside, "real.txt")
+        test_write(target, std.bytes.of_str("target data").view_of())?
+        let src: str = std.path.join(root, "src")
+        std.sys.Fs.make_dir_all(src)?
+        let link: str = std.path.join(src, "link")
+        std.sys.Fs.symlink("../outside/real.txt", link)?
+        let dest: str = std.path.join(root, "dest")
+        std.sys.Fs.make_dir_all(dest)?
+        let copied: str = std.path.join(dest, "link")
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        copy_item(link, copied, ctx)?
+        let st: std.sys.Stat = std.sys.Fs.stat(copied)?
+        assert st.kind is std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link(copied)? == "../outside/real.txt"
+        assert std.sys.Fs.list(dest)?.len() == 1u64
+        assert std.sys.Fs.read(target)? == std.bytes.of_str("target data")
+        assert test_counts(ctx).0 == 1u64
+    }
+}
+
+test "copy item copies a three level folder tree" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let src: str = std.path.join(root, "src")
+        let dst: str = std.path.join(root, "dst")
+        std.sys.Fs.make_dir_all(std.path.join(src, "one/two/three"))?
+        test_write(std.path.join(src, "root.txt"), std.bytes.of_str("root").view_of())?
+        test_write(std.path.join(src, "one/one.txt"), std.bytes.of_str("level one").view_of())?
+        test_write(std.path.join(src, "one/two/two.txt"), std.bytes.of_str("level two").view_of())?
+        test_write(std.path.join(src, "one/two/three/three.txt"), std.bytes.of_str("level three").view_of())?
+        let (mctx, mevents) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move mevents)
+        let expected: (u64, u64) = measure(src, mctx)
+        app.Ctx.release(move mctx)
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        copy_item(src, dst, ctx)?
+        for rel in ["root.txt", "one/one.txt", "one/two/two.txt", "one/two/three/three.txt"] {
+            assert std.sys.Fs.read(std.path.join(dst, rel))? == std.sys.Fs.read(std.path.join(src, rel))?
+        }
+        assert is_dir(std.path.join(dst, "one/two/three"))
+        let counts: (u64, u64) = test_counts(ctx)
+        assert counts.0 == expected.0
+        assert counts.1 == expected.1
+    }
+}
+
+test "copy item refuses an existing destination" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-refuse")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let from: str = std.path.join(root, "from.txt")
+        let to: str = std.path.join(root, "to.txt")
+        test_write(from, std.bytes.of_str("new").view_of())?
+        test_write(to, std.bytes.of_str("old existing").view_of())?
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        let err: Option<app.Fault> = try {
+            copy_item(from, to, ctx)?; Option<app.Fault>.None
+            Option<app.Fault>.None
+        } catch {
+            e => Option.Some(e),
+        }
+        let .Some(e) = err else { assert false; return }
+        assert e.kind is std.sys.IoKind.Exists
+        assert std.sys.Fs.read(from)? == std.bytes.of_str("new")
+        assert std.sys.Fs.read(to)? == std.bytes.of_str("old existing")
+    }
+}
+
+test "a cancelled copy by entry leaves nothing" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-cancel1")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let src: str = std.path.join(root, "src")
+        std.sys.Fs.make_dir_all(std.path.join(src, "sub"))?
+        test_write(std.path.join(src, "a.txt"), std.bytes.of_str("a").view_of())?
+        test_write(std.path.join(src, "sub/b.txt"), std.bytes.of_str("b").view_of())?
+        let dst: str = std.path.join(root, "dst")
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        let err: Option<app.Fault> = try {
+            copy_by_entry_at(src, dst, ctx, 1u64)?; Option<app.Fault>.None
+            Option<app.Fault>.None
+        } catch {
+            e => Option.Some(e),
+        }
+        let .Some(e) = err else { assert false; return }
+        assert app.Fault.is_cancelled(e)
+        assert !exists(dst)
+    }
+}
+
+test "copy by entry copies a tree with links and metadata" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-byentry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let src: str = std.path.join(root, "src")
+        let dst: str = std.path.join(root, "dst")
+        std.sys.Fs.make_dir_all(std.path.join(src, "sub"))?
+        let big: Vec<u8> = Vec.filled(100_000u64, 7u8)
+        std.sys.Fs.write(std.path.join(src, "sub/b.bin"), big)?
+        std.sys.Fs.symlink("sub/b.bin", std.path.join(src, "link"))?
+        test_set_mtime(std.path.join(src, "sub"), 1_600_000_000u64)?
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        copy_by_entry(src, dst, ctx)?
+        let (mctx, mevents) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move mevents)
+        let expected: (u64, u64) = measure(src, mctx)
+        app.Ctx.release(move mctx)
+        let counts: (u64, u64) = test_counts(ctx)
+        assert counts.0 == expected.0
+        assert counts.1 == expected.1
+        assert std.sys.Fs.read(std.path.join(dst, "sub/b.bin"))? == Vec.filled(100_000u64, 7u8)
+        assert std.sys.Fs.read_link(std.path.join(dst, "link"))? == "sub/b.bin"
+        let sub: std.sys.Stat = std.sys.Fs.stat(std.path.join(dst, "sub"))?
+        assert sub.modified.ns == 1_600_000_000_000_000_000i64
+    }
+}
+
+test "parallel copy keeps folder dates and xattrs" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-dates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let src: str = std.path.join(root, "src")
+        let dst: str = std.path.join(root, "dst")
+        std.sys.Fs.make_dir_all(std.path.join(src, "sub/inner"))?
+        for i in 0..80u64 {
+            let name: str = "f"
+            if i < 10u64 { name.push("0") }
+            name.push_u64(i)
+            name.push(".dat")
+            let data: Vec<u8> = Vec.filled(64u64 + i, i.to_u8())
+            std.sys.Fs.write(std.path.join(src, name), data)?
+        }
+        for i in 0..10u64 {
+            let g: str = "g"
+            g.push_u64(i)
+            g.push(".dat")
+            test_put(std.path.join(std.path.join(src, "sub"), g), "nested")?
+            let h: str = "h"
+            h.push_u64(i)
+            h.push(".dat")
+            test_put(std.path.join(std.path.join(src, "sub/inner"), h), "deep")?
+        }
+        test_set_xattr(std.path.join(src, "f00.dat"), "file")
+        test_set_xattr(std.path.join(src, "sub"), "folder")
+        test_age_files(src, 1_600_000_000u64)?
+        test_set_mtime(src, 1_600_000_101u64)?
+        test_set_mtime(std.path.join(src, "sub"), 1_600_000_102u64)?
+        test_set_mtime(std.path.join(src, "sub/inner"), 1_600_000_103u64)?
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        copy_by_entry(src, dst, ctx)?
+        let (mctx, mevents) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move mevents)
+        let expected: (u64, u64) = measure(src, mctx)
+        app.Ctx.release(move mctx)
+        let counts: (u64, u64) = test_counts(ctx)
+        assert counts.0 == expected.0
+        assert counts.1 == expected.1
+        assert std.sys.Fs.stat(dst)?.modified.ns == 1_600_000_101_000_000_000i64
+        assert std.sys.Fs.stat(std.path.join(dst, "sub"))?.modified.ns == 1_600_000_102_000_000_000i64
+        assert std.sys.Fs.stat(std.path.join(dst, "sub/inner"))?.modified.ns == 1_600_000_103_000_000_000i64
+        assert test_xattr(std.path.join(dst, "f00.dat")) == .Some(std.bytes.of_str("file"))
+        assert test_xattr(std.path.join(dst, "sub")) == .Some(std.bytes.of_str("folder"))
+    }
+}
+
+test "parallel copy matches measure and keeps a nested and wide tree identical" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-identical")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let src: str = std.path.join(root, "src")
+        let dst: str = std.path.join(root, "dst")
+        let wide: str = std.path.join(src, "wide")
+        let a: str = std.path.join(src, "nested/a")
+        let b: str = std.path.join(src, "nested/b")
+        std.sys.Fs.make_dir_all(wide)?
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        for i in 0..80u64 {
+            let name: str = "w"
+            if i < 10u64 { name.push("0") }
+            name.push_u64(i)
+            name.push(".dat")
+            let data: Vec<u8> = Vec.filled(100u64 + i, i.to_u8())
+            std.sys.Fs.write(std.path.join(wide, name), data)?
+        }
+        for i in 0..70u64 {
+            let an: str = "a"
+            if i < 10u64 { an.push("0") }
+            an.push_u64(i)
+            an.push(".dat")
+            let ad: Vec<u8> = Vec.filled(32u64 + i, 1u8)
+            std.sys.Fs.write(std.path.join(a, an), ad)?
+            let bn: str = "b"
+            if i < 10u64 { bn.push("0") }
+            bn.push_u64(i)
+            bn.push(".dat")
+            let bd: Vec<u8> = Vec.filled(48u64 + i, 2u8)
+            std.sys.Fs.write(std.path.join(b, bn), bd)?
+        }
+        std.sys.Fs.symlink("w00.dat", std.path.join(wide, "link"))?
+        std.sys.Fs.symlink("../wide/w01.dat", std.path.join(a, "link"))?
+        test_set_xattr(std.path.join(wide, "w00.dat"), "file")
+        test_set_xattr(std.path.join(wide, "w01.dat"), "tag")
+        test_set_xattr(wide, "wide")
+        test_set_xattr(std.path.join(a, "a03.dat"), "nested")
+        test_set_xattr(b, "b")
+        test_age_files(src, 1_600_000_000u64)?
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        copy_by_entry(src, dst, ctx)?
+        let (mctx, mevents) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move mevents)
+        let expected: (u64, u64) = measure(src, mctx)
+        app.Ctx.release(move mctx)
+        let counts: (u64, u64) = test_counts(ctx)
+        assert counts.0 == expected.0
+        assert counts.1 == expected.1
+        let src_snap: Vec<(str, TestSnap)> = test_snapshots(src)?
+        let dst_snap: Vec<(str, TestSnap)> = test_snapshots(dst)?
+        assert src_snap.len() == dst_snap.len()
+        for i in 0..src_snap.len() {
+            assert src_snap[i].0 == dst_snap[i].0
+            assert src_snap[i].1 == dst_snap[i].1
+        }
+    }
+}
+
+test "a cancelled parallel copy leaves nothing" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-cancel2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let src: str = std.path.join(root, "src")
+        std.sys.Fs.make_dir_all(src)?
+        for i in 0..200u64 {
+            let name: str = "f"
+            if i < 10u64 { name.push("0") }
+            if i < 100u64 { name.push("0") }
+            name.push_u64(i)
+            name.push(".dat")
+            let data: Vec<u8> = Vec.filled(64u64, i.to_u8())
+            std.sys.Fs.write(std.path.join(src, name), data)?
+        }
+        let dst: str = std.path.join(root, "dst")
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        let err: Option<app.Fault> = try {
+            copy_by_entry_at(src, dst, ctx, 5u64)?; Option<app.Fault>.None
+            Option<app.Fault>.None
+        } catch {
+            e => Option.Some(e),
+        }
+        let .Some(e) = err else { assert false; return }
+        assert app.Fault.is_cancelled(e)
+        assert !exists(dst)
+    }
+}
+
+test "a parallel copy error partway leaves nothing" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-error")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let src: str = std.path.join(root, "src")
+        let sub: str = std.path.join(src, "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        for i in 0..100u64 {
+            let name: str = "f"
+            if i < 10u64 { name.push("0") }
+            if i < 100u64 { name.push("0") }
+            name.push_u64(i)
+            name.push(".dat")
+            test_put(std.path.join(src, name), "data")?
+        }
+        assert test_make_fifo(std.path.join(sub, "pipe")) == 0i32
+        let dst: str = std.path.join(root, "dst")
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        let err: Option<app.Fault> = try {
+            copy_by_entry(src, dst, ctx)?; Option<app.Fault>.None
+            Option<app.Fault>.None
+        } catch {
+            e => Option.Some(e),
+        }
+        let .Some(e) = err else { assert false; return }
+        assert !(e.kind is std.sys.IoKind.Exists)
+        assert !exists(dst)
+    }
+}
+
+test "copy by entry never removes an item that took the name" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-taken")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        for pair in [("file", "taken-file"), ("folder", "taken-folder")] {
+            let from: str = std.path.join(root, pair.0)
+            let to: str = std.path.join(root, pair.1)
+            if pair.0 == "folder" {
+                std.sys.Fs.create_dir(from)?
+            } else {
+                test_put(from, "new")?
+            }
+            test_put(to, "theirs")?
+            let (ctx, events) = test_ctx()
+            defer std.sync.Channel.release<app.Event>(move events)
+            defer app.Ctx.release(move ctx)
+            let err: Option<app.Fault> = try {
+                copy_by_entry(from, to, ctx)?; Option<app.Fault>.None
+                Option<app.Fault>.None
+            } catch {
+                e => Option.Some(e),
+            }
+            let .Some(e) = err else { assert false; return }
+            assert e.kind is std.sys.IoKind.Exists
+            assert std.sys.Fs.read(to)? == std.bytes.of_str("theirs")
+        }
+    }
+}
+
+test "copy by entry refuses a named pipe instead of waiting on it" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-pipe")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let pipe: str = std.path.join(root, "pipe")
+        assert test_make_fifo(pipe) == 0i32
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        let err: Option<app.Fault> = try {
+            copy_by_entry(pipe, std.path.join(root, "copy"), ctx)?; Option<app.Fault>.None
+            Option<app.Fault>.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert err is .Some { .. }
+    }
+}
+
+test "copies and moves to another volume" {
+    provide { app.World } {
+        let other_opt: Option<str> = std.sys.Env.var("REX_OTHER_VOLUME")
+        let .Some(other) = other_opt else {
+            assert other_opt is .None
+            return
+        }
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-other")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let src: str = std.path.join(root, "src")
+        std.sys.Fs.create_dir(src)?
+        let big: Vec<u8> = Vec.filled(30_000_000u64, 9u8)
+        std.sys.Fs.write(std.path.join(src, "big.bin"), big)?
+        assert !same_volume(src, other)
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        let copied: str = std.path.join(other, "copied")
+        copy_item(src, copied, ctx)?
+        let counts: (u64, u64) = test_counts(ctx)
+        assert counts.0 == 2u64
+        assert std.sys.Fs.read(std.path.join(copied, "big.bin"))?.len() == 30_000_000u64
+        let moved: str = std.path.join(other, "moved")
+        let (c2, e2) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move e2)
+        defer app.Ctx.release(move c2)
+        move_item(src, moved, c2)?
+        assert !exists(src)
+        assert exists(std.path.join(moved, "big.bin"))
+        remove_all(copied)?
+        remove_all(moved)?
+    }
+}
+
+test "move item on the same volume keeps the inode" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-move")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let from: str = std.path.join(root, "from.txt")
+        let to: str = std.path.join(root, "to.txt")
+        test_put(from, "move me")?
+        let before: app.ops.FileId = identity(from)?
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        defer app.Ctx.release(move ctx)
+        move_item(from, to, ctx)?
+        assert !exists(from)
+        assert std.sys.Fs.read(to)? == std.bytes.of_str("move me")
+        let after: app.ops.FileId = identity(to)?
+        assert after.ino == before.ino
+        assert after == before
+    }
+}
+
+test "remove all does not follow a symlink outside the tree" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-removeall")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let outside: str = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        test_put(std.path.join(outside, "keep.txt"), "keep")?
+        let tree: str = std.path.join(root, "tree")
+        std.sys.Fs.make_dir_all(std.path.join(tree, "inner"))?
+        test_put(std.path.join(tree, "inner/file.txt"), "file")?
+        std.sys.Fs.symlink("../outside", std.path.join(tree, "link"))?
+        remove_all(tree)?
+        assert !exists(tree)
+        assert is_dir(outside)
+        assert std.sys.Fs.read(std.path.join(outside, "keep.txt"))? == std.bytes.of_str("keep")
+    }
+}
+
+test "measure counts folders files and symlinks" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-measure")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.path.join(dir.path(), "root")
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        let ten: Vec<u8> = Vec.filled(10u64, 1u8)
+        let twenty: Vec<u8> = Vec.filled(20u64, 2u8)
+        std.sys.Fs.write(std.path.join(root, "a.bin"), ten)?
+        std.sys.Fs.write(std.path.join(root, "sub/b.bin"), twenty)?
+        std.sys.Fs.symlink("a.bin", std.path.join(root, "link"))?
+        let link_size: u64 = std.sys.Fs.stat(std.path.join(root, "link"))?.len
+        let (ctx, events) = test_ctx()
+        defer std.sync.Channel.release<app.Event>(move events)
+        let got: (u64, u64) = measure(root, ctx)
+        assert got.0 == 5u64
+        assert got.1 == 30u64 + link_size
+        assert measure(std.path.join(root, "a.bin"), ctx) == (1u64, 10u64)
+        ctx.cancel()
+        assert measure(root, ctx) == (0u64, 0u64)
+        app.Ctx.release(move ctx)
+    }
+}
+
+test "trash moves one fixture file to the trash" {
+    provide { app.World } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fs-trash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        // NSFileManager has no injectable Trash root; never touch the user's real Trash in a test.
+        if std.os.target() is .MacOs {
+            assert std.os.target() is .MacOs
+            return
+        }
+        let home: str = std.path.join(root, "home")
+        let xdg: str = std.path.join(home, ".local/share")
+        let work: str = std.path.join(root, "work")
+        std.sys.Fs.make_dir_all(work)?
+        let file: str = std.path.join(work, "my file #1.txt")
+        test_put(file, "trash me")?
+        let trashed: str = trash_linux(file, .Some(home), .Some(xdg.clone()))?
+        let trash_root: str = std.path.join(xdg, "Trash")
+        assert trashed == std.path.join(trash_root, "files/my file #1.txt")
+        assert !exists(file)
+        assert exists(trashed)
+        assert trashed.contains("/Trash/")
+        let info: str = std.path.join(trash_root, "info/my file #1.txt.trashinfo")
+        assert exists(info)
+        let info_text: str = std.sys.Fs.read_text(info)?
+        assert info_text.contains("[Trash Info]")
+        assert info_text.contains("Path=${percent_encode_path(file)}")
+        assert info_text.contains("my%20file%20%231.txt")
+        assert info_text.contains("DeletionDate=")
+        rename_new(trashed, file)?
+        assert exists(file)
+        assert !exists(trashed)
+        assert !exists(info)
+    }
+}

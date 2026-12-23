@@ -146,20 +146,28 @@ func finderShown(_ window: AXUIElement) -> Shown {
 /// whose rows are buttons with the name as their first text. The tree holds only visible rows.
 func runeShown(_ window: AXUIElement) -> Shown {
     var shown = Shown()
+    func firstText(_ e: AXUIElement, _ depth: Int) -> String? {
+        if role(e) == "AXStaticText", let v = attr(e, "AXValue") as? String, !v.isEmpty { return v }
+        guard depth < 8 else { return nil }
+        for k in children(e) { if let t = firstText(k, depth + 1) { return t } }
+        return nil
+    }
     func firstRow(_ e: AXUIElement, _ depth: Int) -> String? {
-        if role(e) == "AXButton" { return children(e).first.flatMap { attr($0, "AXValue") as? String } }
-        guard depth < 4 else { return nil }
+        if role(e) == "AXButton" { return firstText(e, 0) }
+        guard depth < 8 else { return nil }
         for k in children(e) { if let name = firstRow(k, depth + 1) { return name } }
         return nil
     }
     func walk(_ e: AXUIElement, _ depth: Int) {
         switch role(e) {
         case "AXScrollArea":
-            shown.firstName = firstRow(e, 0)
+            if shown.firstName == nil {
+                shown.firstName = firstRow(e, 0) ?? firstText(e, 0)
+            }
         case "AXStaticText":
             if let v = attr(e, "AXValue") as? String, !v.isEmpty, v.allSatisfy(\.isNumber) { shown.loaded = Int(v) }
         default:
-            if depth < 4 { for k in children(e) { walk(k, depth + 1) } }
+            if depth < 12 { for k in children(e) { walk(k, depth + 1) } }
         }
     }
     walk(window, 0)

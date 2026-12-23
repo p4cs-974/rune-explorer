@@ -1,0 +1,602 @@
+/// The Default File Viewer role: reveal requests that other apps send ("Show in Finder"),
+/// the setting that takes the role from Finder and gives it back, and opening a path in the
+/// system's handler. macOS uses `NSFileViewer` and LaunchServices; Linux uses xdg-mime and
+/// xdg-open. ADR 0002.
+namespace app.file_viewer
+
+/// The bundle id the `.app` is signed with and `NSFileViewer` names.
+pub const BUNDLE_ID: str = "br.com.p4cs.RuneExplorer"
+
+/// The desktop entry id a Linux session names as the folder handler.
+pub const LINUX_DESKTOP: str = "rune-explorer.desktop"
+
+/// The MIME type Linux handlers register for folders.
+pub const MIME_DIRECTORY: str = "inode/directory"
+
+/// What has the role when `NSFileViewer` isn't set.
+pub const FINDER: str = "com.apple.finder"
+
+/// The scheme the app declares in its Info.plist (`CFBundleURLTypes`) for the Finder Extension.
+pub const URL_SCHEME: str = "runeexplorer"
+
+/// What a `runeexplorer://` link from the Finder Extension asks for.
+@derive(Eq, Show)
+pub enum Request {
+    /// "Open in Rune Explorer" on a folder: show it.
+    Open { path: str }
+    /// "Reveal in Rune Explorer" on an item: show its folder with it selected.
+    Reveal { path: str }
+}
+
+/// The last part of `path` without trailing slashes, or "/" for the root.
+priv fn folded_leaf(path: str) -> str { app.leaf(path) }
+
+/// Folds `.` and `..` without touching the filesystem; `..` at the root stays at the root.
+/// `path` is absolute (Locations, $HOME and reveal requests are).
+pub fn fold(path: str) -> str {
+    let parts: Vec<str> = []
+    let n: u64 = path.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1u64 }
+        let start: u64 = i
+        while i < n && path.byte(i) != '/' { i += 1u64 }
+        if i > start {
+            let part: str = path[start..i].clone()
+            if part == "." {
+                // Skip.
+            } else if part == ".." {
+                let _ = parts.pop() ?? ""
+            } else {
+                parts.push(part)
+            }
+        }
+    }
+    if parts.len() == 0u64 { return "/" }
+    let out: str = std.text.with_capacity(path.len() + 1u64)
+    for part in parts {
+        std.text.push(mut out, "/")
+        std.text.push(mut out, part)
+    }
+    out
+}
+
+/// Where a reveal request for `path` lands: the folder that holds it and the name to select.
+/// The root has no parent and reveals as itself with nothing selected. Lexical only: `path`
+/// keeps its spelling (a Location goes through symlinks, it is never resolved).
+pub fn reveal_target(path: str) -> (str, Option<str>) {
+    let folded: str = fold(path)
+    if folded == "/" { return ("/", .None) }
+    let folder: str = app.parent(folded)
+    let name: str = folded_leaf(folded)
+    (folder, .Some(name))
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 97u8 + 10u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 65u8 + 10u8) }
+    .None
+}
+
+/// Decodes `%XX` escapes, keeping malformed ones and invalid UTF-8 as replacement characters.
+pub fn percent_decode(s: str) -> str {
+    let bytes: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b == 37u8 && i + 2u64 < bytes.len {
+            let hi: Option<u8> = hex_val(bytes[i + 1u64])
+            let lo: Option<u8> = hex_val(bytes[i + 2u64])
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push(h * 16u8 + l)
+                i += 3u64
+            } else {
+                out.push(b)
+                i += 1u64
+            }
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses `runeexplorer://open?path=<percent-encoded absolute path>` and
+/// `runeexplorer://reveal?path=…`; anything else (another scheme or verb, a relative path) is
+/// `None`.
+pub fn parse_link(url: str) -> Option<Request> {
+    let scheme_split = try {
+        std.text.split_once(url, "://")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    if !std.text.eq_ignore_ascii_case(scheme_split.before, URL_SCHEME) { return .None }
+    let rest: str = scheme_split.after
+    let query_split = try {
+        std.text.split_once(rest, "?")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let verb: str = query_split.before.clone()
+    let query: str = query_split.after
+    let raw: Option<str> = .None
+    for pair in query.split("&") {
+        if pair.starts_with("path=") {
+            raw = .Some(percent_decode(pair[5u64..pair.len()]))
+            break
+        }
+    }
+    let .Some(path) = raw else { return .None }
+    if !std.path.is_abs(path) { return .None }
+    let end: u64 = verb.len()
+    while end > 0u64 && verb.byte(end - 1u64) == '/' { end -= 1u64 }
+    if verb[0u64..end] == "open" { return .Some(.Open { path }) }
+    if verb[0u64..end] == "reveal" { return .Some(.Reveal { path }) }
+    .None
+}
+
+/// The arguments `set_default` passes to `/usr/bin/defaults`.
+pub fn defaults_args(on: bool) -> Vec<str> {
+    if on {
+        ["write", "-g", "NSFileViewer", "-string", BUNDLE_ID]
+    } else {
+        ["delete", "-g", "NSFileViewer"]
+    }
+}
+
+/// The arguments `read_default` passes to `/usr/bin/defaults`.
+pub fn defaults_read_args() -> Vec<str> { ["read", "-g", "NSFileViewer"] }
+
+/// Whether a `defaults` error says the key is simply absent.
+pub fn is_missing_key(stderr: str) -> bool {
+    let text: str = std.text.ascii_lower_str(stderr)
+    std.text.contains(text, "does not exist")
+        || std.text.contains(text, "could not find key")
+        || std.text.contains(text, "no such key")
+}
+
+/// `read_default` with the `defaults` call supplied, for tests and other runners.
+pub fn read_mac_with(run: (Vec<str>) -> Result<str, str>) -> Result<str, str> {
+    match move run(defaults_read_args()) {
+        .Ok(id) => .Ok(move id),
+        .Err(why) => if is_missing_key(why) { .Ok(FINDER.clone()) } else { .Err(move why) },
+    }
+}
+
+/// `set_default` on macOS with the `defaults` call supplied.
+pub fn set_mac_with(run: (Vec<str>) -> Result<str, str>, on: bool) -> Result<(), str> {
+    match move run(defaults_args(on)) {
+        .Ok(_) => .Ok(()),
+        .Err(why) => if !on && is_missing_key(why) { .Ok(()) } else { .Err(move why) },
+    }
+}
+
+/// The arguments `xdg-mime` takes to read the folder handler.
+pub fn linux_query_args() -> Vec<str> { ["query", "default", MIME_DIRECTORY] }
+
+/// The arguments `xdg-mime` takes to make `desktop` the folder handler.
+pub fn linux_set_args(desktop: str) -> Vec<str> {
+    ["default", desktop.clone(), MIME_DIRECTORY]
+}
+
+/// `read_default` on Linux with the `xdg-mime` call supplied.
+pub fn read_linux_with(run: (Vec<str>) -> Result<str, str>) -> Result<str, str> {
+    match move run(linux_query_args()) {
+        .Ok(id) => .Ok(id.trim().clone()),
+        .Err(why) => .Err(move why),
+    }
+}
+
+/// Makes our desktop entry the Linux folder handler with `xdg-mime` supplied.
+pub fn enable_linux_with(run: (Vec<str>) -> Result<str, str>) -> Result<(), str> {
+    match move run(linux_set_args(LINUX_DESKTOP)) {
+        .Ok(_) => .Ok(()),
+        .Err(why) => .Err(move why),
+    }
+}
+
+priv fn exit_label(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "an unknown status",
+    }
+}
+
+/// Runs `program` with `args`, returning trimmed stdout or the error text.
+priv fn run_captured(program: str, args: Vec<str>) -> Result<str, str> needs { app.World } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => return .Err("Couldn’t run ${program}: ${e.kind.message()}"),
+    }
+    let ok: bool = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if ok { return .Ok(out.stdout.trim().clone()) }
+    let why: str = out.stderr.trim().clone()
+    if why.len() > 0u64 { .Err(why) } else { .Err("${program} exited with ${exit_label(out.status)}") }
+}
+
+priv fn run_xdg_mime(args: Vec<str>) -> Result<str, str> needs { app.World } {
+    run_captured("xdg-mime", args)
+}
+
+/// Reads who is the Default File Viewer now.
+pub fn read_default() -> Result<str, str> needs { app.World } {
+    match std.os.target() {
+        .MacOs => read_mac_with({ args => run_captured("/usr/bin/defaults", args) }),
+        .Linux => read_linux_with({ args => run_xdg_mime(args) }),
+        _ => .Err("The Default File Viewer is supported on macOS and Linux only."),
+    }
+}
+
+/// The user's mimeapps.list, where `xdg-mime default` writes.
+priv fn mimeapps_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) && xdg.starts_with("/") {
+        return .Some(std.path.join(xdg, "mimeapps.list"))
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+    .Some(std.path.join(std.path.join(home, ".config"), "mimeapps.list"))
+}
+
+/// Removes `desktop` for `mime` from a mimeapps.list, keeping other handlers and sections.
+pub fn strip_mime_entry(text: str, mime: str, desktop: str) -> str {
+    if text.len() == 0u64 { return "" }
+    let lines: Vec<str> = text.split("\n")
+    let out: Vec<str> = Vec.with_capacity<str>(lines.len())
+    let section: str = ""
+    let prefix: str = "${mime}="
+    for line in lines {
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
+            section = line[1u64..line.len() - 1u64].clone()
+            out.push(line.clone())
+            continue
+        }
+        let active: bool = section == "Default Applications" || section == "Added Associations"
+        if active && line.starts_with(prefix) {
+            let value: str = line[prefix.len()..line.len()].clone()
+            let trailing_semi: bool = value.ends_with(";")
+            let kept: Vec<str> = []
+            for item in value.split(";") {
+                if item.len() > 0u64 && item != desktop {
+                    kept.push(item.clone())
+                }
+            }
+            if kept.len() > 0u64 {
+                let joined: str = std.text.join(kept, ";")
+                let suffix: str = if trailing_semi { ";" } else { "" }
+                out.push("${mime}=${joined}${suffix}")
+            }
+            continue
+        }
+        out.push(line.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+/// Gives the Linux role back by removing our default entry; nothing to do when no file exists.
+priv fn clear_linux_default() -> Result<(), str> needs { app.World } {
+    let .Some(path) = mimeapps_path() else { return .Ok(()) }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => if e.kind is .NotFound {
+            return .Ok(())
+        } else {
+            return .Err(e.kind.message())
+        },
+    }
+    let text: str = std.text.from_utf8_lossy(bytes.view_of())
+    let next: str = strip_mime_entry(text, MIME_DIRECTORY, LINUX_DESKTOP)
+    if next == text { return .Ok(()) }
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(next).view_of())?
+    } catch {
+        e => return .Err(e.kind.message()),
+    }
+    .Ok(())
+}
+
+/// Makes Rune Explorer the Default File Viewer (`on`) or gives the role back.
+pub fn set_default(on: bool) -> Result<(), str> needs { app.World } {
+    match std.os.target() {
+        .MacOs => set_mac_with({ args => run_captured("/usr/bin/defaults", args) }, on),
+        .Linux => {
+            if on {
+                enable_linux_with({ args => run_xdg_mime(args) })
+            } else {
+                clear_linux_default()
+            }
+        },
+        _ => .Err("The Default File Viewer is supported on macOS and Linux only."),
+    }
+}
+
+/// The highest role the Default File Viewer id names: ours, else Finder or a known system
+/// handler, else another app and unknown.
+pub fn is_ours_id(current: str) -> Option<bool> {
+    if std.text.eq_ignore_ascii_case(current, BUNDLE_ID)
+        || std.text.eq_ignore_ascii_case(current, LINUX_DESKTOP) {
+        return .Some(true)
+    }
+    if std.text.eq_ignore_ascii_case(current, FINDER) { return .Some(false) }
+    .None
+}
+
+/// Who has the role, as the Settings page shows it.
+pub struct Viewer {
+    /// The id of the Default File Viewer, once it has been read.
+    pub current: Option<str> = .None
+    /// Why it couldn't be read or changed.
+    pub problem: Option<str> = .None
+    pub busy: bool = false
+}
+
+/// No id read yet.
+pub fn Viewer.new() -> Viewer { Viewer {} }
+
+/// Whether it is Rune Explorer, or else Finder; `None` for another app, or when unknown.
+pub fn Viewer.is_ours(v: Viewer) -> Option<bool> {
+    let .Some(current) = v.current else { return .None }
+    is_ours_id(current)
+}
+
+/// Takes in a read or change result; true when the Viewer changed.
+pub fn Viewer.apply(mut v: Viewer, move result: Result<str, str>) -> bool {
+    match move result {
+        .Ok(id) => {
+            let same: bool = match v.current {
+                .Some(old) => old == id,
+                .None => false,
+            }
+            if same && v.problem.is_none() { return false }
+            v.current = .Some(move id)
+            v.problem = .None
+            true
+        },
+        .Err(why) => {
+            let same: bool = match v.problem {
+                .Some(old) => old == why,
+                .None => false,
+            }
+            if same { return false }
+            v.problem = .Some(move why)
+            true
+        },
+    }
+}
+
+/// The event a worker sends for a read or change result.
+pub fn viewer_news(move result: Result<str, str>) -> app.News {
+    match move result {
+        .Ok(id) => .Viewer { ours: is_ours_id(id), problem: .None },
+        .Err(why) => .Viewer { ours: .None, problem: .Some(move why) },
+    }
+}
+
+/// Reads who is the Default File Viewer now, as worker news.
+pub fn read_viewer() -> app.News needs { app.World } { viewer_news(read_default()) }
+
+/// Changes the role then reads it again, as worker news.
+pub fn set_viewer(on: bool) -> app.News needs { app.World } {
+    match set_default(on) {
+        .Ok(_) => viewer_news(read_default()),
+        .Err(why) => .Viewer { ours: .None, problem: .Some(why) },
+    }
+}
+
+/// The command and arguments that open `path` in the system's handler.
+pub fn open_command(path: str) -> (str, Vec<str>) {
+    let program: str = match std.os.target() {
+        .MacOs => "open",
+        _ => "xdg-open",
+    }
+    let args: Vec<str> = [path.clone()]
+    (program, args)
+}
+
+/// Opens `path` with `run`, turning a failure into a Fault; for tests and other runners.
+pub fn open_path_with(
+    path: str, run: (str, Vec<str>) -> Result<str, str>
+) fails { app.Fault } {
+    let (program, args) = open_command(path)
+    match run(program, args) {
+        .Ok(_) => (),
+        .Err(why) => fail app.Fault.other("Couldn’t open “${path}”: ${why}"),
+    }
+}
+
+priv fn run_opener(program: str, args: Vec<str>) -> Result<str, str> needs { app.World } {
+    run_captured(program, args)
+}
+
+/// Opens `path` with the system's default app.
+pub fn open_path(path: str) needs { app.World } fails { app.Fault } {
+    open_path_with(path, run_opener)?
+}
+
+priv fn defaults_app(args: Vec<str>) -> Result<str, str> {
+    if args == defaults_read_args() { .Ok(BUNDLE_ID.clone()) } else { .Err("unexpected arguments") }
+}
+
+priv fn defaults_accept(args: Vec<str>) -> Result<str, str> { .Ok("") }
+
+priv fn defaults_missing(args: Vec<str>) -> Result<str, str> {
+    .Err("Domain/default pair of (kCFPreferencesAnyApplication, NSFileViewer) does not exist")
+}
+
+priv fn defaults_other_error(args: Vec<str>) -> Result<str, str> {
+    .Err("Defaults have not been changed.")
+}
+
+test "reveal_target_splits_folder_and_name" {
+    assert reveal_target("/Users/ana/Notes.txt") == ("/Users/ana", .Some("Notes.txt"))
+    assert reveal_target("/no/such/folder/file.txt") == ("/no/such/folder", .Some("file.txt"))
+    assert reveal_target("/Users/ana/Projects/") == ("/Users/ana", .Some("Projects"))
+}
+
+test "reveal_target_folds_dots_and_parents_lexically" {
+    assert reveal_target("/Users/ana/./Projects/../Notes.txt") == ("/Users/ana", .Some("Notes.txt"))
+    assert reveal_target("/Users/ana/Projects/.") == ("/Users/ana", .Some("Projects"))
+    assert reveal_target("/Users/ana/Projects/..") == ("/Users", .Some("ana"))
+    assert reveal_target("/tmp/../tmp/a/b") == ("/tmp/a", .Some("b"))
+    assert reveal_target("/a/b/..") == ("/", .Some("a"))
+}
+
+test "reveal_target_root_has_nothing_selected" {
+    assert reveal_target("/") == ("/", .None)
+    assert reveal_target("///") == ("/", .None)
+    assert reveal_target("/..") == ("/", .None)
+    assert reveal_target("/a/../..") == ("/", .None)
+}
+
+test "links_from_the_finder_extension" {
+    assert parse_link("runeexplorer://open?path=/Users/ana/My%20Folder")
+        == .Some(Request.Open { path: "/Users/ana/My Folder" })
+    assert parse_link("runeexplorer://reveal?path=%2Ftmp%2Fa%26b.txt")
+        == .Some(Request.Reveal { path: "/tmp/a&b.txt" })
+    assert parse_link("RuneExplorer://open/?x=1&path=/tmp")
+        == .Some(Request.Open { path: "/tmp" })
+    assert parse_link("runeexplorer://open?path=relative") == .None
+    assert parse_link("runeexplorer://delete?path=/tmp") == .None
+    assert parse_link("https://open?path=/tmp") == .None
+    assert parse_link("runeexplorer://open") == .None
+}
+
+test "percent_decode_keeps_malformed_escapes" {
+    assert percent_decode("a%20b.txt") == "a b.txt"
+    assert percent_decode("%2Ftmp%2Fa%26b") == "/tmp/a&b"
+    assert percent_decode("100%") == "100%"
+    assert percent_decode("%ZZ") == "%ZZ"
+    assert percent_decode("a+b") == "a+b"
+}
+
+test "defaults_args_for_on_and_off" {
+    assert defaults_args(true) == ["write", "-g", "NSFileViewer", "-string", BUNDLE_ID]
+    assert defaults_args(false) == ["delete", "-g", "NSFileViewer"]
+    assert defaults_read_args() == ["read", "-g", "NSFileViewer"]
+    assert BUNDLE_ID == "br.com.p4cs.RuneExplorer"
+}
+
+test "missing_key_errors_are_recognised" {
+    assert is_missing_key("Domain/default pair of (kCFPreferencesAnyApplication, NSFileViewer) does not exist")
+    assert is_missing_key("Could not find key 'NSFileViewer' in domain 'kCFPreferencesAnyApplication'.")
+    assert is_missing_key("No such key")
+    assert !is_missing_key("Defaults have not been changed.")
+}
+
+test "mac read and write handle a missing key" {
+    assert read_mac_with(defaults_app) == .Ok(BUNDLE_ID)
+    assert read_mac_with(defaults_missing) == .Ok(FINDER)
+    let other: Result<str, str> = read_mac_with(defaults_other_error)
+    assert other is .Err(why) && why == "Defaults have not been changed."
+    assert set_mac_with(defaults_accept, true) is .Ok(_)
+    assert set_mac_with(defaults_accept, false) is .Ok(_)
+    // Deleting an absent key is already the desired state.
+    assert set_mac_with(defaults_missing, false) is .Ok(_)
+    let on_missing: Result<(), str> = set_mac_with(defaults_missing, true)
+    assert on_missing is .Err(_)
+}
+
+test "linux xdg-mime arguments and output" {
+    assert linux_query_args() == ["query", "default", "inode/directory"]
+    assert linux_set_args(LINUX_DESKTOP) == ["default", "rune-explorer.desktop", "inode/directory"]
+    assert read_linux_with({ _ => .Ok("  nautilus.desktop\n") }) == .Ok("nautilus.desktop")
+    assert read_linux_with({ _ => .Ok("") }) == .Ok("")
+    let failed: Result<str, str> = read_linux_with({ _ => .Err("no xdg-mime") })
+    assert failed is .Err(why) && why == "no xdg-mime"
+    assert enable_linux_with({ args =>
+        if args == linux_set_args(LINUX_DESKTOP) { .Ok("") } else { .Err("wrong arguments") }
+    }) is .Ok(_)
+}
+
+test "is_ours_id knows both platforms" {
+    assert is_ours_id(BUNDLE_ID) == .Some(true)
+    assert is_ours_id("BR.COM.P4CS.RUNEEXPLORER") == .Some(true)
+    assert is_ours_id(LINUX_DESKTOP) == .Some(true)
+    assert is_ours_id(FINDER) == .Some(false)
+    assert is_ours_id("org.gnome.Nautilus.desktop") == .None
+    assert is_ours_id("") == .None
+}
+
+test "strip_mime_entry removes only our folder handler" {
+    let text: str = "[Default Applications]\ninode/directory=rune-explorer.desktop\nx-scheme-handler/x=other.desktop\n\n[Added Associations]\ninode/directory=rune-explorer.desktop;\n"
+    let next: str = strip_mime_entry(text, MIME_DIRECTORY, LINUX_DESKTOP)
+    assert next == "[Default Applications]\nx-scheme-handler/x=other.desktop\n\n[Added Associations]\n"
+    let shared: str = "[Default Applications]\ninode/directory=rune-explorer.desktop;org.gnome.Nautilus.desktop;\n"
+    assert strip_mime_entry(shared, MIME_DIRECTORY, LINUX_DESKTOP)
+        == "[Default Applications]\ninode/directory=org.gnome.Nautilus.desktop;\n"
+    let untouched: str = "[Default Applications]\ninode/directory=org.gnome.Nautilus.desktop\n"
+    assert strip_mime_entry(untouched, MIME_DIRECTORY, LINUX_DESKTOP) == untouched
+    assert strip_mime_entry("", MIME_DIRECTORY, LINUX_DESKTOP) == ""
+}
+
+test "mimeapps_path follows XDG_CONFIG_HOME then HOME" {
+    let xdg = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/x")])?
+    provide { std.sys.Env.Fixed(move xdg) } {
+        assert mimeapps_path() == .Some("/xdg/mimeapps.list")
+    }
+    let relative = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "rel"), ("HOME", "/home/x")])?
+    provide { std.sys.Env.Fixed(move relative) } {
+        assert mimeapps_path() == .Some("/home/x/.config/mimeapps.list")
+    }
+    let no_home = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "rel")])?
+    provide { std.sys.Env.Fixed(move no_home) } {
+        assert mimeapps_path() == .None
+    }
+}
+
+test "viewer tracks state and emits news" {
+    let v = Viewer.new()
+    assert v.is_ours() is .None
+    assert v.apply(.Ok(BUNDLE_ID.clone()))
+    assert v.current == .Some(BUNDLE_ID) && v.problem is .None
+    assert v.is_ours() == .Some(true)
+    assert !v.apply(.Ok(BUNDLE_ID.clone()))
+    assert v.apply(.Err("denied"))
+    assert v.problem == .Some("denied")
+    assert v.current == .Some(BUNDLE_ID)
+    assert !v.apply(.Err("denied"))
+    assert v.apply(.Ok(FINDER.clone()))
+    assert v.is_ours() == .Some(false) && v.problem is .None
+    assert viewer_news(.Ok(BUNDLE_ID.clone())) is .Viewer { ours, problem }
+        && ours == .Some(true) && problem is .None
+    assert viewer_news(.Err("bad")) is .Viewer { ours, problem }
+        && ours is .None && problem == .Some("bad")
+}
+
+test "open_command uses xdg-open on Linux and open on macOS" {
+    let mac: bool = std.os.target() is .MacOs
+    assert mac || std.os.target() is .Linux
+    let (program, args) = open_command("/tmp/a b.txt")
+    assert program == if mac { "open" } else { "xdg-open" }
+    assert args == ["/tmp/a b.txt"]
+}
+
+test "open_path_with reports a failed opener as a fault" {
+    let ok: bool = try {
+        open_path_with("/tmp/x", { program, args =>
+            if args == ["/tmp/x"] && program.len() > 0u64 { .Ok("") } else { .Err("bad args") }
+        })?
+        true
+    } catch {
+        app.Fault { .. } => false,
+    }
+    assert ok
+    let message: str = try {
+        open_path_with("/tmp/x", { _, _ => .Err("no opener") })?
+        ""
+    } catch {
+        app.Fault { message, .. } => message,
+    }
+    assert message.contains("no opener")
+    assert message.contains("/tmp/x")
+}

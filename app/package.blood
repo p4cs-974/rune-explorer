@@ -1,0 +1,37 @@
+Package {
+    name: "app"
+    version: "0.6.0"
+    entry: "app.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler, .Net, .Tty]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Scheduler, .Net, .Tty]
+    ffi: Ffi {
+        symbols: [
+            "blood_ui_*", "rex_*"
+            // POSIX
+            "mkfifo", "chmod", "flock", "lstat", "utimensat", "futimens", "realpath", "setpgid", "killpg"
+            // Linux
+            "renameat2", "ioctl", "copy_file_range", "getxattr", "setxattr", "listxattr", "removexattr", "statx", "statfs"
+            "lgetxattr", "lsetxattr", "llistxattr"
+            // macOS
+            "clonefile", "copyfile", "copyfile_state_*", "renamex_np", "getattrlistbulk", "setiopolicy_np",
+            "NSFileManager*", "objc_*", "sel_*"
+        ]
+        common: Link { c_sources: ["native/rex_fs.c", "zip_zlib.c"], c_flags: ["-std=c11", "-O2"] }
+        macos: Link {
+            c_sources: ["native/rex_fs_mac.m", "native/preview_mac.c"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Foundation", "ImageIO", "CoreGraphics", "CoreFoundation"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Path { path: "../pkg/ui" }, allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "pdf", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,961 @@
+/// The Operation Queue, the UI thread's side: each submitted request runs as one job on its own
+/// worker thread, so a job paused on a Name Clash holds up only itself. Creating a `Queue`
+/// starts nothing; the first `submit` asks for the first task.
+///
+/// Protocol: a job sends `Progress`, `Clash` and `Finished` news and wakes the UI; `on` takes
+/// those messages (cheap, no system calls), keeps each job's `JobStatus` current and returns
+/// finished outcomes. A job that meets a clash sends `Clash` and waits until `answer`; `cancel`
+/// asks its task to stop, which also ends a wait on a clash (it then stops as cancelled).
+namespace app.ops.queue
+
+/// A running job as the UI shows it.
+pub struct JobStatus {
+    pub id: app.TaskId
+    /// What it's doing, for the operations strip: "Copying 3 items to “Documents”".
+    pub title: str
+    pub direction: app.ops.Direction
+    pub progress: app.ops.Progress = app.ops.Progress {}
+    /// Set while the job waits for an answer.
+    pub clash: Option<app.ops.Clash> = .None
+    /// When the job started, in seconds since the app started.
+    pub started: f64 = 0.0
+    pub cancelled: bool = false
+}
+
+/// A finished job, as `on` returns it.
+pub struct Finished {
+    pub id: app.TaskId
+    pub direction: app.ops.Direction
+    /// How long it ran, in seconds, waiting on clashes included.
+    pub took: f64
+    pub outcome: app.ops.Outcome
+}
+
+pub struct Queue {
+    pub jobs: Vec<JobStatus> = []
+}
+
+/// Starts nothing.
+pub fn Queue.new() -> Queue { Queue {} }
+
+priv fn queue_what(items: Vec<str>) -> str {
+    if items.len() == 1 {
+        let one = app.leaf(items[0])
+        "“${one}”"
+    } else {
+        "${items.len()} items"
+    }
+}
+
+/// The title the operations strip shows for `request`.
+priv fn queue_title(request: app.ops.Request) -> str {
+    match request {
+        .Copy { items, into } => "Copying ${queue_what(items)} to “${app.leaf(into)}”",
+        .Move { items, into } => "Moving ${queue_what(items)} to “${app.leaf(into)}”",
+        .Duplicate { items } => "Duplicating ${queue_what(items)}",
+        .Rename { item, to } => "Renaming “${app.leaf(item)}” to “${to}”",
+        .BatchRename { items } => "Renaming ${items.len()} items",
+        .NewFolder { into } => "Creating a folder in “${app.leaf(into)}”",
+        .Compress { items, .. } => "Compressing ${queue_what(items)}",
+        .Extract { items } => "Extracting ${queue_what(items)}",
+        .Trash { items } => "Moving ${queue_what(items)} to the Trash",
+        .Delete { items } => "Deleting ${queue_what(items)}",
+        .Revert(record) => "Reversing ${record.label}",
+    }
+}
+
+/// Starts `request` as a job on its own thread and returns its id. `direction` says what the
+/// Undo History does with its steps when it finishes; it doesn't change how it runs.
+pub fn Queue.submit(
+    mut q: Queue, move request: app.ops.Request, direction: app.ops.Direction, mut tx: app.Tx
+) -> app.TaskId {
+    let title = queue_title(request)
+    let started = tx.now
+    let task = tx.start(.Operation(move request))
+    q.jobs.push(JobStatus {
+        id: task, title, direction, progress: app.ops.Progress {}, clash: .None, started,
+    })
+    task
+}
+
+/// Takes one news item from job `task`: updates its status and returns it when it finishes.
+pub fn Queue.on(mut q: Queue, task: app.TaskId, move news: app.News, now: f64) -> Option<Finished> {
+    match move news {
+        .Progress(progress) => {
+            for i in 0..q.jobs.len() {
+                if q.jobs[i].id == task {
+                    q.jobs[i].progress = progress
+                    break
+                }
+            }
+            .None
+        }
+        .Clash(clash) => {
+            for i in 0..q.jobs.len() {
+                if q.jobs[i].id == task {
+                    if !q.jobs[i].cancelled { q.jobs[i].clash = .Some(clash) }
+                    break
+                }
+            }
+            .None
+        }
+        .Finished(outcome) => {
+            let at: Option<u64> = .None
+            for i in 0..q.jobs.len() {
+                if q.jobs[i].id == task { at = .Some(i); break }
+            }
+            if at is .Some(i) {
+                let job: JobStatus = q.jobs.remove(i) catch { std.NotFound { .. } => return .None }
+                let id = job.id
+                let direction = job.direction
+                let started = job.started
+                .Some(Finished { id, direction, took: now - started, outcome: move outcome })
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Answers job `task`'s pending clash; nothing if it has none.
+pub fn Queue.answer(mut q: Queue, task: app.TaskId, answer: app.ops.Answer, mut tx: app.Tx) {
+    for i in 0..q.jobs.len() {
+        if q.jobs[i].id == task && q.jobs[i].clash is .Some(_) {
+            q.jobs[i].clash = .None
+            tx.effects.push(.Answer { task, answer })
+            return
+        }
+    }
+}
+
+/// Asks job `task` to stop at its next check (between items, during large files, or at once
+/// if it waits on a clash). It still finishes with the steps it made (`cancelled` set).
+pub fn Queue.cancel(mut q: Queue, task: app.TaskId, mut tx: app.Tx) {
+    for i in 0..q.jobs.len() {
+        if q.jobs[i].id == task {
+            q.jobs[i].cancelled = true
+            q.jobs[i].clash = .None
+            tx.cancel(task)
+            return
+        }
+    }
+}
+
+/// Cancels every job, for quitting.
+pub fn Queue.cancel_all(mut q: Queue, mut tx: app.Tx) {
+    let ids: Vec<app.TaskId> = []
+    for job in q.jobs { ids.push(job.id) }
+    for id in ids { q.cancel(id, mut tx) }
+}
+
+/// Running jobs, oldest first.
+pub fn Queue.jobs(q: Queue) -> [JobStatus] { q.jobs.view_of() }
+
+/// The oldest job waiting on a clash.
+pub fn Queue.pending_clash(q: Queue) -> Option<(app.TaskId, app.ops.Clash)> {
+    for job in q.jobs {
+        if job.clash is .Some(clash) {
+            return .Some((job.id, clash.clone()))
+        }
+    }
+    .None
+}
+
+priv fn queue_test_fid(ino: u64) -> app.ops.FileId {
+    app.ops.FileId { dev: 1, ino, size: 0, mtime_ns: 0 }
+}
+
+priv fn queue_test_tx(now: f64) -> app.Tx {
+    let tx = app.Tx.new()
+    tx.now = now
+    tx
+}
+
+priv fn queue_test_clash(
+    name: str, into: str, incoming_is_dir: bool, existing_is_dir: bool
+) -> app.ops.Clash {
+    app.ops.Clash {
+        name: name.clone(), into: into.clone(), incoming_is_dir, existing_is_dir
+    }
+}
+
+priv fn queue_test_take(move got: Option<Finished>) -> Finished {
+    let .Some(done) = move got else {
+        assert false
+        return Finished {
+            id: app.TaskId { n: 0 }
+            direction: app.ops.Direction.Forward
+            took: 0.0
+            outcome: app.ops.Outcome {}
+        }
+    }
+    done
+}
+
+priv fn queue_test_finish(
+    mut q: Queue, task: app.TaskId, move outcome: app.ops.Outcome, now: f64
+) -> Finished {
+    let got = q.on(task, .Finished(move outcome), now)
+    queue_test_take(move got)
+}
+
+priv fn queue_test_pending(q: Queue) -> (app.TaskId, app.ops.Clash) {
+    let got = q.pending_clash()
+    let .Some(pair) = got else {
+        assert false
+        return (app.TaskId { n: 0 }, queue_test_clash("", "", false, false))
+    }
+    pair
+}
+
+priv fn queue_test_start_task(tx: app.Tx, at: u64) -> app.TaskId {
+    match tx.effects[at] {
+        .Start { task, .. } => task,
+        _ => app.TaskId { n: 0 },
+    }
+}
+
+priv fn queue_test_start_is_operation(tx: app.Tx, at: u64) -> bool {
+    match tx.effects[at] {
+        .Start { job, .. } => job is .Operation(_),
+        _ => false,
+    }
+}
+
+priv fn queue_test_answer_effect(
+    tx: app.Tx, at: u64, task: app.TaskId, answer: app.ops.Answer
+) -> bool {
+    match tx.effects[at] {
+        .Answer { task: t, answer: a } => t == task && a == answer,
+        _ => false,
+    }
+}
+
+priv fn queue_test_cancel_effect(tx: app.Tx, at: u64, task: app.TaskId) -> bool {
+    match tx.effects[at] {
+        .Cancel(t) => t == task,
+        _ => false,
+    }
+}
+
+test "titles_describe_each_request" {
+    let q = Queue.new()
+    let tx = queue_test_tx(0.0)
+    let one: Vec<str> = ["/root/a.txt"]
+    let two: Vec<str> = ["/root/a.txt", "/root/b.txt"]
+    let one_items: Vec<str> = ["/root/a.txt"]
+    let two_items: Vec<str> = ["/root/a.txt", "/root/b.txt"]
+    let dup_one: Vec<str> = ["/root/a.txt"]
+    let dup_two: Vec<str> = ["/root/a.txt", "/root/b.txt"]
+    let batch: Vec<(str, str)> = [("/root/a.txt", "A.txt"), ("/root/b.txt", "B.txt")]
+    let compress_two: Vec<str> = ["/root/a.txt", "/root/b.txt"]
+    let extract: Vec<str> = ["/root/a.zip"]
+    let trash: Vec<str> = ["/root/a.txt"]
+    let del: Vec<str> = ["/root/a.txt", "/root/b.txt"]
+    let record = app.ops.Record { label: "Copy", steps: [] }
+    q.submit(app.ops.Request.Copy { items: move one, into: "/root/to" }, .Forward, mut tx)
+    q.submit(app.ops.Request.Copy { items: move two, into: "/root/to" }, .Forward, mut tx)
+    q.submit(app.ops.Request.Move { items: move one_items, into: "/root/to" }, .Forward, mut tx)
+    q.submit(app.ops.Request.Move { items: move two_items, into: "/root/to" }, .Forward, mut tx)
+    q.submit(app.ops.Request.Duplicate { items: move dup_one }, .Forward, mut tx)
+    q.submit(app.ops.Request.Duplicate { items: move dup_two }, .Forward, mut tx)
+    q.submit(app.ops.Request.Rename { item: "/root/a.txt", to: "b.txt" }, .Forward, mut tx)
+    q.submit(app.ops.Request.BatchRename { items: move batch }, .Forward, mut tx)
+    q.submit(app.ops.Request.NewFolder { into: "/root/to" }, .Forward, mut tx)
+    q.submit(app.ops.Request.Compress { items: move compress_two, into: "/root" }, .Forward, mut tx)
+    q.submit(app.ops.Request.Extract { items: move extract }, .Forward, mut tx)
+    q.submit(app.ops.Request.Trash { items: move trash }, .Forward, mut tx)
+    q.submit(app.ops.Request.Delete { items: move del }, .Forward, mut tx)
+    q.submit(app.ops.Request.Revert(move record), .Undo, mut tx)
+    assert q.jobs().len() == 14
+    assert q.jobs()[0].title == "Copying “a.txt” to “to”"
+    assert q.jobs()[1].title == "Copying 2 items to “to”"
+    assert q.jobs()[2].title == "Moving “a.txt” to “to”"
+    assert q.jobs()[3].title == "Moving 2 items to “to”"
+    assert q.jobs()[4].title == "Duplicating “a.txt”"
+    assert q.jobs()[5].title == "Duplicating 2 items"
+    assert q.jobs()[6].title == "Renaming “a.txt” to “b.txt”"
+    assert q.jobs()[7].title == "Renaming 2 items"
+    assert q.jobs()[8].title == "Creating a folder in “to”"
+    assert q.jobs()[9].title == "Compressing 2 items"
+    assert q.jobs()[10].title == "Extracting “a.zip”"
+    assert q.jobs()[11].title == "Moving “a.txt” to the Trash"
+    assert q.jobs()[12].title == "Deleting 2 items"
+    assert q.jobs()[13].title == "Reversing Copy"
+    assert q.jobs()[13].direction == .Undo
+    assert tx.effects.len() == 14
+}
+
+test "copies_in_the_same_folder_take_finders_names_and_never_ask" {
+    let q = Queue.new()
+    let h = app.ops.undo.History.new()
+    let tx = queue_test_tx(10.0)
+    let items: Vec<str> = ["/root/a.txt", "/root/dir"]
+    let dup = q.submit(app.ops.Request.Duplicate { items: move items }, .Forward, mut tx)
+    assert dup.n == 1
+    assert tx.effects.len() == 1
+    assert queue_test_start_task(tx, 0) == dup
+    assert queue_test_start_is_operation(tx, 0)
+    assert q.jobs().len() == 1
+    assert q.jobs()[0].id == dup
+    assert q.jobs()[0].title == "Duplicating 2 items"
+    assert q.jobs()[0].direction == .Forward
+    assert q.jobs()[0].progress == app.ops.Progress {}
+    assert q.jobs()[0].clash is .None
+    assert q.jobs()[0].started == 10.0
+    assert q.on(dup, .Notice { text: "not an operation" }, 10.1) is .None
+    let progress = app.ops.Progress { items_done: 1, items_total: 2 }
+    assert q.on(dup, .Progress(progress), 10.15) is .None
+    assert q.jobs()[0].progress == progress
+    let unknown = app.TaskId { n: 99 }
+    assert q.on(unknown, .Progress(app.ops.Progress {}), 10.2) is .None
+    assert q.on(unknown, .Clash(queue_test_clash("x", "/", false, false)), 10.2) is .None
+    assert q.on(unknown, .Finished(app.ops.Outcome {}), 10.2) is .None
+    assert q.jobs()[0].progress == progress
+    let outcome = app.ops.Outcome {
+        label: "Duplicate"
+        steps: [
+            app.ops.Step.Copied { to: "/root/a copy.txt", id: queue_test_fid(11) },
+            app.ops.Step.Copied { to: "/root/dir copy", id: queue_test_fid(12) },
+        ]
+        placed: ["/root/a copy.txt", "/root/dir copy"]
+    }
+    let done = queue_test_finish(mut q, dup, move outcome, 10.5)
+    let Finished { id, direction, took, outcome } = move done
+    assert id == dup
+    assert direction == .Forward
+    assert took == 0.5
+    assert outcome.steps.len() == 2
+    assert q.jobs().len() == 0
+    assert q.pending_clash() is .None
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .Some("Duplicate")
+
+    tx.now = 11.0
+    let one: Vec<str> = ["/root/a.txt"]
+    let copy = q.submit(app.ops.Request.Copy { items: move one, into: "/root" }, .Forward, mut tx)
+    assert q.jobs()[0].title == "Copying “a.txt” to “root”"
+    let copied = app.ops.Outcome {
+        label: "Copy"
+        steps: [app.ops.Step.Copied { to: "/root/a copy 2.txt", id: queue_test_fid(13) }]
+        placed: ["/root/a copy 2.txt"]
+    }
+    let done = queue_test_finish(mut q, copy, move copied, 11.25)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Forward
+    h.settle(direction, move outcome)
+
+    for i in 0..2 {
+        let record = h.take_undo() ?? app.ops.Record { label: "", steps: [] }
+        let label = record.label.clone()
+        let want_label = if i == 0 { "Copy" } else { "Duplicate" }
+        assert label == want_label
+        tx.now = 12.0
+        let rev = q.submit(app.ops.Request.Revert(move record), .Undo, mut tx)
+        assert q.jobs()[0].title == "Reversing ${label}"
+        let steps: Vec<app.ops.Step> = [
+            app.ops.Step.Trashed { from: "/root/to", in_trash: "/Trash/x", id: queue_test_fid(20) },
+        ]
+        let outcome = app.ops.Outcome { label: label.clone(), steps: move steps }
+        let done = queue_test_finish(mut q, rev, move outcome, 12.5)
+        let Finished { id, direction, took, outcome } = move done
+        assert id == rev && direction == .Undo && took == 0.5
+        h.settle(direction, move outcome)
+    }
+    assert h.undo_label() is .None
+    assert h.redo_label() is .Some("Duplicate")
+
+    let redo_record = h.take_redo() ?? app.ops.Record { label: "", steps: [] }
+    assert redo_record.label == "Duplicate"
+    tx.now = 13.0
+    let rev = q.submit(app.ops.Request.Revert(move redo_record), .Redo, mut tx)
+    assert q.jobs()[0].title == "Reversing Duplicate"
+    let redone = app.ops.Outcome {
+        label: "Duplicate"
+        steps: [app.ops.Step.Copied { to: "/root/a copy.txt", id: queue_test_fid(30) }]
+    }
+    let done = queue_test_finish(mut q, rev, move redone, 13.5)
+    let Finished { id, direction, took, outcome } = move done
+    assert id == rev && direction == .Redo && took == 0.5
+    assert outcome.steps.len() == 1
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .Some("Duplicate")
+    assert h.redo_label() is .Some("Copy")
+}
+
+test "each_answer_to_a_clash_and_its_undo" {
+    for choice in [app.ops.Choice.KeepBoth, .Replace, .Skip] {
+        let q = Queue.new()
+        let h = app.ops.undo.History.new()
+        let tx = queue_test_tx(1.0)
+        let items: Vec<str> = ["/root/a.txt"]
+        let task = q.submit(app.ops.Request.Copy { items: move items, into: "/root/to" }, .Forward, mut tx)
+        assert q.jobs()[0].title == "Copying “a.txt” to “to”"
+        assert q.on(task, .Clash(queue_test_clash("a.txt", "/root/to", false, false)), 1.1) is .None
+        let (asked_id, clash) = queue_test_pending(q)
+        assert asked_id == task
+        assert clash.name == "a.txt"
+        assert !clash.can_merge()
+        let answer = app.ops.Answer { choice: choice, apply_to_all: false }
+        q.answer(task, answer, mut tx)
+        assert tx.effects.len() == 2
+        assert queue_test_answer_effect(tx, 1, task, answer)
+        assert q.pending_clash() is .None
+        q.answer(task, answer, mut tx)
+        assert tx.effects.len() == 2
+        let steps: Vec<app.ops.Step> = match choice {
+            .KeepBoth => [app.ops.Step.Copied { to: "/root/to/a 2.txt", id: queue_test_fid(2) }],
+            .Replace => [
+                app.ops.Step.Trashed { from: "/root/to/a.txt", in_trash: "/Trash/a.txt", id: queue_test_fid(3) },
+                app.ops.Step.Copied { to: "/root/to/a.txt", id: queue_test_fid(4) },
+            ],
+            _ => [],
+        }
+        let want_steps: u64 = if choice == .Skip { 0 } else if choice == .Replace { 2 } else { 1 }
+        let outcome = app.ops.Outcome { label: "Copy", steps: move steps }
+        let done = queue_test_finish(mut q, task, move outcome, 1.5)
+        let Finished { direction, outcome, .. } = move done
+        assert direction == .Forward
+        assert outcome.steps.len() == want_steps
+        assert q.jobs().len() == 0
+        h.settle(direction, move outcome)
+        if choice != .Skip {
+            let record = h.take_undo() ?? app.ops.Record { label: "", steps: [] }
+            assert record.label == "Copy"
+            tx.now = 2.0
+            let rev = q.submit(app.ops.Request.Revert(move record), .Undo, mut tx)
+            let undo_out = app.ops.Outcome {
+                label: "Copy"
+                steps: [
+                    app.ops.Step.Trashed { from: "/root/to/a 2.txt", in_trash: "/Trash/y", id: queue_test_fid(5) },
+                ]
+            }
+            let done = queue_test_finish(mut q, rev, move undo_out, 2.5)
+            let Finished { direction, outcome, .. } = move done
+            assert direction == .Undo
+            h.settle(direction, move outcome)
+            assert h.redo_label() is .Some("Copy")
+        } else {
+            assert h.undo_label() is .None
+            assert h.redo_label() is .None
+        }
+    }
+}
+
+test "apply_to_all_answers_the_rest_but_only_folders_merge" {
+    let q = Queue.new()
+    let tx = queue_test_tx(0.0)
+    let h = app.ops.undo.History.new()
+    let items: Vec<str> = ["/root/a", "/root/b", "/root/c"]
+    let copy = q.submit(app.ops.Request.Copy { items: move items, into: "/root/to" }, .Forward, mut tx)
+    assert q.jobs()[0].title == "Copying 3 items to “to”"
+    assert q.on(copy, .Clash(queue_test_clash("a", "/root/to", false, false)), 0.1) is .None
+    let (first_id, first_clash) = queue_test_pending(q)
+    assert first_id == copy && first_clash.name == "a"
+    let skip = app.ops.Answer { choice: .Skip, apply_to_all: false }
+    q.answer(copy, skip, mut tx)
+    assert queue_test_answer_effect(tx, 1, copy, skip)
+    assert q.pending_clash() is .None
+    assert q.on(copy, .Clash(queue_test_clash("b", "/root/to", false, false)), 0.2) is .None
+    let (second_id, second_clash) = queue_test_pending(q)
+    assert second_id == copy && second_clash.name == "b"
+    let keep_all = app.ops.Answer { choice: .KeepBoth, apply_to_all: true }
+    q.answer(copy, keep_all, mut tx)
+    assert tx.effects.len() == 3
+    assert queue_test_answer_effect(tx, 1, copy, skip)
+    assert queue_test_answer_effect(tx, 2, copy, keep_all)
+    assert q.pending_clash() is .None
+    let outcome = app.ops.Outcome {
+        label: "Copy"
+        steps: [app.ops.Step.Copied { to: "/root/to/b 2", id: queue_test_fid(2) }]
+    }
+    let done = queue_test_finish(mut q, copy, move outcome, 0.5)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Forward
+    assert outcome.steps.len() == 1
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .Some("Copy")
+
+    let q2 = Queue.new()
+    let tx2 = queue_test_tx(1.0)
+    let h2 = app.ops.undo.History.new()
+    let move_items: Vec<str> = ["/root/d"]
+    let mv = q2.submit(app.ops.Request.Move { items: move move_items, into: "/root/to" }, .Forward, mut tx2)
+    assert q2.jobs()[0].title == "Moving “d” to “to”"
+    assert q2.on(mv, .Clash(queue_test_clash("d", "/root/to", true, true)), 1.1) is .None
+    let (dir_id, dir_clash) = queue_test_pending(q2)
+    assert dir_id == mv && dir_clash.can_merge()
+    let merge_all = app.ops.Answer { choice: .Merge, apply_to_all: true }
+    q2.answer(mv, merge_all, mut tx2)
+    assert queue_test_answer_effect(tx2, 1, mv, merge_all)
+    assert q2.pending_clash() is .None
+    assert q2.on(mv, .Clash(queue_test_clash("same", "/root/to/d", false, false)), 1.2) is .None
+    let (file_id, file_clash) = queue_test_pending(q2)
+    assert file_id == mv && !file_clash.can_merge()
+    let replace = app.ops.Answer { choice: .Replace, apply_to_all: false }
+    q2.answer(mv, replace, mut tx2)
+    assert tx2.effects.len() == 3
+    assert queue_test_answer_effect(tx2, 2, mv, replace)
+    assert q2.pending_clash() is .None
+    let mv_out = app.ops.Outcome {
+        label: "Move"
+        steps: [
+            app.ops.Step.Moved {
+                from: "/root/d/sub/x", to: "/root/to/d/sub/x", id: queue_test_fid(5)
+            },
+            app.ops.Step.Removed { path: "/root/d", id: queue_test_fid(6) },
+        ]
+    }
+    let done = queue_test_finish(mut q2, mv, move mv_out, 1.5)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Forward && outcome.steps.len() == 2
+    h2.settle(direction, move outcome)
+    assert h2.undo_label() is .Some("Move")
+
+    let record = h2.take_undo() ?? app.ops.Record { label: "", steps: [] }
+    tx2.now = 2.0
+    let rev = q2.submit(app.ops.Request.Revert(move record), .Undo, mut tx2)
+    let undo_out = app.ops.Outcome {
+        label: "Move"
+        steps: [
+            app.ops.Step.Moved {
+                from: "/root/to/d/same", to: "/root/d/same", id: queue_test_fid(7)
+            },
+        ]
+    }
+    let done = queue_test_finish(mut q2, rev, move undo_out, 2.25)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Undo
+    h2.settle(direction, move outcome)
+    assert h2.redo_label() is .Some("Move")
+
+    let redo_rec = h2.take_redo() ?? app.ops.Record { label: "", steps: [] }
+    tx2.now = 3.0
+    let rv2 = q2.submit(app.ops.Request.Revert(move redo_rec), .Redo, mut tx2)
+    let redo_out = app.ops.Outcome {
+        label: "Move"
+        steps: [
+            app.ops.Step.Moved {
+                from: "/root/d/same", to: "/root/to/d/same", id: queue_test_fid(8)
+            },
+        ]
+    }
+    let done = queue_test_finish(mut q2, rv2, move redo_out, 3.5)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Redo
+    h2.settle(direction, move outcome)
+    assert h2.undo_label() is .Some("Move")
+    assert h2.redo_label() is .None
+}
+
+test "rename_refuses_taken_and_invalid_names_but_allows_a_case_change" {
+    let q = Queue.new()
+    let tx = queue_test_tx(5.0)
+    let h = app.ops.undo.History.new()
+    for bad in ["b.txt", "B.TXT", "", "x/y", ".."] {
+        tx.now = 5.0
+        let rename = q.submit(
+            app.ops.Request.Rename { item: "/root/a.txt", to: bad.clone() }, .Forward, mut tx
+        )
+        assert q.jobs()[0].title == "Renaming “a.txt” to “${bad}”"
+        let outcome = app.ops.Outcome { label: "Rename", refused: .Some("name refused") }
+        let done = queue_test_finish(mut q, rename, move outcome, 5.5)
+        let Finished { id, direction, outcome, .. } = move done
+        assert id == rename && direction == .Forward
+        assert outcome.refused is .Some(_)
+        assert outcome.steps.len() == 0
+        h.settle(direction, move outcome)
+        assert h.undo_label() is .None
+        assert q.jobs().len() == 0
+    }
+
+    tx.now = 6.0
+    let good = q.submit(
+        app.ops.Request.Rename { item: "/root/a.txt", to: "A.txt" }, .Forward, mut tx
+    )
+    assert q.jobs()[0].title == "Renaming “a.txt” to “A.txt”"
+    let outcome = app.ops.Outcome {
+        label: "Rename"
+        steps: [app.ops.Step.Moved { from: "/root/a.txt", to: "/root/A.txt", id: queue_test_fid(1) }]
+        placed: ["/root/A.txt"]
+    }
+    let done = queue_test_finish(mut q, good, move outcome, 6.5)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Forward && outcome.steps.len() == 1
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .Some("Rename")
+
+    let record = h.take_undo() ?? app.ops.Record { label: "", steps: [] }
+    assert record.label == "Rename"
+    tx.now = 7.0
+    let rev = q.submit(app.ops.Request.Revert(move record), .Undo, mut tx)
+    assert q.jobs()[0].title == "Reversing Rename"
+    let undo_out = app.ops.Outcome {
+        label: "Rename"
+        steps: [app.ops.Step.Moved { from: "/root/A.txt", to: "/root/a.txt", id: queue_test_fid(1) }]
+    }
+    let done = queue_test_finish(mut q, rev, move undo_out, 7.5)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Undo
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .None
+    assert h.redo_label() is .Some("Rename")
+}
+
+test "a_whole_session_undoes_and_redoes" {
+    let q = Queue.new()
+    let tx = queue_test_tx(0.0)
+    let h = app.ops.undo.History.new()
+    let newf = q.submit(app.ops.Request.NewFolder { into: "/root" }, .Forward, mut tx)
+    assert q.jobs()[0].title == "Creating a folder in “root”"
+    let o1 = app.ops.Outcome {
+        label: "New Folder"
+        steps: [app.ops.Step.Created { path: "/root/untitled folder", id: queue_test_fid(10) }]
+        placed: ["/root/untitled folder"]
+    }
+    let done = queue_test_finish(mut q, newf, move o1, 0.25)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Forward
+    h.settle(direction, move outcome)
+
+    tx.now = 1.0
+    let ren = q.submit(
+        app.ops.Request.Rename { item: "/root/untitled folder", to: "box" }, .Forward, mut tx
+    )
+    assert q.jobs()[0].title == "Renaming “untitled folder” to “box”"
+    let o2 = app.ops.Outcome {
+        label: "Rename"
+        steps: [app.ops.Step.Moved {
+            from: "/root/untitled folder", to: "/root/box", id: queue_test_fid(10)
+        }]
+        placed: ["/root/box"]
+    }
+    let done = queue_test_finish(mut q, ren, move o2, 1.25)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Forward
+    h.settle(direction, move outcome)
+
+    tx.now = 2.0
+    let move_items: Vec<str> = ["/root/a.txt"]
+    let mv = q.submit(app.ops.Request.Move { items: move move_items, into: "/root/box" }, .Forward, mut tx)
+    assert q.jobs()[0].title == "Moving “a.txt” to “box”"
+    let o3 = app.ops.Outcome {
+        label: "Move"
+        steps: [app.ops.Step.Moved {
+            from: "/root/a.txt", to: "/root/box/a.txt", id: queue_test_fid(11)
+        }]
+        placed: ["/root/box/a.txt"]
+    }
+    let done = queue_test_finish(mut q, mv, move o3, 2.25)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Forward
+    h.settle(direction, move outcome)
+
+    tx.now = 3.0
+    let trash_items: Vec<str> = ["/root/box/a.txt"]
+    let trash = q.submit(app.ops.Request.Trash { items: move trash_items }, .Forward, mut tx)
+    assert q.jobs()[0].title == "Moving “a.txt” to the Trash"
+    let o4 = app.ops.Outcome {
+        label: "Move to Trash"
+        steps: [app.ops.Step.Trashed {
+            from: "/root/box/a.txt", in_trash: "/Trash/a.txt", id: queue_test_fid(11)
+        }]
+    }
+    let done = queue_test_finish(mut q, trash, move o4, 3.25)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Forward
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .Some("Move to Trash")
+    assert h.redo_label() is .None
+
+    for _cycle in 0..2 {
+        for i in 0..4 {
+            let record = h.take_undo() ?? app.ops.Record { label: "", steps: [] }
+            let label = record.label.clone()
+            let want_label = match i {
+                0 => "Move to Trash",
+                1 => "Move",
+                2 => "Rename",
+                _ => "New Folder",
+            }
+            assert label == want_label
+            tx.now = 10.0
+            let rev = q.submit(app.ops.Request.Revert(move record), .Undo, mut tx)
+            assert q.jobs()[0].title == "Reversing ${label}"
+            let steps: Vec<app.ops.Step> = match i {
+                0 => [app.ops.Step.Untrashed {
+                    in_trash: "/Trash/a.txt", to: "/root/box/a.txt", id: queue_test_fid(11)
+                }],
+                1 => [app.ops.Step.Moved {
+                    from: "/root/box/a.txt", to: "/root/a.txt", id: queue_test_fid(11)
+                }],
+                2 => [app.ops.Step.Moved {
+                    from: "/root/box", to: "/root/untitled folder", id: queue_test_fid(10)
+                }],
+                _ => [app.ops.Step.Removed {
+                    path: "/root/untitled folder", id: queue_test_fid(10)
+                }],
+            }
+            let outcome = app.ops.Outcome { label: label.clone(), steps: move steps }
+            let done = queue_test_finish(mut q, rev, move outcome, 10.5)
+            let Finished { id, direction, took, outcome } = move done
+            assert id == rev && direction == .Undo && took == 0.5
+            assert outcome.steps.len() == 1
+            h.settle(direction, move outcome)
+        }
+        assert h.undo_label() is .None
+        assert h.redo_label() is .Some("New Folder")
+
+        for i in 0..4 {
+            let record = h.take_redo() ?? app.ops.Record { label: "", steps: [] }
+            let label = record.label.clone()
+            let want_label = match i {
+                0 => "New Folder",
+                1 => "Rename",
+                2 => "Move",
+                _ => "Move to Trash",
+            }
+            assert label == want_label
+            tx.now = 20.0
+            let rev = q.submit(app.ops.Request.Revert(move record), .Redo, mut tx)
+            assert q.jobs()[0].title == "Reversing ${label}"
+            let steps: Vec<app.ops.Step> = match i {
+                0 => [app.ops.Step.Created {
+                    path: "/root/untitled folder", id: queue_test_fid(10)
+                }],
+                1 => [app.ops.Step.Moved {
+                    from: "/root/untitled folder", to: "/root/box", id: queue_test_fid(10)
+                }],
+                2 => [app.ops.Step.Moved {
+                    from: "/root/a.txt", to: "/root/box/a.txt", id: queue_test_fid(11)
+                }],
+                _ => [app.ops.Step.Trashed {
+                    from: "/root/box/a.txt", in_trash: "/Trash/a.txt", id: queue_test_fid(11)
+                }],
+            }
+            let outcome = app.ops.Outcome { label: label.clone(), steps: move steps }
+            let done = queue_test_finish(mut q, rev, move outcome, 20.5)
+            let Finished { direction, outcome, .. } = move done
+            assert direction == .Redo
+            h.settle(direction, move outcome)
+        }
+        assert h.undo_label() is .Some("Move to Trash")
+        assert h.redo_label() is .None
+    }
+}
+
+test "undo_leaves_alone_what_something_else_changed" {
+    let q = Queue.new()
+    let tx = queue_test_tx(1.0)
+    let h = app.ops.undo.History.new()
+    let items: Vec<str> = ["/root/a", "/root/b", "/root/c"]
+    let mv = q.submit(app.ops.Request.Move { items: move items, into: "/root/to" }, .Forward, mut tx)
+    let forward_steps: Vec<app.ops.Step> = [
+        app.ops.Step.Moved { from: "/root/a", to: "/root/to/a", id: queue_test_fid(1) },
+        app.ops.Step.Moved { from: "/root/b", to: "/root/to/b", id: queue_test_fid(2) },
+        app.ops.Step.Moved { from: "/root/c", to: "/root/to/c", id: queue_test_fid(3) },
+    ]
+    let outcome = app.ops.Outcome { label: "Move", steps: move forward_steps }
+    let done = queue_test_finish(mut q, mv, move outcome, 1.5)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Forward
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .Some("Move")
+
+    let record = h.take_undo() ?? app.ops.Record { label: "", steps: [] }
+    tx.now = 2.0
+    let rev = q.submit(app.ops.Request.Revert(move record), .Undo, mut tx)
+    let skipped: Vec<(str, str)> = [
+        ("/root/to/c", "something else is there now"),
+        ("/root/to/b", "it’s no longer there"),
+        ("/root/to/a", "it has changed since"),
+    ]
+    let undo_out = app.ops.Outcome { label: "Move", skipped: skipped.clone() }
+    let done = queue_test_finish(mut q, rev, move undo_out, 2.5)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Undo
+    assert outcome.skipped == skipped
+    assert outcome.steps.len() == 0
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .None
+    assert h.redo_label() is .None
+
+    tx.now = 3.0
+    let newf = q.submit(app.ops.Request.NewFolder { into: "/root" }, .Forward, mut tx)
+    let created = app.ops.Outcome {
+        label: "New Folder"
+        steps: [app.ops.Step.Created { path: "/root/untitled folder", id: queue_test_fid(4) }]
+        placed: ["/root/untitled folder"]
+    }
+    let done = queue_test_finish(mut q, newf, move created, 3.5)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Forward
+    h.settle(direction, move outcome)
+    let record2 = h.take_undo() ?? app.ops.Record { label: "", steps: [] }
+    tx.now = 4.0
+    let rev2 = q.submit(app.ops.Request.Revert(move record2), .Undo, mut tx)
+    let kept: Vec<(str, str)> = [("/root/untitled folder", "it’s no longer empty")]
+    let undo2 = app.ops.Outcome { label: "New Folder", skipped: kept.clone() }
+    let done = queue_test_finish(mut q, rev2, move undo2, 4.5)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Undo
+    assert outcome.skipped.len() == 1
+    assert outcome.skipped == kept
+    assert q.jobs().len() == 0
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .None
+}
+
+test "a_folder_never_goes_into_itself_or_over_what_holds_it" {
+    let q = Queue.new()
+    let tx = queue_test_tx(0.0)
+    let h = app.ops.undo.History.new()
+    let b1: Vec<str> = ["/root/b"]
+    let c = q.submit(app.ops.Request.Copy { items: move b1, into: "/root/b/b" }, .Forward, mut tx)
+    assert q.jobs()[0].title == "Copying “b” to “b”"
+    let o1 = app.ops.Outcome { label: "Copy", errors: ["A folder can’t go into itself."] }
+    let done = queue_test_finish(mut q, c, move o1, 0.5)
+    let Finished { direction, outcome, .. } = move done
+    assert direction == .Forward && outcome.errors.len() == 1 && outcome.steps.len() == 0
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .None
+
+    let b2: Vec<str> = ["/root/b"]
+    let mv1 = q.submit(app.ops.Request.Move { items: move b2, into: "/root/b" }, .Forward, mut tx)
+    assert q.jobs()[0].title == "Moving “b” to “b”"
+    let o2 = app.ops.Outcome { label: "Move", errors: ["A folder can’t go into itself."] }
+    let done = queue_test_finish(mut q, mv1, move o2, 0.75)
+    let Finished { direction, outcome, .. } = move done
+    assert outcome.errors.len() == 1 && outcome.steps.len() == 0
+    h.settle(direction, move outcome)
+
+    let b3: Vec<str> = ["/root/b"]
+    let mv2 = q.submit(app.ops.Request.Move { items: move b3, into: "/root/link/b" }, .Forward, mut tx)
+    assert q.jobs()[0].title == "Moving “b” to “b”"
+    let o3 = app.ops.Outcome { label: "Move", errors: ["A folder can’t go into itself."] }
+    let done = queue_test_finish(mut q, mv2, move o3, 1.0)
+    let Finished { direction, outcome, .. } = move done
+    assert outcome.errors.len() == 1 && outcome.steps.len() == 0
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .None
+
+    for choice in [app.ops.Choice.Replace, .Merge] {
+        let up: Vec<str> = ["/root/b/b"]
+        let mv = q.submit(app.ops.Request.Move { items: move up, into: "/root" }, .Forward, mut tx)
+        assert q.jobs()[0].title == "Moving “b” to “root”"
+        assert q.on(mv, .Clash(queue_test_clash("b", "/root", true, true)), 1.1) is .None
+        let (id, clash) = queue_test_pending(q)
+        assert id == mv && clash.can_merge()
+        let ans = app.ops.Answer { choice: choice, apply_to_all: false }
+        let before = tx.effects.len()
+        q.answer(mv, ans, mut tx)
+        assert tx.effects.len() == before + 1
+        assert queue_test_answer_effect(tx, before, mv, ans)
+        let outcome = app.ops.Outcome {
+            label: "Move"
+            errors: ["A folder can’t replace the folder it’s in."]
+        }
+        let done = queue_test_finish(mut q, mv, move outcome, 1.5)
+        let Finished { direction, outcome, .. } = move done
+        assert direction == .Forward && outcome.errors.len() == 1 && outcome.steps.len() == 0
+        h.settle(direction, move outcome)
+        assert h.undo_label() is .None
+        assert q.jobs().len() == 0
+    }
+}
+
+test "delete_is_outright_and_records_nothing" {
+    let q = Queue.new()
+    let tx = queue_test_tx(42.0)
+    let h = app.ops.undo.History.new()
+    let items: Vec<str> = ["/root/d"]
+    let del = q.submit(app.ops.Request.Delete { items: move items }, .Forward, mut tx)
+    assert q.jobs()[0].title == "Deleting “d”"
+    let outcome = app.ops.Outcome { label: "Delete", deleted: ["/root/d"] }
+    let done = queue_test_finish(mut q, del, move outcome, 42.25)
+    let Finished { id, direction, took, outcome } = move done
+    assert id == del && direction == .Forward && took == 0.25
+    assert outcome.deleted == ["/root/d"]
+    assert outcome.steps.len() == 0
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .None
+    assert h.take_undo() is .None
+    assert q.jobs().len() == 0
+}
+
+test "a_paused_job_holds_up_only_itself_and_cancels" {
+    let q = Queue.new()
+    let tx = queue_test_tx(1.0)
+    let h = app.ops.undo.History.new()
+    let items: Vec<str> = ["/root/a", "/root/b"]
+    let paused = q.submit(app.ops.Request.Copy { items: move items, into: "/root/to" }, .Forward, mut tx)
+    assert q.on(paused, .Clash(queue_test_clash("a", "/root/to", false, false)), 1.05) is .None
+    let (id, clash) = queue_test_pending(q)
+    assert id == paused && clash.name == "a"
+
+    tx.now = 1.25
+    let other = q.submit(app.ops.Request.NewFolder { into: "/root" }, .Forward, mut tx)
+    assert other != paused
+    assert q.jobs().len() == 2
+    let finished_other = app.ops.Outcome {
+        label: "New Folder"
+        steps: [app.ops.Step.Created { path: "/root/untitled folder", id: queue_test_fid(7) }]
+        placed: ["/root/untitled folder"]
+    }
+    let done = queue_test_finish(mut q, other, move finished_other, 1.5)
+    let Finished { id, direction, took, outcome } = move done
+    assert id == other && direction == .Forward && took == 0.25
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .Some("New Folder")
+    assert q.jobs().len() == 1
+    assert q.jobs()[0].id == paused
+    let (still_id, still_clash) = queue_test_pending(q)
+    assert still_id == paused && still_clash.name == "a"
+
+    q.cancel(paused, mut tx)
+    assert tx.effects.len() == 3
+    assert queue_test_cancel_effect(tx, 2, paused)
+    assert q.pending_clash() is .None
+    assert q.on(paused, .Clash(queue_test_clash("b", "/root/to", false, false)), 1.6) is .None
+    assert q.pending_clash() is .None
+    q.answer(paused, app.ops.Answer { choice: .Skip }, mut tx)
+    assert tx.effects.len() == 3
+
+    let stopped = app.ops.Outcome { label: "Copy", cancelled: true }
+    let done = queue_test_finish(mut q, paused, move stopped, 1.75)
+    let Finished { id, direction, took, outcome } = move done
+    assert id == paused && direction == .Forward && took == 0.75
+    assert outcome.cancelled
+    assert outcome.steps.len() == 0
+    assert q.jobs().len() == 0
+    h.settle(direction, move outcome)
+    assert h.undo_label() is .Some("New Folder")
+
+    let q2 = Queue.new()
+    let tx2 = queue_test_tx(2.0)
+    let a_items: Vec<str> = ["/root/a"]
+    let t1 = q2.submit(app.ops.Request.Copy { items: move a_items, into: "/root/to" }, .Forward, mut tx2)
+    tx2.now = 2.5
+    let b_items: Vec<str> = ["/root/b"]
+    let t2 = q2.submit(app.ops.Request.Move { items: move b_items, into: "/root/to" }, .Forward, mut tx2)
+    assert q2.on(t1, .Clash(queue_test_clash("a", "/root/to", false, false)), 2.6) is .None
+    assert q2.on(t2, .Clash(queue_test_clash("b", "/root/to", false, false)), 2.7) is .None
+    let (first, _) = queue_test_pending(q2)
+    assert first == t1
+    q2.cancel_all(mut tx2)
+    assert tx2.effects.len() == 4
+    assert queue_test_cancel_effect(tx2, 2, t1)
+    assert queue_test_cancel_effect(tx2, 3, t2)
+    assert q2.pending_clash() is .None
+    assert q2.jobs().len() == 2
+    let f1 = app.ops.Outcome { label: "Copy", cancelled: true }
+    let done = queue_test_finish(mut q2, t1, move f1, 2.75)
+    let Finished { id, outcome, .. } = move done
+    assert id == t1 && outcome.cancelled
+    let f2 = app.ops.Outcome { label: "Move", cancelled: true }
+    let done = queue_test_finish(mut q2, t2, move f2, 2.75)
+    let Finished { id, outcome, .. } = move done
+    assert id == t2 && outcome.cancelled
+    assert q2.jobs().len() == 0
+}

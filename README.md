@@ -4,15 +4,21 @@
 
 # Rune Explorer
 
-A macOS file explorer project built on [Rune](https://github.com/anomalyco/rune), a native Rust UI framework.
+A fast native file manager for macOS and Linux, rewritten in Blood (v0.6.0).
 
 ## Build and run
 
 ```sh
+# Blood (v0.6.0, macOS & Linux)
+blood build app -o target/blood-release/rune-explorer
+./target/blood-release/rune-explorer [PATH]   # opens PATH, or your home folder
+blood test app --all-reaching
+
+# Legacy Rust / Rune (v0.5.0, macOS)
 cargo build --release
-./target/release/rune-explorer [PATH]   # opens PATH, or your home folder
-scripts/bundle.sh [--install]           # target/Rune Explorer.app, signed; --install copies it to ~/Applications
-scripts/release.sh                      # the .dmg people download from the site
+./target/release/rune-explorer [PATH]
+scripts/bundle.sh [--install]                 # target/Rune Explorer.app, signed; --install copies it to ~/Applications
+scripts/release.sh                            # the .dmg people download from the site
 ```
 
 To release a version: set it in `Cargo.toml`, run `scripts/release.sh` (needs

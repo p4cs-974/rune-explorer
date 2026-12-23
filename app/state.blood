@@ -1,0 +1,3821 @@
+/// The UI-thread state machine for Rune Explorer: every Window, Tab, Pane, Overlay, the
+/// Operation Queue, Undo History, preview loading, Blood Tools and Default File Viewer state.
+///
+/// Plain data only: no locks, channels or threads. Handlers take a turn's `app.Tx` and ask for
+/// work by effect; worker news arrives through `State.on_event`.
+namespace app.state
+
+/// Everything the UI can say to the state machine for one window.
+pub enum Msg {
+    // Window, Tab and Pane navigation.
+    Back
+    Forward
+    Up
+    Navigate(str)
+    Refresh
+    OpenItem { pane: app.pane.PaneId, name: str }
+    SelectItem { pane: app.pane.PaneId, name: str }
+    ToggleItem { pane: app.pane.PaneId, name: str }
+    RangeItem { pane: app.pane.PaneId, name: str }
+    FocusPane(app.pane.PaneId)
+    SortBy(app.listing.Column)
+    NewTab
+    CloseTab
+    SelectTab(u64)
+    NextTab
+    PrevTab
+    ToggleSplit
+    TogglePreview
+    ToggleHidden
+    NewWindow
+    CloseWindow
+
+    // The path bar.
+    OpenPathBar
+    PathInput(str)
+    PathSubmit
+    PathComplete
+    PathCancel
+
+    // Search.
+    OpenSearch(app.search.What)
+    SearchInput(str)
+    SearchMode(app.search.What)
+    SearchClose
+
+    // Inline rename.
+    StartRename
+    RenameInput(str)
+    RenameCommit
+    RenameCancel
+
+    // File operations.
+    Copy
+    Cut
+    Paste
+    Duplicate
+    NewFolder
+    Trash
+    AskDelete
+    ConfirmDelete { dont_ask: bool }
+    ToggleConfirmDontAsk
+    CancelDelete
+    Compress
+    Extract
+    Undo
+    Redo
+    CancelJob(app.TaskId)
+    AnswerClash { job: app.TaskId, choice: app.ops.Choice, apply_to_all: bool }
+    DropFiles { pane: app.pane.PaneId, into: Option<str>, paths: Vec<str> }
+    HoverDrop { pane: app.pane.PaneId, into: Option<str>, over: bool }
+
+    // Overlays.
+    OpenPalette
+    PaletteInput(str)
+    PaletteMove(i64)
+    PaletteRun
+    PalettePick(u64)
+    OpenBatch
+    BatchMode(app.batch.Mode)
+    BatchFind(str)
+    BatchReplace(str)
+    BatchAdd(str)
+    BatchPrefix(str)
+    BatchStart(str)
+    BatchToggleRegex
+    BatchToggleCase
+    BatchToggleAfter
+    BatchApply
+    OpenSettings
+    SettingsToggleHidden
+    SettingsTogglePreview
+    SettingsToggleBlood
+    SettingsBloodUpdate
+    SettingsToggleViewer
+    SettingsToggleConfirmDelete
+    OpenQuickLook
+    CloseOverlay
+
+    // Keys and actions.
+    Action(app.actions.Action)
+    Key(app.keys.Chord)
+    TypeAhead(str)
+    ScrollBy { pane: app.pane.PaneId, dy: f32 }
+    Noop
+}
+
+/// What floats over the focused list, or replaces the window's contents (Settings).
+pub enum Overlay {
+    None
+    PathBar { text: str, error: Option<str> }
+    Palette(app.palette.Palette)
+    Batch(app.batch.Batch)
+    Settings
+    QuickLook
+    ConfirmDelete { items: Vec<str>, dont_ask_again: bool }
+}
+
+/// The Preview Panel or Quick Look target and the load in flight or loaded.
+pub struct PreviewState {
+    pub path: Option<str> = .None
+    pub task: Option<app.TaskId> = .None
+    pub loaded: Option<app.preview.load.Loaded> = .None
+    pub loading: bool = false
+}
+
+pub fn PreviewState.new() -> PreviewState { PreviewState {} }
+
+/// One window: its Tabs, Preview Panel, overlays, notice and drag highlight.
+pub struct WindowState {
+    pub id: u64
+    pub title: str
+    pub tabs: app.tabs.Tabs
+    pub preview_shown: bool
+    pub preview: PreviewState
+    pub overlay: Overlay
+    pub notice: Option<str>
+    pub drop_over: Option<(app.pane.PaneId, Option<str>)>
+}
+
+/// How long a finished operation selects what it put in place, in seconds.
+const SELECT_WITHIN: f64 = 3.0
+
+/// The whole app's UI state.
+pub struct State {
+    pub windows: Vec<WindowState>
+    /// Index into `windows` of the active (frontmost) window.
+    pub active_window: u64
+    pub start: str
+    pub prefs: app.settings.Saved
+    pub shortcuts: app.shortcuts.Shortcuts
+    pub queue: app.ops.queue.Queue
+    pub history: app.ops.undo.History
+    /// What the last Cut put on the clipboard: Paste moves exactly these.
+    pub cut: Vec<str>
+    /// Which Pane asked for each queued operation, so its outcome refreshes and selects there.
+    pub asked_from: Vec<(app.TaskId, app.pane.PaneId)>
+    pub blood: app.blood_switch.Blood
+    pub viewer: app.file_viewer.Viewer
+    /// Cmd-Q was pressed while operations were still running.
+    pub quit_asked: bool
+}
+
+// ---------------------------------------------------------------------------
+// Small path and naming helpers
+
+/// `path` without the `/private` that `/tmp`, `/var` and `/etc` resolve to, so both spellings
+/// of a folder compare equal without asking the disk.
+pub fn spelled(path: str) -> str {
+    if path.starts_with("/private/tmp") || path.starts_with("/private/var")
+        || path.starts_with("/private/etc") {
+        return path[8u64..path.len()].clone()
+    }
+    path.clone()
+}
+
+pub fn same_place(a: str, b: str) -> bool { spelled(a) == spelled(b) }
+
+/// `path` below `folder` with no leading slash, or `None` when it is not inside it.
+priv fn relative_below(path: str, folder: str) -> Option<str> {
+    if path == folder || path.len() <= folder.len() { return .None }
+    if folder == "/" {
+        if path.byte(0u64) != '/' { return .None }
+        return .Some(path[1u64..path.len()].clone())
+    }
+    if !path.starts_with(folder) { return .None }
+    if path.byte(folder.len()) != '/' { return .None }
+    .Some(path[folder.len() + 1u64..path.len()].clone())
+}
+
+priv fn last_segment(path: str) -> str {
+    let n: u64 = path.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' { return path[i + 1u64..n].clone() }
+    }
+    path.clone()
+}
+
+/// `“a.txt”` for one item, `3 items` for many.
+priv fn describe_items(paths: Vec<str>) -> str {
+    if paths.len() == 1u64 {
+        let one = app.leaf(paths[0])
+        "“${one}”"
+    } else {
+        "${paths.len()} items"
+    }
+}
+
+priv fn is_zip_path(path: str) -> bool {
+    let low: str = std.text.ascii_lower_str(app.leaf(path))
+    low.ends_with(".zip")
+}
+
+fn report_verb(direction: app.ops.Direction) -> str {
+    match direction {
+        .Forward => ""
+        .Undo => "Undo "
+        .Redo => "Redo "
+    }
+}
+
+/// The titlebar line for a finished job: what failed first, else what was left alone, else
+/// what an undo or redo did. A plain success says nothing.
+priv fn report(direction: app.ops.Direction, outcome: app.ops.Outcome) -> Option<str> {
+    let verb: str = report_verb(direction)
+    if outcome.errors.len() > 0u64 {
+        let first: str = outcome.errors[0].clone()
+        let more: u64 = outcome.errors.len() - 1u64
+        if more == 0u64 { return .Some(first) }
+        return .Some("${first} (and ${more} more)")
+    }
+    if outcome.skipped.len() > 0u64 {
+        let pair = outcome.skipped[0]
+        let item: str = pair.0.clone()
+        let why: str = pair.1.clone()
+        let name: str = State.folder_title(item)
+        let more: u64 = outcome.skipped.len() - 1u64
+        if more == 0u64 {
+            return .Some("${verb}${outcome.label} left “${name}” alone: ${why}.")
+        }
+        return .Some("${verb}${outcome.label} left “${name}” (${why}) and ${more} more alone.")
+    }
+    if outcome.cancelled {
+        return .Some("${verb}${outcome.label} stopped.")
+    }
+    match direction {
+        .Forward => .None
+        .Undo => .Some("Undid ${outcome.label}."),
+        .Redo => .Some("Redid ${outcome.label}."),
+    }
+}
+
+/// Whether a step put an item somewhere it wasn't (a search may find it there now).
+priv fn step_adds_item(step: app.ops.Step) -> bool {
+    match step {
+        .Moved { from, to, .. } => {
+            !same_place(app.parent(from), app.parent(to))
+        }
+        .Copied { .. } | .Untrashed { .. } | .Created { .. } => true,
+        .Removed { .. } | .Trashed { .. } => false,
+    }
+}
+
+/// Every path a finished operation changed.
+priv fn changed_paths(outcome: app.ops.Outcome) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for step in outcome.steps {
+        match step {
+            .Moved { from, to, .. } => {
+                out.push(from.clone())
+                out.push(to.clone())
+            }
+            .Copied { to, .. } | .Untrashed { to, .. } => out.push(to.clone()),
+            .Created { path, .. } | .Removed { path, .. } => out.push(path.clone()),
+            .Trashed { from, .. } => out.push(from.clone()),
+        }
+    }
+    for path in outcome.deleted {
+        out.push(path.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Preview Panel
+
+/// Whether the window currently draws the Preview Panel or Quick Look for the selection.
+pub fn WindowState.preview_open(w: WindowState) -> bool {
+    if w.overlay is .QuickLook { return true }
+    if !w.preview_shown { return false }
+    !(w.overlay is .Settings | .Batch(_))
+}
+
+/// The item the window's preview should show now, if any.
+pub fn WindowState.preview_target(w: WindowState) -> Option<str> {
+    if !w.preview_open() { return .None }
+    w.tabs.focused().selected_item()
+}
+
+/// Points every window's PreviewState at its current selection, starting a `Job.Preview` when
+/// the target changes and cancelling any stale one.
+pub fn sync_previews(mut s: State, mut tx: app.Tx) {
+    for i in 0..s.windows.len() {
+        let target: Option<str> = s.windows[i].preview_target()
+        let same: bool = match (s.windows[i].preview.path, target) {
+            (.Some(old), .Some(new)) => old == new,
+            (.None, .None) => true,
+            _ => false,
+        }
+        if same { continue }
+        let old_task: Option<app.TaskId> =
+            std.mem.replace(mut s.windows[i].preview.task, .None)
+        if old_task is .Some(task) { tx.cancel(task) }
+        s.windows[i].preview.loaded = .None
+        match target {
+            .Some(path) => {
+                s.windows[i].preview.path = .Some(path.clone())
+                s.windows[i].preview.loading = true
+                let task: app.TaskId = tx.start(.Preview { path })
+                s.windows[i].preview.task = .Some(task)
+            }
+            .None => {
+                s.windows[i].preview.path = .None
+                s.windows[i].preview.loading = false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Construction, views and session saving
+
+pub fn State.new(
+    start_path: str,
+    prefs: app.settings.Saved,
+    shortcuts: app.shortcuts.Shortcuts,
+    mut tx: app.Tx
+) -> State needs { app.World } {
+    let today: app.format.Today = app.format.Today.now()
+    let pane: app.pane.Pane = app.pane.Pane.new_at(start_path, prefs, today)
+    pane.start_load(mut tx)
+    let tab: app.tabs.Tab = app.tabs.Tab.new(move pane)
+    let tabs: app.tabs.Tabs = app.tabs.Tabs.new(move tab)
+    let windows: Vec<WindowState> = Vec.new()
+    windows.push(WindowState {
+        id: 1u64,
+        title: State.folder_title(start_path),
+        tabs: move tabs,
+        preview_shown: prefs.preview,
+        preview: PreviewState.new(),
+        overlay: Overlay.None,
+        notice: .None,
+        drop_over: .None,
+    })
+    State {
+        windows: move windows,
+        active_window: 0u64,
+        start: start_path.clone(),
+        prefs,
+        shortcuts: shortcuts.clone(),
+        queue: app.ops.queue.Queue.new(),
+        history: app.ops.undo.History.new(),
+        cut: Vec.new(),
+        asked_from: Vec.new(),
+        blood: app.blood_switch.Blood.new(),
+        viewer: app.file_viewer.Viewer.new(),
+        quit_asked: false,
+    }
+}
+
+/// The active window.
+pub fn State.active_win(s: State) -> view WindowState {
+    s.windows[s.active_window]
+}
+
+/// The window at `index`.
+pub fn State.win(s: State, index: u64) -> view WindowState { s.windows[index] }
+
+/// Number of open windows.
+pub fn State.window_count(s: State) -> u64 { s.windows.len() }
+
+/// The active window's Focused Pane.
+pub fn State.active_pane(s: State) -> view app.pane.Pane {
+    s.windows[s.active_window].tabs.focused()
+}
+
+/// The folder name shown in a window title: the last path part, or `/` for the root.
+pub fn State.folder_title(path: str) -> str { app.leaf(path) }
+
+/// Whether `name` in `location` is one of the items Cut put on the clipboard.
+pub fn State.is_cut(s: State, location: str, name: str) -> bool {
+    if s.cut.len() == 0u64 { return false }
+    let path: str = app.join(location, name)
+    for item in s.cut {
+        if same_place(item, path) { return true }
+    }
+    false
+}
+
+/// The saved window session: every window's tabs, splits, focus, preview and active window.
+pub fn State.to_session(s: State) -> app.windows.Session {
+    let windows: Vec<app.windows.SavedWindow> =
+        Vec.with_capacity<app.windows.SavedWindow>(s.windows.len())
+    for wi in 0..s.windows.len() {
+        let tabs: Vec<app.windows.SavedTab> =
+            Vec.with_capacity<app.windows.SavedTab>(s.windows[wi].tabs.tabs.len())
+        for ti in 0..s.windows[wi].tabs.tabs.len() {
+            let left: str = s.windows[wi].tabs.tabs[ti].left.location()
+            let split: bool = s.windows[wi].tabs.tabs[ti].is_split()
+            let right: Option<str> = if split && s.windows[wi].tabs.tabs[ti].right.len() > 0u64 {
+                .Some(s.windows[wi].tabs.tabs[ti].right[0].location())
+            } else {
+                .None
+            }
+            let focus_right: bool = s.windows[wi].tabs.tabs[ti].focus == .Right
+            tabs.push(app.windows.SavedTab { left, right, focus_right })
+        }
+        windows.push(app.windows.SavedWindow {
+            tabs: move tabs,
+            active: s.windows[wi].tabs.active,
+            preview: s.windows[wi].preview_shown,
+            bounds: .None,
+        })
+    }
+    let front: u64 = if s.active_window < s.windows.len() { s.active_window } else { 0u64 }
+    app.windows.Session { windows: move windows, front }
+}
+
+// ---------------------------------------------------------------------------
+// Window and tab helpers
+
+/// Clears the window's overlay and takes the keyboard away from it.
+priv fn close_overlay_window(mut s: State, win_idx: u64, mut tx: app.Tx) {
+    if win_idx >= s.windows.len() { return }
+    let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+    if held is .None { return }
+    tx.blur()
+}
+
+/// Sets the window title from the Focused Pane's Location.
+priv fn retitle_window(mut s: State, win_idx: u64) {
+    if win_idx >= s.windows.len() { return }
+    let title: str = State.folder_title(s.windows[win_idx].tabs.focused().location())
+    s.windows[win_idx].title = title
+}
+
+/// After switching Tabs or splitting: closes the overlay, clears the notice and retitles.
+priv fn after_switch(mut s: State, win_idx: u64, mut tx: app.Tx) {
+    close_overlay_window(mut s, win_idx, mut tx)
+    if win_idx < s.windows.len() { s.windows[win_idx].notice = .None }
+    tx.blur()
+    retitle_window(mut s, win_idx)
+}
+
+/// Focuses `side` of the active Tab, closing any overlay when focus moves.
+fn focus_side(mut s: State, win_idx: u64, side: app.tabs.Side, mut tx: app.Tx) {
+    if win_idx >= s.windows.len() { return }
+    let ti: u64 = s.windows[win_idx].tabs.active
+    let current: app.tabs.Side = s.windows[win_idx].tabs.tabs[ti].focus
+    if current == side { return }
+    if side == .Right && !s.windows[win_idx].tabs.tabs[ti].is_split() { return }
+    close_overlay_window(mut s, win_idx, mut tx)
+    let ti2: u64 = s.windows[win_idx].tabs.active
+    s.windows[win_idx].tabs.tabs[ti2].set_focus(side)
+    retitle_window(mut s, win_idx)
+    tx.blur()
+}
+
+/// Focuses the Pane `id` of this window's active Tab, if visible.
+fn focus_pane_id(mut s: State, win_idx: u64, id: app.pane.PaneId, mut tx: app.Tx) {
+    if win_idx >= s.windows.len() { return }
+    let ti: u64 = s.windows[win_idx].tabs.active
+    match s.windows[win_idx].tabs.tabs[ti].side_of(id) {
+        .Some(side) => {
+            focus_side(mut s, win_idx, side, mut tx)
+        }
+        .None => {}
+    }
+}
+
+/// Clears the notice, navigates the focused Pane and retitles.
+priv fn navigate_focused(mut s: State, win_idx: u64, to: str, mut tx: app.Tx) {
+    if win_idx >= s.windows.len() { return }
+    s.windows[win_idx].notice = .None
+    s.windows[win_idx].tabs.navigate(to.clone(), mut tx)
+    retitle_window(mut s, win_idx)
+}
+
+/// Opens item `name` of the focused Pane of `tabs`.
+priv fn open_name_in_tabs(mut tabs: app.tabs.Tabs, name: str, mut tx: app.Tx) {
+    let ti: u64 = tabs.active
+    if tabs.tabs[ti].focus == .Right && tabs.tabs[ti].right.len() > 0u64 {
+        tabs.tabs[ti].right[0].open(name, mut tx)
+    } else {
+        tabs.tabs[ti].left.open(name, mut tx)
+    }
+}
+
+priv fn focused_selected_row(mut tabs: app.tabs.Tabs) -> Option<u64> {
+    let ti: u64 = tabs.active
+    if tabs.tabs[ti].focus == .Right && tabs.tabs[ti].right.len() > 0u64 {
+        tabs.tabs[ti].right[0].listing.selected_row()
+    } else {
+        tabs.tabs[ti].left.listing.selected_row()
+    }
+}
+
+priv fn select_name_in_tabs(mut tabs: app.tabs.Tabs, name: str) {
+    let ti: u64 = tabs.active
+    tabs.tabs[ti].select(name)
+}
+
+priv fn toggle_name_in_tabs(mut tabs: app.tabs.Tabs, name: str) {
+    let ti: u64 = tabs.active
+    if tabs.tabs[ti].focus == .Right && tabs.tabs[ti].right.len() > 0u64 {
+        tabs.tabs[ti].right[0].toggle_name(name)
+    } else {
+        tabs.tabs[ti].left.toggle_name(name)
+    }
+}
+
+priv fn extend_name_in_tabs(mut tabs: app.tabs.Tabs, name: str) {
+    let ti: u64 = tabs.active
+    if tabs.tabs[ti].focus == .Right && tabs.tabs[ti].right.len() > 0u64 {
+        tabs.tabs[ti].right[0].extend_to_name(name)
+    } else {
+        tabs.tabs[ti].left.extend_to_name(name)
+    }
+}
+
+priv fn set_rename_text_in_tabs(mut tabs: app.tabs.Tabs, text: str) {
+    let ti: u64 = tabs.active
+    if tabs.tabs[ti].focus == .Right && tabs.tabs[ti].right.len() > 0u64 {
+        tabs.tabs[ti].right[0].set_rename_text(text.clone())
+    } else {
+        tabs.tabs[ti].left.set_rename_text(text.clone())
+    }
+}
+
+priv fn commit_rename_in_tabs(mut tabs: app.tabs.Tabs, mut tx: app.Tx) -> Option<app.TaskId> {
+    let ti: u64 = tabs.active
+    if tabs.tabs[ti].focus == .Right && tabs.tabs[ti].right.len() > 0u64 {
+        tabs.tabs[ti].right[0].commit_rename(mut tx)
+    } else {
+        tabs.tabs[ti].left.commit_rename(mut tx)
+    }
+}
+
+/// Selects the first row starting with `text` in the Focused Pane and reveals it.
+priv fn typeahead_focused(mut s: State, win_idx: u64, text: str, mut tx: app.Tx) {
+    if win_idx >= s.windows.len() { return }
+    let ti: u64 = s.windows[win_idx].tabs.active
+    if s.windows[win_idx].tabs.tabs[ti].focus == .Right
+        && s.windows[win_idx].tabs.tabs[ti].right.len() > 0u64 {
+        if s.windows[win_idx].tabs.tabs[ti].right[0].listing.find_prefix(text) is .Some(row) {
+            s.windows[win_idx].tabs.tabs[ti].right[0].listing.select_row(row)
+            s.windows[win_idx].tabs.tabs[ti].right[0].reveal_selection(mut tx)
+        }
+    } else {
+        if s.windows[win_idx].tabs.tabs[ti].left.listing.find_prefix(text) is .Some(row) {
+            s.windows[win_idx].tabs.tabs[ti].left.listing.select_row(row)
+            s.windows[win_idx].tabs.tabs[ti].left.reveal_selection(mut tx)
+        }
+    }
+}
+
+/// Applies the hidden-files switch to every Pane of every window.
+fn toggle_hidden_all(mut s: State, mut tx: app.Tx) {
+    s.prefs.show_hidden = !s.prefs.show_hidden
+    let on: bool = s.prefs.show_hidden
+    for w in mut s.windows {
+        w.tabs.set_show_hidden(on, mut tx)
+    }
+}
+
+/// Sorts every Pane by `column`; clicking the current column flips direction.
+fn sort_by_column(mut s: State, column: app.listing.Column, mut tx: app.Tx) {
+    let now: app.listing.Sort = s.prefs.sort
+    let descending: bool = if now.column == column {
+        !now.descending
+    } else {
+        column is .Size | .Modified
+    }
+    let sort: app.listing.Sort = app.listing.Sort { column, descending }
+    s.prefs.sort = sort
+    for w in mut s.windows {
+        w.tabs.set_sort(sort)
+    }
+    if s.active_window < s.windows.len() {
+        let wi: u64 = s.active_window
+        let ti: u64 = s.windows[wi].tabs.active
+        s.windows[wi].tabs.tabs[ti].left.reveal_selection(mut tx)
+        if s.windows[wi].tabs.tabs[ti].right.len() > 0u64 {
+            s.windows[wi].tabs.tabs[ti].right[0].reveal_selection(mut tx)
+        }
+    }
+}
+
+/// Applies the Blood Tools search setting to every Pane of every window.
+fn apply_blood_all(mut s: State, on: bool, mut tx: app.Tx) {
+    for wi in 0..s.windows.len() {
+        for ti in 0..s.windows[wi].tabs.tabs.len() {
+            s.windows[wi].tabs.tabs[ti].left.set_blood(on, mut tx)
+            if s.windows[wi].tabs.tabs[ti].right.len() > 0u64 {
+                s.windows[wi].tabs.tabs[ti].right[0].set_blood(on, mut tx)
+            }
+        }
+    }
+}
+
+/// Applies the Preview Panel switch to every window.
+fn toggle_previews_all(mut s: State, mut tx: app.Tx) {
+    s.prefs.preview = !s.prefs.preview
+    let on: bool = s.prefs.preview
+    for w in mut s.windows {
+        w.preview_shown = on
+    }
+}
+
+/// A fresh window at the app's starting folder, with its initial Pane already loading.
+priv fn open_new_window(mut s: State, mut tx: app.Tx) needs { app.World } {
+    let max_id: u64 = 0u64
+    for w in s.windows {
+        if w.id > max_id { max_id = w.id }
+    }
+    let id: u64 = max_id + 1u64
+    let today: app.format.Today = app.format.Today.now()
+    let prefs: app.settings.Saved = s.prefs
+    let pane: app.pane.Pane = app.pane.Pane.new_at(s.start, prefs, today)
+    pane.start_load(mut tx)
+    let tab: app.tabs.Tab = app.tabs.Tab.new(move pane)
+    let tabs: app.tabs.Tabs = app.tabs.Tabs.new(move tab)
+    let title: str = State.folder_title(s.start)
+    s.windows.push(WindowState {
+        id,
+        title,
+        tabs: move tabs,
+        preview_shown: prefs.preview,
+        preview: PreviewState.new(),
+        overlay: Overlay.None,
+        notice: .None,
+        drop_over: .None,
+    })
+    s.active_window = s.windows.len() - 1u64
+}
+
+/// Closes window `win_idx`; the last window asks to quit instead of leaving no window.
+priv fn close_window_at(mut s: State, win_idx: u64, mut tx: app.Tx) {
+    if win_idx >= s.windows.len() { return }
+    if s.windows.len() == 1u64 {
+        tx.effects.push(.Quit)
+        return
+    }
+    let held: Option<WindowState> = s.windows.try_remove(win_idx)
+    let _ = held
+    if s.active_window > win_idx {
+        s.active_window -= 1u64
+    }
+    if s.active_window >= s.windows.len() {
+        s.active_window = s.windows.len() - 1u64
+    }
+}
+
+/// The Pane named `id` in any window/tab, or `None`.
+priv fn window_has_pane(s: State, win_idx: u64, id: app.pane.PaneId) -> bool {
+    if win_idx >= s.windows.len() { return false }
+    app.tabs.Tabs.pane(s.windows[win_idx].tabs, id).is_some()
+}
+
+/// Window containing Pane `id`, preferring `fallback` when none does.
+priv fn window_of_pane(s: State, id: Option<app.pane.PaneId>, fallback: u64) -> u64 {
+    if id is .Some(want) {
+        for wi in 0..s.windows.len() {
+            if window_has_pane(s, wi, want) { return wi }
+        }
+    }
+    if fallback < s.windows.len() { fallback } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Operation submission and event routing
+
+/// Submits an operation from Pane `pane`, clearing the window notice first.
+fn submit_request(
+    mut s: State,
+    win_idx: u64,
+    move request: app.ops.Request,
+    direction: app.ops.Direction,
+    pane: app.pane.PaneId,
+    mut tx: app.Tx
+) -> app.TaskId {
+    if win_idx < s.windows.len() { s.windows[win_idx].notice = .None }
+    let id: app.TaskId = s.queue.submit(move request, direction, mut tx)
+    s.asked_from.push((id, pane))
+    id
+}
+
+/// Submits an operation from the active window's Focused Pane.
+priv fn ask_request(
+    mut s: State,
+    win_idx: u64,
+    move request: app.ops.Request,
+    mut tx: app.Tx
+) -> app.TaskId {
+    let pane: app.pane.PaneId = s.windows[win_idx].tabs.focused().id
+    submit_request(mut s, win_idx, move request, .Forward, pane, mut tx)
+}
+
+priv fn tabs_has_task(t: app.tabs.Tabs, task: app.TaskId) -> bool {
+    for tab in t.tabs {
+        if tab.has_task(task) { return true }
+    }
+    false
+}
+
+priv fn find_task_window(windows: Vec<WindowState>, task: app.TaskId) -> Option<u64> {
+    for wi in 0..windows.len() {
+        if tabs_has_task(windows[wi].tabs, task) { return .Some(wi) }
+    }
+    .None
+}
+
+priv fn pane_has_rename_job(p: app.pane.Pane, task: app.TaskId) -> bool {
+    match p.rename {
+        .Some(rename) => rename.job == .Some(task),
+        .None => false,
+    }
+}
+
+/// Where the inline rename job `task` is open: (window, tab, 0 left / 1 right).
+priv fn find_rename_place(s: State, task: app.TaskId) -> Option<(u64, u64, u8)> {
+    for wi in 0..s.windows.len() {
+        for ti in 0..s.windows[wi].tabs.tabs.len() {
+            if pane_has_rename_job(s.windows[wi].tabs.tabs[ti].left, task) {
+                return .Some((wi, ti, 0u8))
+            }
+            if s.windows[wi].tabs.tabs[ti].right.len() > 0u64
+                && pane_has_rename_job(s.windows[wi].tabs.tabs[ti].right[0], task) {
+                return .Some((wi, ti, 1u8))
+            }
+        }
+    }
+    .None
+}
+
+priv fn take_asked_from(mut s: State, task: app.TaskId) -> Option<app.pane.PaneId> {
+    for i in 0..s.asked_from.len() {
+        if s.asked_from[i].0 == task {
+            let held: Option<(app.TaskId, app.pane.PaneId)> = s.asked_from.try_remove(i)
+            if held is .Some(pair) { return .Some(pair.1) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Puts a one-line notice in the window that owns `pane`, or the active window when unknown.
+priv fn set_notice_for(mut s: State, pane: Option<app.pane.PaneId>, text: str) {
+    let wi: u64 = window_of_pane(s, pane, s.active_window)
+    if wi < s.windows.len() { s.windows[wi].notice = .Some(text.clone()) }
+}
+
+// ---------------------------------------------------------------------------
+// Refresh after a finished operation
+
+priv fn now_get(now: Vec<(str, Option<str>)>, key: str) -> Option<Option<str>> {
+    for i in 0..now.len() {
+        if now[i].0 == key { return .Some(now[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn now_set(mut now: Vec<(str, Option<str>)>, key: str, value: Option<str>) {
+    for i in 0..now.len() {
+        if now[i].0 == key {
+            now[i].1 = value.clone()
+            return
+        }
+    }
+    now.push((key.clone(), value.clone()))
+}
+
+/// Follows renames and removals in a search's results at once, without reading again.
+priv fn follow_in_results(
+    mut pane: app.pane.Pane,
+    location: str,
+    outcome: app.ops.Outcome
+) {
+    let now: Vec<(str, Option<str>)> = Vec.new<(str, Option<str>)>()
+    for path in outcome.deleted {
+        if relative_below(spelled(path), location) is .Some(rel) {
+            now_set(mut now, rel, .None)
+        }
+    }
+    for step in outcome.steps {
+        match step {
+            .Trashed { from, .. } => {
+                if relative_below(spelled(from), location) is .Some(rel) {
+                    now_set(mut now, rel, .None)
+                }
+            }
+            .Removed { path, .. } => {
+                if relative_below(spelled(path), location) is .Some(rel) {
+                    now_set(mut now, rel, .None)
+                }
+            }
+            .Moved { from, to, .. } => {
+                if relative_below(spelled(from), location) is .Some(old) {
+                    let leaf: str = last_segment(old)
+                    let was_aside: bool = leaf.starts_with(".rename-")
+                    let source: str = old.clone()
+                    if was_aside {
+                        let found: bool = for i in 0..now.len() {
+                            if now[i].1 is .Some(to_old) && to_old == old {
+                                source = now[i].0.clone()
+                                break true
+                            }
+                        } else { false }
+                        let _ = found
+                    }
+                    let to_rel: Option<str> = relative_below(spelled(to), location)
+                    now_set(mut now, source, to_rel)
+                }
+            }
+            _ => {}
+        }
+    }
+    if now.len() == 0u64 { return }
+
+    let n: u64 = pane.listing.len()
+    let pairs: Vec<(str, str)> = Vec.with_capacity<(str, str)>(n)
+    for row in 0..n {
+        let name: str = pane.listing.get(row).name.clone()
+        let len: u64 = name.len()
+        let keep: bool = true
+        let out_name: str = name.clone()
+        let i: u64 = 0u64
+        while i <= len {
+            let boundary: bool = i == len || name.byte(i) == '/'
+            if boundary {
+                let key: str = name[0u64..i].clone()
+                match now_get(now, key) {
+                    .Some(.Some(new_name)) => {
+                        out_name = "${new_name}${name[i..len]}"
+                        break
+                    }
+                    .Some(.None) => {
+                        keep = false
+                        break
+                    }
+                    .None => {}
+                }
+            }
+            if i == len { break }
+            i += 1u64
+        }
+        if keep {
+            pairs.push((name, out_name))
+        }
+    }
+    pane.listing.amend(pairs)
+}
+
+/// Refreshes one Pane if `outcome` touched it, and asks it to select placed items.
+priv fn refresh_pane(
+    mut pane: app.pane.Pane,
+    outcome: app.ops.Outcome,
+    changed: Vec<str>,
+    select_in: Option<app.pane.PaneId>,
+    mut tx: app.Tx
+) {
+    let location: str = spelled(pane.location())
+    let results: bool = pane.results_shown()
+    let touched: bool = for path in changed {
+        let sp: str = spelled(path)
+        if app.parent(sp) == location || location.starts_with(sp)
+            || (results && sp.starts_with(location)) {
+            break true
+        }
+    } else { false }
+    if !touched { return }
+    if results {
+        follow_in_results(mut pane, location, outcome)
+        let adds: bool = for step in outcome.steps {
+            if step_adds_item(step) { break true }
+        } else { false }
+        if !adds { return }
+    }
+    pane.refresh(mut tx)
+    if select_in == .Some(pane.id) {
+        let names: Vec<str> = Vec.new()
+        for path in outcome.placed {
+            let sp: str = spelled(path)
+            if relative_below(sp, location) is .Some(name) {
+                if name.len() > 0u64 && (results || !name.contains("/")) {
+                    names.push(name)
+                }
+            }
+        }
+        if names.len() > 0u64 {
+            pane.select_after_refresh(move names)
+        }
+    }
+}
+
+/// Refreshes every Pane across every window touched by `outcome`.
+priv fn refresh_after(
+    mut s: State,
+    outcome: app.ops.Outcome,
+    select_in: Option<app.pane.PaneId>,
+    mut tx: app.Tx
+) {
+    let changed: Vec<str> = changed_paths(outcome)
+    for wi in 0..s.windows.len() {
+        let n_tabs: u64 = s.windows[wi].tabs.tabs.len()
+        for ti in 0..n_tabs {
+            refresh_pane(mut s.windows[wi].tabs.tabs[ti].left, outcome, changed, select_in, mut tx)
+            if s.windows[wi].tabs.tabs[ti].right.len() > 0u64 {
+                refresh_pane(
+                    mut s.windows[wi].tabs.tabs[ti].right[0], outcome, changed, select_in, mut tx
+                )
+            }
+        }
+    }
+}
+
+/// Takes one finished operation from the queue (or an inline rename's direct job), refreshes
+/// the Panes it touched, selects what it put in place, reports it and files it in history.
+priv fn finish_job(
+    mut s: State,
+    task: app.TaskId,
+    move outcome: app.ops.Outcome,
+    mut tx: app.Tx
+) {
+    let queued: Option<app.ops.queue.Finished> =
+        s.queue.on(task, .Finished(outcome.clone()), tx.now)
+    let direction: app.ops.Direction = .Forward
+    let took: f64 = 0.0
+    let final_outcome: app.ops.Outcome = outcome.clone()
+    let known: bool = false
+    match move queued {
+        .Some(fin) => {
+            let app.ops.queue.Finished { direction: dir, took: used, outcome: done, .. } = move fin
+            direction = dir
+            took = used
+            final_outcome = move done
+            known = true
+        }
+        .None => {}
+    }
+
+    let rename_pane: Option<app.pane.PaneId> = .None
+    match find_rename_place(s, task) {
+        .Some((wi, ti, side)) => {
+            let refused: Option<str> = final_outcome.refused.clone()
+            if side == 0u8 {
+                rename_pane = .Some(s.windows[wi].tabs.tabs[ti].left.id)
+                let _ = s.windows[wi].tabs.tabs[ti].left.finish_rename(task, refused, mut tx)
+            } else {
+                rename_pane = .Some(s.windows[wi].tabs.tabs[ti].right[0].id)
+                let _ = s.windows[wi].tabs.tabs[ti].right[0].finish_rename(task, refused, mut tx)
+            }
+        }
+        .None => {}
+    }
+
+    if !known && rename_pane is .None { return }
+
+    let asked: Option<app.pane.PaneId> = take_asked_from(mut s, task)
+    let select_in: Option<app.pane.PaneId> = if rename_pane is .Some(pid) {
+        .Some(pid)
+    } else if asked is .Some(pid) && took < SELECT_WITHIN {
+        .Some(pid)
+    } else {
+        .None
+    }
+    refresh_after(mut s, final_outcome, select_in, mut tx)
+    if report(direction, final_outcome) is .Some(text) {
+        let owner: Option<app.pane.PaneId> = if asked is .Some(pid) { .Some(pid) } else { rename_pane }
+        set_notice_for(mut s, owner, text)
+    }
+    s.history.settle(direction, move final_outcome)
+}
+
+// ---------------------------------------------------------------------------
+// Worker events
+
+/// Routes one worker event: read updates and previews to matching Panes/windows, operation
+/// news to the queue/history and affected Panes, and Blood/Viewer/Notice to their state.
+pub fn State.on_event(mut s: State, move ev: app.Event, mut tx: app.Tx) {
+    let task: app.TaskId = ev.task
+    match move ev.news {
+        .Read(update) => {
+            match find_task_window(s.windows, task) {
+                .Some(wi) => {
+                    let _ = s.windows[wi].tabs.on_update(task, move update, mut tx)
+                }
+                .None => {}
+            }
+        }
+        .Progress(progress) => {
+            let _ = s.queue.on(task, .Progress(progress), tx.now)
+        }
+        .Clash(clash) => {
+            let _ = s.queue.on(task, .Clash(clash), tx.now)
+        }
+        .Finished(outcome) => {
+            finish_job(mut s, task, move outcome, mut tx)
+        }
+        .Previewed(loaded) => {
+            let found: Option<u64> = .None
+            for wi in 0..s.windows.len() {
+                if s.windows[wi].preview.task == .Some(task) {
+                    found = .Some(wi)
+                    break
+                }
+            }
+            if found is .Some(wi) {
+                s.windows[wi].preview.task = .None
+                s.windows[wi].preview.loading = false
+                s.windows[wi].preview.loaded = .Some(move loaded)
+            }
+        }
+        .Blood(news) => {
+            let enabled: bool = s.prefs.blood
+            let received: app.blood_switch.Received =
+                s.blood.on_news(move news, task, enabled)
+            if received.search_again {
+                apply_blood_all(mut s, enabled, mut tx)
+            }
+            if received.check_again {
+                s.blood.request_check_if_stale(enabled, .None, 0i64, mut tx)
+            }
+        }
+        .Viewer { ours, problem } => {
+            s.viewer.busy = false
+            match problem {
+                .Some(why) => {
+                    s.viewer.problem = .Some(why)
+                }
+                .None => {
+                    s.viewer.problem = .None
+                    match ours {
+                        .Some(true) => {
+                            s.viewer.current = .Some(app.file_viewer.BUNDLE_ID.clone())
+                        }
+                        .Some(false) => {
+                            s.viewer.current = .Some(app.file_viewer.FINDER.clone())
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .Notice { text } => {
+            if s.active_window < s.windows.len() {
+                s.windows[s.active_window].notice = .Some(text)
+            }
+        }
+        .FolderThere { .. } => {}
+        .Ended => {}
+    }
+    sync_previews(mut s, mut tx)
+}
+
+// ---------------------------------------------------------------------------
+// Overlay and command helpers
+
+priv fn same_opt_str(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn request_viewer(mut s: State, set: Option<bool>, mut tx: app.Tx) {
+    if s.viewer.busy { return }
+    s.viewer.busy = true
+    s.viewer.problem = .None
+    let _ = tx.start(.Viewer { set })
+}
+
+priv fn open_settings_window(
+    mut s: State, win_idx: u64, mut tx: app.Tx
+) needs { app.World } {
+    let _ = commit_rename_in_tabs(mut s.windows[win_idx].tabs, mut tx)
+    s.windows[win_idx].overlay = .Settings
+    request_viewer(mut s, .None, mut tx)
+    s.blood.request_look(s.prefs.blood, .None, 0i64, mut tx)
+}
+
+priv fn open_palette_window(mut s: State, win_idx: u64, mut tx: app.Tx) {
+    s.windows[win_idx].overlay = .Palette(app.palette.Palette.new())
+    tx.focus("palette-field")
+}
+
+priv fn open_path_bar_window(mut s: State, win_idx: u64, mut tx: app.Tx) {
+    let text: str = s.windows[win_idx].tabs.focused().location()
+    s.windows[win_idx].overlay = .PathBar { text, error: .None }
+    tx.focus("path-field")
+}
+
+priv fn open_quicklook_window(mut s: State, win_idx: u64, mut tx: app.Tx) {
+    if s.windows[win_idx].tabs.focused().selected_item().is_none() { return }
+    s.windows[win_idx].overlay = .QuickLook
+    tx.blur()
+}
+
+priv fn close_search_window(mut s: State, win_idx: u64, mut tx: app.Tx) {
+    if s.windows[win_idx].tabs.focused().search.is_none() { return }
+    let ti: u64 = s.windows[win_idx].tabs.active
+    s.windows[win_idx].tabs.tabs[ti].close_search(mut tx)
+    s.windows[win_idx].notice = .None
+    tx.blur()
+}
+
+priv fn open_search_window(
+    mut s: State, win_idx: u64, what: app.search.What, mut tx: app.Tx
+) {
+    close_overlay_window(mut s, win_idx, mut tx)
+    let existing: str = match s.windows[win_idx].tabs.focused().search_text() {
+        .Some(text) => text
+        .None => ""
+    }
+    let ti: u64 = s.windows[win_idx].tabs.active
+    s.windows[win_idx].tabs.tabs[ti].search_for(what, existing, mut tx)
+    let pid: app.pane.PaneId = s.windows[win_idx].tabs.focused().id
+    tx.focus(app.pane.search_field_key(pid))
+}
+
+priv fn search_input_window(mut s: State, win_idx: u64, text: str, mut tx: app.Tx) {
+    let what: app.search.What = match s.windows[win_idx].tabs.focused().search {
+        .Some(search) => search.what
+        .None => return
+    }
+    let ti: u64 = s.windows[win_idx].tabs.active
+    s.windows[win_idx].tabs.tabs[ti].search_for(what, text.clone(), mut tx)
+}
+
+priv fn search_mode_window(
+    mut s: State, win_idx: u64, what: app.search.What, mut tx: app.Tx
+) {
+    let existing: str = match s.windows[win_idx].tabs.focused().search_text() {
+        .Some(text) => text
+        .None => ""
+    }
+    let ti: u64 = s.windows[win_idx].tabs.active
+    s.windows[win_idx].tabs.tabs[ti].search_for(what, existing, mut tx)
+}
+
+priv fn start_rename_window(
+    mut s: State, win_idx: u64, mut tx: app.Tx
+) needs { app.World } {
+    let ti: u64 = s.windows[win_idx].tabs.active
+    if s.windows[win_idx].tabs.tabs[ti].focused().listing.selection_len() > 1u64 {
+        open_batch_window(mut s, win_idx, mut tx)
+        return
+    }
+    let _ = s.windows[win_idx].tabs.tabs[ti].start_rename(mut tx)
+}
+
+priv fn open_batch_window(
+    mut s: State, win_idx: u64, mut tx: app.Tx
+) needs { app.World } {
+    let items: Vec<str> = s.windows[win_idx].tabs.focused().selected_items()
+    if items.len() == 0u64 { return }
+    let batch: app.batch.Batch = app.batch.Batch.new(items)
+    s.windows[win_idx].overlay = .Batch(move batch)
+    tx.focus(app.batch.FIRST)
+}
+
+priv fn copy_items_msg(mut s: State, win_idx: u64, cut: bool, mut tx: app.Tx) {
+    let items: Vec<str> = s.windows[win_idx].tabs.focused().selected_items()
+    if items.len() == 0u64 { return }
+    let verb: str = if cut { "Cut" } else { "Copied" }
+    let label: str = describe_items(items)
+    s.windows[win_idx].notice = .Some("${verb} ${label}.")
+    tx.effects.push(.CopyFiles { paths: items.clone() })
+    if cut {
+        s.cut = items
+    } else {
+        s.cut.clear()
+    }
+}
+
+priv fn clipboard_matches_cut(s: State, items: Vec<str>) -> bool {
+    if items.len() != s.cut.len() { return false }
+    for i in 0..items.len() {
+        if !same_place(items[i], s.cut[i]) { return false }
+    }
+    true
+}
+
+priv fn paste_in(mut s: State, win_idx: u64, move_them: bool, mut tx: app.Tx) {
+    let ti: u64 = s.windows[win_idx].tabs.active
+    s.windows[win_idx].tabs.tabs[ti].close_search(mut tx)
+    let pane: app.pane.PaneId = s.windows[win_idx].tabs.focused().id
+    let into: str = s.windows[win_idx].tabs.focused().location()
+    let items: Vec<str> = tx.clipboard.clone()
+    if items.len() == 0u64 {
+        s.windows[win_idx].notice = .Some("No files on the clipboard.")
+        return
+    }
+    let cut: bool = clipboard_matches_cut(s, items)
+    let request: app.ops.Request = if move_them || cut {
+        s.cut.clear()
+        .Move { items: items.clone(), into }
+    } else {
+        .Copy { items: items.clone(), into }
+    }
+    let _ = submit_request(mut s, win_idx, move request, .Forward, pane, mut tx)
+}
+
+priv fn ask_delete_window(mut s: State, win_idx: u64, mut tx: app.Tx) {
+    let items: Vec<str> = s.windows[win_idx].tabs.focused().selected_items()
+    if items.len() == 0u64 { return }
+    if s.prefs.confirm_delete {
+        s.windows[win_idx].overlay = .ConfirmDelete { items, dont_ask_again: false }
+    } else {
+        let _ = ask_request(mut s, win_idx, .Delete { items }, mut tx)
+    }
+}
+
+priv fn undo_or_redo(mut s: State, win_idx: u64, direction: app.ops.Direction, mut tx: app.Tx) {
+    let record: Option<app.ops.Record> = match direction {
+        .Redo => s.history.take_redo(),
+        _ => s.history.take_undo(),
+    }
+    match move record {
+        .Some(rec) => {
+            let pane: app.pane.PaneId = s.windows[win_idx].tabs.focused().id
+            let _ = submit_request(
+                mut s, win_idx, .Revert(move rec), direction, pane, mut tx
+            )
+        }
+        .None => {
+            let what: str = if direction == .Redo { "redo" } else { "undo" }
+            s.windows[win_idx].notice = .Some("Nothing to ${what}.")
+        }
+    }
+}
+
+priv fn pane_location_of(s: State, id: app.pane.PaneId) -> Option<(u64, str)> {
+    for wi in 0..s.windows.len() {
+        if app.tabs.Tabs.pane(s.windows[wi].tabs, id) is .Some(pane) {
+            return .Some((wi, pane.location()))
+        }
+    }
+    .None
+}
+
+priv fn drop_files_msg(
+    mut s: State,
+    win_idx: u64,
+    pane: app.pane.PaneId,
+    into: Option<str>,
+    paths: Vec<str>,
+    mut tx: app.Tx
+) {
+    let located: Option<(u64, str)> = pane_location_of(s, pane)
+    let .Some((wi, location)) = located else { return }
+    let target: str = match into {
+        .Some(name) => app.join(location, name),
+        .None => location.clone(),
+    }
+    let items: Vec<str> = Vec.new()
+    for path in paths {
+        if same_place(app.parent(path), target) { continue }
+        if path == target { continue }
+        items.push(path.clone())
+    }
+    s.windows[wi].drop_over = .None
+    if items.len() == 0u64 { return }
+    let _ = submit_request(mut s, wi, .Copy { items, into: target }, .Forward, pane, mut tx)
+    let _ = win_idx
+}
+
+priv fn hover_drop_msg(
+    mut s: State, win_idx: u64, pane: app.pane.PaneId, into: Option<str>, over: bool
+) {
+    if win_idx >= s.windows.len() { return }
+    if over {
+        s.windows[win_idx].drop_over = .Some((pane, into.clone()))
+        return
+    }
+    let same: bool = match s.windows[win_idx].drop_over {
+        .Some((was_pane, was_into)) => was_pane == pane && same_opt_str(was_into, into),
+        .None => false,
+    }
+    if same { s.windows[win_idx].drop_over = .None }
+}
+
+priv fn reveal_in_window(mut s: State, win_idx: u64, path: str, mut tx: app.Tx) {
+    let (folder, name) = app.file_viewer.reveal_target(path)
+    close_overlay_window(mut s, win_idx, mut tx)
+    let current: str = s.windows[win_idx].tabs.focused().location()
+    if current != folder {
+        navigate_focused(mut s, win_idx, folder, mut tx)
+    }
+    if name is .Some(n) {
+        select_name_in_tabs(mut s.windows[win_idx].tabs, n)
+        let ti: u64 = s.windows[win_idx].tabs.active
+        s.windows[win_idx].tabs.tabs[ti].reveal_selection(mut tx)
+    }
+}
+
+priv fn palette_run(mut s: State, win_idx: u64, mut tx: app.Tx) needs { app.World } {
+    let action: Option<app.actions.Action> = match s.windows[win_idx].overlay {
+        .Palette(p) => p.picked_action(),
+        _ => .None,
+    }
+    let .Some(chosen) = action else { return }
+    let enabled: bool = State.action_enabled(s, win_idx, chosen)
+    close_overlay_window(mut s, win_idx, mut tx)
+    if enabled {
+        State.run_action(mut s, win_idx, chosen, mut tx)
+    }
+}
+
+priv fn palette_pick(mut s: State, win_idx: u64, index: u64, mut tx: app.Tx) needs { app.World } {
+    let action: Option<app.actions.Action> = match s.windows[win_idx].overlay {
+        .Palette(p) => p.action_at(index),
+        _ => .None,
+    }
+    let .Some(chosen) = action else { return }
+    if !State.action_enabled(s, win_idx, chosen) { return }
+    close_overlay_window(mut s, win_idx, mut tx)
+    State.run_action(mut s, win_idx, chosen, mut tx)
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+
+/// Whether `action` can run now in window `win_idx`, matching the menu and palette dimming.
+pub fn State.action_enabled(
+    s: State, win_idx: u64, action: app.actions.Action
+) -> bool {
+    if win_idx >= s.windows.len() { return false }
+    if s.windows[win_idx].overlay is .Settings && !app.actions.in_settings(action) {
+        return false
+    }
+    let tabs: app.tabs.Tabs = s.windows[win_idx].tabs
+    match action {
+        .Back => tabs.focused().history.can_back(),
+        .Forward => tabs.focused().history.can_forward(),
+        .EnclosingFolder => tabs.focused().location() != "/",
+        .ShowInFolder => {
+            let pane = tabs.focused()
+            pane.results_shown() && pane.listing.selected().is_some()
+        }
+        .Open | .QuickLook | .Rename => tabs.focused().listing.selected().is_some(),
+        .Extract => match tabs.focused().listing.selected() {
+            .Some(name) => is_zip_path(name),
+            .None => false,
+        }
+        .Duplicate | .Compress | .MoveToTrash | .DeleteOutright | .Cut | .Copy => {
+            tabs.focused().listing.selection_len() > 0u64
+        }
+        .StopOperations => s.queue.jobs().len() > 0u64,
+        .Undo => s.history.undo_label().is_some(),
+        .Redo => s.history.redo_label().is_some(),
+        .NextTab | .PreviousTab => tabs.len() > 1u64,
+        .Tab(n) => n == 9u8 || (n >= 1u8 && n.to_u64() <= tabs.len()),
+        .FocusLeftPane => tabs.active().focus() == .Right,
+        .FocusRightPane => tabs.active().is_split() && tabs.active().focus() == .Left,
+        _ => true,
+    }
+}
+
+priv fn select_all_in_tabs(mut tabs: app.tabs.Tabs) {
+    let ti: u64 = tabs.active
+    if tabs.tabs[ti].focus == .Right && tabs.tabs[ti].right.len() > 0u64 {
+        tabs.tabs[ti].right[0].listing.select_all()
+    } else {
+        tabs.tabs[ti].left.listing.select_all()
+    }
+}
+
+priv fn copy_path_msg(mut s: State, win_idx: u64, mut tx: app.Tx) {
+    let paths: Vec<str> = s.windows[win_idx].tabs.focused().selected_items()
+    if paths.len() == 0u64 {
+        paths.push(s.windows[win_idx].tabs.focused().location())
+    }
+    let notice: str = if paths.len() == 1u64 {
+        "Copied ${paths[0]}"
+    } else {
+        "Copied ${paths.len()} paths"
+    }
+    s.windows[win_idx].notice = .Some(notice)
+    tx.copy_text(std.text.join(paths, "\n"))
+}
+
+/// Runs one app Action in window `win_idx`.
+pub fn State.run_action(
+    mut s: State, win_idx: u64, action: app.actions.Action, mut tx: app.Tx
+) needs { app.World } {
+    if win_idx >= s.windows.len() { return }
+    s.active_window = win_idx
+
+    if s.windows[win_idx].overlay is .QuickLook {
+        if action is .QuickLook {
+            close_overlay_window(mut s, win_idx, mut tx)
+            sync_previews(mut s, mut tx)
+        }
+        return
+    }
+    if s.windows[win_idx].overlay is .Batch(_) | .ConfirmDelete { .. } { return }
+    if s.windows[win_idx].overlay is .Settings {
+        if action is .Settings | .CloseTab {
+            close_overlay_window(mut s, win_idx, mut tx)
+            sync_previews(mut s, mut tx)
+            return
+        }
+        if action is .TogglePreview {
+            toggle_previews_all(mut s, mut tx)
+            sync_previews(mut s, mut tx)
+            return
+        }
+        if action is .ToggleHidden {
+            toggle_hidden_all(mut s, mut tx)
+            return
+        }
+        if action is .CommandPalette {
+            open_palette_window(mut s, win_idx, mut tx)
+            return
+        }
+        if action is .NewWindow {
+            open_new_window(mut s, mut tx)
+            return
+        }
+        return
+    }
+
+    match action {
+        .Settings => {
+            if s.windows[win_idx].overlay is .Settings {
+                close_overlay_window(mut s, win_idx, mut tx)
+            } else {
+                open_settings_window(mut s, win_idx, mut tx)
+            }
+        }
+        .CommandPalette => {
+            if s.windows[win_idx].overlay is .Palette(_) {
+                close_overlay_window(mut s, win_idx, mut tx)
+            } else {
+                open_palette_window(mut s, win_idx, mut tx)
+            }
+        }
+        .Open => {
+            s.windows[win_idx].notice = .None
+            let ti: u64 = s.windows[win_idx].tabs.active
+            s.windows[win_idx].tabs.tabs[ti].open_selected(mut tx)
+            retitle_window(mut s, win_idx)
+        }
+        .QuickLook => { open_quicklook_window(mut s, win_idx, mut tx) }
+        .NewWindow => { open_new_window(mut s, mut tx) }
+        .NewFolder => {
+            let ti: u64 = s.windows[win_idx].tabs.active
+            s.windows[win_idx].tabs.tabs[ti].close_search(mut tx)
+            let into: str = s.windows[win_idx].tabs.focused().location()
+            let _ = ask_request(mut s, win_idx, .NewFolder { into }, mut tx)
+        }
+        .SearchNames => { open_search_window(mut s, win_idx, .Names, mut tx) }
+        .SearchContents => { open_search_window(mut s, win_idx, .Contents, mut tx) }
+        .ShowInFolder => {
+            let pane = s.windows[win_idx].tabs.focused()
+            if pane.results_shown() {
+                if pane.selected_item() is .Some(path) {
+                    reveal_in_window(mut s, win_idx, path, mut tx)
+                }
+            }
+        }
+        .Rename => { start_rename_window(mut s, win_idx, mut tx) }
+        .Duplicate => {
+            let items: Vec<str> = s.windows[win_idx].tabs.focused().selected_items()
+            if items.len() > 0u64 {
+                let _ = ask_request(mut s, win_idx, .Duplicate { items }, mut tx)
+            }
+        }
+        .Compress => {
+            let items: Vec<str> = s.windows[win_idx].tabs.focused().selected_items()
+            if items.len() > 0u64 {
+                let into: str = app.parent(items[0])
+                let _ = ask_request(mut s, win_idx, .Compress { items, into }, mut tx)
+            }
+        }
+        .Extract => {
+            let items: Vec<str> = s.windows[win_idx].tabs.focused().selected_items()
+            let zips: Vec<str> = Vec.new()
+            for item in items {
+                if is_zip_path(item) { zips.push(item.clone()) }
+            }
+            if zips.len() > 0u64 {
+                let _ = ask_request(mut s, win_idx, .Extract { items: zips }, mut tx)
+            }
+        }
+        .MoveToTrash => {
+            let items: Vec<str> = s.windows[win_idx].tabs.focused().selected_items()
+            if items.len() > 0u64 {
+                let _ = ask_request(mut s, win_idx, .Trash { items }, mut tx)
+            }
+        }
+        .DeleteOutright => { ask_delete_window(mut s, win_idx, mut tx) }
+        .StopOperations => { s.queue.cancel_all(mut tx) }
+        .Undo => { undo_or_redo(mut s, win_idx, .Undo, mut tx) }
+        .Redo => { undo_or_redo(mut s, win_idx, .Redo, mut tx) }
+        .Cut => { copy_items_msg(mut s, win_idx, true, mut tx) }
+        .Copy => { copy_items_msg(mut s, win_idx, false, mut tx) }
+        .Paste => { paste_in(mut s, win_idx, false, mut tx) }
+        .MoveHere => { paste_in(mut s, win_idx, true, mut tx) }
+        .SelectAll => { select_all_in_tabs(mut s.windows[win_idx].tabs) }
+        .CopyPath => { copy_path_msg(mut s, win_idx, mut tx) }
+        .ToggleHidden => { toggle_hidden_all(mut s, mut tx) }
+        .SortByName => { sort_by_column(mut s, .Name, mut tx) }
+        .SortByKind => { sort_by_column(mut s, .Kind, mut tx) }
+        .SortBySize => { sort_by_column(mut s, .Size, mut tx) }
+        .SortByModified => { sort_by_column(mut s, .Modified, mut tx) }
+        .Back => {
+            s.windows[win_idx].notice = .None
+            s.windows[win_idx].tabs.back(mut tx)
+            retitle_window(mut s, win_idx)
+        }
+        .Forward => {
+            s.windows[win_idx].notice = .None
+            s.windows[win_idx].tabs.forward(mut tx)
+            retitle_window(mut s, win_idx)
+        }
+        .EnclosingFolder => {
+            s.windows[win_idx].notice = .None
+            s.windows[win_idx].tabs.parent(mut tx)
+            retitle_window(mut s, win_idx)
+        }
+        .Computer => { navigate_focused(mut s, win_idx, "/", mut tx) }
+        .Home => {
+            let to: str = app.path_bar.home()
+            navigate_focused(mut s, win_idx, to, mut tx)
+        }
+        .Desktop => {
+            let to: str = app.join(app.path_bar.home(), "Desktop")
+            navigate_focused(mut s, win_idx, to, mut tx)
+        }
+        .Documents => {
+            let to: str = app.join(app.path_bar.home(), "Documents")
+            navigate_focused(mut s, win_idx, to, mut tx)
+        }
+        .Downloads => {
+            let to: str = app.join(app.path_bar.home(), "Downloads")
+            navigate_focused(mut s, win_idx, to, mut tx)
+        }
+        .Applications => { navigate_focused(mut s, win_idx, "/Applications", mut tx) }
+        .Utilities => {
+            navigate_focused(mut s, win_idx, "/Applications/Utilities", mut tx)
+        }
+        .GoToFolder => { open_path_bar_window(mut s, win_idx, mut tx) }
+        .SteerDialog => {
+            let notice: str = if s.prefs.dialog {
+                "Looking for an Open or Save window…"
+            } else {
+                "Turn on the Dialog Helper in Settings first."
+            }
+            s.windows[win_idx].notice = .Some(notice)
+        }
+        .NewTab => {
+            let today: app.format.Today = app.format.Today.now()
+            let prefs: app.settings.Saved = s.prefs
+            let at: str = s.windows[win_idx].tabs.focused().location()
+            let pane: app.pane.Pane = app.pane.Pane.new_at(at, prefs, today)
+            pane.start_load(mut tx)
+            let tab: app.tabs.Tab = app.tabs.Tab.new(move pane)
+            s.windows[win_idx].tabs.open(move tab)
+            after_switch(mut s, win_idx, mut tx)
+        }
+        .CloseTab => {
+            let ti: u64 = s.windows[win_idx].tabs.active
+            if s.windows[win_idx].tabs.close(ti) {
+                after_switch(mut s, win_idx, mut tx)
+            } else {
+                close_window_at(mut s, win_idx, mut tx)
+            }
+        }
+        .NextTab => {
+            s.windows[win_idx].tabs.next()
+            after_switch(mut s, win_idx, mut tx)
+        }
+        .PreviousTab => {
+            s.windows[win_idx].tabs.previous()
+            after_switch(mut s, win_idx, mut tx)
+        }
+        .Tab(n) => {
+            let last: u64 = s.windows[win_idx].tabs.len() - 1u64
+            if n == 9u8 {
+                s.windows[win_idx].tabs.select(last)
+                after_switch(mut s, win_idx, mut tx)
+            } else if n >= 1u8 && n.to_u64() <= s.windows[win_idx].tabs.len() {
+                s.windows[win_idx].tabs.select(n.to_u64() - 1u64)
+                after_switch(mut s, win_idx, mut tx)
+            }
+        }
+        .ToggleSplit => {
+            let ti: u64 = s.windows[win_idx].tabs.active
+            let on: bool = !s.windows[win_idx].tabs.tabs[ti].is_split()
+            let prefs: app.settings.Saved = s.prefs
+            let today: app.format.Today = app.format.Today.now()
+            let made: bool = s.windows[win_idx].tabs.tabs[ti].set_split(
+                on, { at => app.pane.Pane.new_at(at, prefs, today) }
+            )
+            if made && on {
+                let ti2: u64 = s.windows[win_idx].tabs.active
+                s.windows[win_idx].tabs.tabs[ti2].start_load(mut tx)
+            }
+            after_switch(mut s, win_idx, mut tx)
+        }
+        .FocusLeftPane => { focus_side(mut s, win_idx, .Left, mut tx) }
+        .FocusRightPane => { focus_side(mut s, win_idx, .Right, mut tx) }
+        .TogglePreview => {
+            s.windows[win_idx].preview_shown = !s.windows[win_idx].preview_shown
+            s.prefs.preview = s.windows[win_idx].preview_shown
+        }
+    }
+    sync_previews(mut s, mut tx)
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+
+/// Whether the focused element is one of the search fields.
+priv fn typing_in_search(tx: app.Tx) -> bool {
+    tx.focused.starts_with("search-field")
+}
+
+/// Handles one chord in window `win_idx`; true when it was consumed.
+pub fn State.on_key(
+    mut s: State, win_idx: u64, chord: app.keys.Chord, mut tx: app.Tx
+) -> bool needs { app.World } {
+    if win_idx >= s.windows.len() { return false }
+    s.active_window = win_idx
+    let press: app.keys.Press = app.keys.Press {
+        key: chord.key, mods: chord.mods, text: ""
+    }
+    let plain: bool = !chord.mods.cmd && !chord.mods.ctrl
+
+    // Dialogs take their own keys; nothing behind them hears the rest.
+    if s.windows[win_idx].overlay is .ConfirmDelete { .. } {
+        if chord.key == .Escape {
+            State.on_msg(mut s, win_idx, .CancelDelete, mut tx)
+            return true
+        }
+        return s.shortcuts.action(press).is_some() || !chord.mods.cmd
+    }
+
+    if s.windows[win_idx].overlay is .Settings {
+        if chord.key == .Escape {
+            State.on_msg(mut s, win_idx, .CloseOverlay, mut tx)
+            return true
+        }
+        match s.shortcuts.action(press) {
+            .Some(action) => {
+                State.run_action(mut s, win_idx, action, mut tx)
+                return true
+            }
+            .None => {}
+        }
+        return !chord.mods.cmd
+    }
+
+    if s.windows[win_idx].overlay is .Batch(_) {
+        if chord.key == .Escape {
+            State.on_msg(mut s, win_idx, .CloseOverlay, mut tx)
+            return true
+        }
+        if chord.key == .Enter && plain {
+            State.on_msg(mut s, win_idx, .BatchApply, mut tx)
+            return true
+        }
+        return !chord.mods.cmd || s.shortcuts.action(press).is_some()
+    }
+
+    if s.windows[win_idx].overlay is .QuickLook {
+        if chord.key == .Escape {
+            State.on_msg(mut s, win_idx, .CloseOverlay, mut tx)
+            return true
+        }
+        if (chord.key == .Up || chord.key == .Down) && app.keys.Mods.none(chord.mods) {
+            let ti: u64 = s.windows[win_idx].tabs.active
+            let _ = s.windows[win_idx].tabs.tabs[ti].key(press, mut tx)
+            sync_previews(mut s, mut tx)
+            return true
+        }
+        match s.shortcuts.action(press) {
+            .Some(action) if action == .QuickLook => {
+                State.run_action(mut s, win_idx, action, mut tx)
+                return true
+            }
+            _ => {}
+        }
+        return !chord.mods.cmd || s.shortcuts.action(press).is_some()
+    }
+
+    if s.windows[win_idx].overlay is .PathBar { .. } {
+        if chord.key == .Escape {
+            State.on_msg(mut s, win_idx, .PathCancel, mut tx)
+            return true
+        }
+        if chord.key == .Enter && plain {
+            State.on_msg(mut s, win_idx, .PathSubmit, mut tx)
+            return true
+        }
+        if chord.key == .Tab && plain {
+            State.on_msg(mut s, win_idx, .PathComplete, mut tx)
+            return true
+        }
+        if !plain {
+            match s.shortcuts.action(press) {
+                .Some(action) => {
+                    State.on_msg(mut s, win_idx, .CloseOverlay, mut tx)
+                    State.run_action(mut s, win_idx, action, mut tx)
+                    return true
+                }
+                .None => {}
+            }
+        }
+        return false
+    }
+
+    if s.windows[win_idx].overlay is .Palette(_) {
+        if chord.key == .Escape {
+            State.on_msg(mut s, win_idx, .CloseOverlay, mut tx)
+            return true
+        }
+        if plain && chord.key == .Up {
+            State.on_msg(mut s, win_idx, .PaletteMove(-1i64), mut tx)
+            return true
+        }
+        if plain && chord.key == .Down {
+            State.on_msg(mut s, win_idx, .PaletteMove(1i64), mut tx)
+            return true
+        }
+        if plain && chord.key == .Enter {
+            State.on_msg(mut s, win_idx, .PaletteRun, mut tx)
+            return true
+        }
+        if !plain {
+            match s.shortcuts.action(press) {
+                .Some(action) => {
+                    State.on_msg(mut s, win_idx, .CloseOverlay, mut tx)
+                    State.run_action(mut s, win_idx, action, mut tx)
+                    return true
+                }
+                .None => {}
+            }
+        }
+        return false
+    }
+
+    let typing: bool = typing_in_search(tx)
+    if !(typing && plain) {
+        match s.shortcuts.action(press) {
+            .Some(action) => {
+                if typing && app.actions.changes_files(action) { return true }
+                let ti: u64 = s.windows[win_idx].tabs.active
+                if s.windows[win_idx].tabs.tabs[ti].focused().rename is .Some(_) {
+                    if app.actions.changes_files(action) { return true }
+                    let _ = commit_rename_in_tabs(mut s.windows[win_idx].tabs, mut tx)
+                }
+                if !(s.windows[win_idx].overlay is .None) && action != .CommandPalette {
+                    State.on_msg(mut s, win_idx, .CloseOverlay, mut tx)
+                }
+                State.run_action(mut s, win_idx, action, mut tx)
+                return true
+            }
+            .None => {}
+        }
+    }
+
+    if !(s.windows[win_idx].overlay is .None) { return false }
+
+    let ti: u64 = s.windows[win_idx].tabs.active
+    if s.windows[win_idx].tabs.tabs[ti].focused().rename is .Some(_) {
+        if chord.key == .Escape {
+            State.on_msg(mut s, win_idx, .RenameCancel, mut tx)
+            return true
+        }
+        return false
+    }
+    if !plain { return false }
+    if chord.key == .Escape
+        && s.windows[win_idx].tabs.tabs[ti].focused().search is .Some(_) {
+        State.on_msg(mut s, win_idx, .SearchClose, mut tx)
+        return true
+    }
+    if chord.key == .Up
+        && s.windows[win_idx].tabs.tabs[ti].focused().search is .Some(_) {
+        let row: Option<u64> = focused_selected_row(mut s.windows[win_idx].tabs)
+        if row is .None || row == .Some(0u64) {
+            let pid: app.pane.PaneId = s.windows[win_idx].tabs.tabs[ti].focused().id
+            tx.focus(app.pane.search_field_key(pid))
+            return true
+        }
+    }
+    let handled: bool = s.windows[win_idx].tabs.tabs[ti].key(press, mut tx)
+    sync_previews(mut s, mut tx)
+    handled
+}
+
+// ---------------------------------------------------------------------------
+// UI messages
+
+/// Applies one UI message to window `win_idx`'s state.
+pub fn State.on_msg(
+    mut s: State, win_idx: u64, move msg: Msg, mut tx: app.Tx
+) needs { app.World } {
+    if win_idx >= s.windows.len() { return }
+    s.active_window = win_idx
+    match move msg {
+        .Back => {
+            let _ = State.run_action(mut s, win_idx, .Back, mut tx)
+        }
+        .Forward => {
+            let _ = State.run_action(mut s, win_idx, .Forward, mut tx)
+        }
+        .Up => {
+            let _ = State.run_action(mut s, win_idx, .EnclosingFolder, mut tx)
+        }
+        .Navigate(to) => {
+            navigate_focused(mut s, win_idx, to, mut tx)
+        }
+        .Refresh => {
+            s.windows[win_idx].notice = .None
+            s.windows[win_idx].tabs.refresh(mut tx)
+            retitle_window(mut s, win_idx)
+        }
+        .OpenItem { pane, name } => {
+            focus_pane_id(mut s, win_idx, pane, mut tx)
+            s.windows[win_idx].notice = .None
+            open_name_in_tabs(mut s.windows[win_idx].tabs, name, mut tx)
+            retitle_window(mut s, win_idx)
+        }
+        .SelectItem { pane, name } => {
+            focus_pane_id(mut s, win_idx, pane, mut tx)
+            select_name_in_tabs(mut s.windows[win_idx].tabs, name)
+        }
+        .ToggleItem { pane, name } => {
+            focus_pane_id(mut s, win_idx, pane, mut tx)
+            toggle_name_in_tabs(mut s.windows[win_idx].tabs, name)
+        }
+        .RangeItem { pane, name } => {
+            focus_pane_id(mut s, win_idx, pane, mut tx)
+            extend_name_in_tabs(mut s.windows[win_idx].tabs, name)
+        }
+        .FocusPane(id) => {
+            focus_pane_id(mut s, win_idx, id, mut tx)
+        }
+        .SortBy(column) => { sort_by_column(mut s, column, mut tx) }
+        .NewTab => {
+            let _ = State.run_action(mut s, win_idx, .NewTab, mut tx)
+        }
+        .CloseTab => {
+            let _ = State.run_action(mut s, win_idx, .CloseTab, mut tx)
+        }
+        .SelectTab(index) => {
+            s.windows[win_idx].tabs.select(index)
+            after_switch(mut s, win_idx, mut tx)
+        }
+        .NextTab => {
+            let _ = State.run_action(mut s, win_idx, .NextTab, mut tx)
+        }
+        .PrevTab => {
+            let _ = State.run_action(mut s, win_idx, .PreviousTab, mut tx)
+        }
+        .ToggleSplit => {
+            let _ = State.run_action(mut s, win_idx, .ToggleSplit, mut tx)
+        }
+        .TogglePreview => {
+            let _ = State.run_action(mut s, win_idx, .TogglePreview, mut tx)
+        }
+        .ToggleHidden => {
+            let _ = State.run_action(mut s, win_idx, .ToggleHidden, mut tx)
+        }
+        .NewWindow => {
+            let _ = State.run_action(mut s, win_idx, .NewWindow, mut tx)
+        }
+        .CloseWindow => {
+            close_window_at(mut s, win_idx, mut tx)
+        }
+
+        .OpenPathBar => { open_path_bar_window(mut s, win_idx, mut tx) }
+        .PathInput(text) => {
+            if s.windows[win_idx].overlay is .PathBar { .. } {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .PathBar { error: _, .. } => {
+                        s.windows[win_idx].overlay = .PathBar { text, error: .None }
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .PathSubmit => {
+            let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+            match move held {
+                .PathBar { text, error: _ } => {
+                    let location: str = s.windows[win_idx].tabs.focused().location()
+                    let home: str = app.path_bar.home()
+                    let resolved: str = app.path_bar.resolve(text, location, home)
+                    match app.path_bar.classify(resolved) {
+                        .Folder(folder) => {
+                            s.windows[win_idx].overlay = .None
+                            tx.blur()
+                            navigate_focused(mut s, win_idx, folder, mut tx)
+                        }
+                        .Item { folder, name } => {
+                            s.windows[win_idx].overlay = .None
+                            tx.blur()
+                            navigate_focused(mut s, win_idx, folder, mut tx)
+                            select_name_in_tabs(mut s.windows[win_idx].tabs, name)
+                        }
+                        .Missing(path) => {
+                            s.windows[win_idx].overlay = .PathBar {
+                                text,
+                                error: .Some("No such folder: ${path}"),
+                            }
+                        }
+                    }
+                }
+                other => { s.windows[win_idx].overlay = move other }
+            }
+        }
+        .PathComplete => {
+            if s.windows[win_idx].overlay is .PathBar { .. } {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .PathBar { text, error: _ } => {
+                        let location: str = s.windows[win_idx].tabs.focused().location()
+                        let home: str = app.path_bar.home()
+                        let completed: Option<str> = app.path_bar.complete(text, location, home)
+                        let next: str = match completed {
+                            .Some(path) => path
+                            .None => text
+                        }
+                        s.windows[win_idx].overlay = .PathBar { text: next, error: .None }
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .PathCancel => {
+            if s.windows[win_idx].overlay is .PathBar { .. } {
+                close_overlay_window(mut s, win_idx, mut tx)
+            }
+        }
+
+        .OpenSearch(what) => { open_search_window(mut s, win_idx, what, mut tx) }
+        .SearchInput(text) => { search_input_window(mut s, win_idx, text, mut tx) }
+        .SearchMode(what) => { search_mode_window(mut s, win_idx, what, mut tx) }
+        .SearchClose => { close_search_window(mut s, win_idx, mut tx) }
+
+        .StartRename => { start_rename_window(mut s, win_idx, mut tx) }
+        .RenameInput(text) => {
+            set_rename_text_in_tabs(mut s.windows[win_idx].tabs, text)
+        }
+        .RenameCommit => {
+            let _ = commit_rename_in_tabs(mut s.windows[win_idx].tabs, mut tx)
+        }
+        .RenameCancel => {
+            let ti: u64 = s.windows[win_idx].tabs.active
+            s.windows[win_idx].tabs.tabs[ti].cancel_rename(mut tx)
+        }
+
+        .Copy => { copy_items_msg(mut s, win_idx, false, mut tx) }
+        .Cut => { copy_items_msg(mut s, win_idx, true, mut tx) }
+        .Paste => { paste_in(mut s, win_idx, false, mut tx) }
+        .Duplicate => {
+            let items: Vec<str> = s.windows[win_idx].tabs.focused().selected_items()
+            if items.len() > 0u64 {
+                let _ = ask_request(mut s, win_idx, .Duplicate { items }, mut tx)
+            }
+        }
+        .NewFolder => {
+            let ti: u64 = s.windows[win_idx].tabs.active
+            s.windows[win_idx].tabs.tabs[ti].close_search(mut tx)
+            let into: str = s.windows[win_idx].tabs.focused().location()
+            let _ = ask_request(mut s, win_idx, .NewFolder { into }, mut tx)
+        }
+        .Trash => {
+            let items: Vec<str> = s.windows[win_idx].tabs.focused().selected_items()
+            if items.len() > 0u64 {
+                let _ = ask_request(mut s, win_idx, .Trash { items }, mut tx)
+            }
+        }
+        .AskDelete => { ask_delete_window(mut s, win_idx, mut tx) }
+        .ConfirmDelete { dont_ask } => {
+            let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+            match move held {
+                .ConfirmDelete { items, dont_ask_again } => {
+                    tx.blur()
+                    if dont_ask || dont_ask_again {
+                        s.prefs.confirm_delete = false
+                    }
+                    let pane: app.pane.PaneId = s.windows[win_idx].tabs.focused().id
+                    let _ = submit_request(
+                        mut s, win_idx, .Delete { items }, .Forward, pane, mut tx
+                    )
+                }
+                other => { s.windows[win_idx].overlay = move other }
+            }
+        }
+        .ToggleConfirmDontAsk => {
+            let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+            match move held {
+                .ConfirmDelete { items, dont_ask_again } => {
+                    s.windows[win_idx].overlay = .ConfirmDelete {
+                        items,
+                        dont_ask_again: !dont_ask_again,
+                    }
+                }
+                other => { s.windows[win_idx].overlay = move other }
+            }
+        }
+        .CancelDelete => {
+            let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+            match move held {
+                .ConfirmDelete { .. } => { tx.blur() }
+                other => { s.windows[win_idx].overlay = move other }
+            }
+        }
+        .Compress => {
+            let items: Vec<str> = s.windows[win_idx].tabs.focused().selected_items()
+            if items.len() > 0u64 {
+                let into: str = app.parent(items[0])
+                let _ = ask_request(mut s, win_idx, .Compress { items, into }, mut tx)
+            }
+        }
+        .Extract => {
+            let items: Vec<str> = s.windows[win_idx].tabs.focused().selected_items()
+            let zips: Vec<str> = Vec.new()
+            for item in items {
+                if is_zip_path(item) { zips.push(item.clone()) }
+            }
+            if zips.len() > 0u64 {
+                let _ = ask_request(mut s, win_idx, .Extract { items: zips }, mut tx)
+            }
+        }
+        .Undo => { undo_or_redo(mut s, win_idx, .Undo, mut tx) }
+        .Redo => { undo_or_redo(mut s, win_idx, .Redo, mut tx) }
+        .CancelJob(task) => {
+            s.queue.cancel(task, mut tx)
+            tx.blur()
+        }
+        .AnswerClash { job, choice, apply_to_all } => {
+            let allowed: bool = true
+            for status in s.queue.jobs() {
+                if status.id == job {
+                    match status.clash {
+                        .Some(clash) => {
+                            if choice == .Merge && !clash.can_merge() {
+                                allowed = false
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            if allowed {
+                s.queue.answer(job, app.ops.Answer { choice, apply_to_all }, mut tx)
+                tx.blur()
+            }
+        }
+        .DropFiles { pane, into, paths } => {
+            drop_files_msg(mut s, win_idx, pane, into, paths, mut tx)
+        }
+        .HoverDrop { pane, into, over } => {
+            hover_drop_msg(mut s, win_idx, pane, into, over)
+        }
+
+        .OpenPalette => { open_palette_window(mut s, win_idx, mut tx) }
+        .PaletteInput(text) => {
+            if s.windows[win_idx].overlay is .Palette(_) {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .Palette(p) => {
+                        p.set_query(text)
+                        s.windows[win_idx].overlay = .Palette(move p)
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .PaletteMove(delta) => {
+            if s.windows[win_idx].overlay is .Palette(_) {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .Palette(p) => {
+                        p.move_by(delta)
+                        s.windows[win_idx].overlay = .Palette(move p)
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .PaletteRun => { palette_run(mut s, win_idx, mut tx) }
+        .PalettePick(index) => { palette_pick(mut s, win_idx, index, mut tx) }
+        .OpenBatch => { open_batch_window(mut s, win_idx, mut tx) }
+        .BatchMode(mode) => {
+            if s.windows[win_idx].overlay is .Batch(_) {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .Batch(b) => {
+                        b.mode = mode
+                        let _ = b.plan()
+                        s.windows[win_idx].overlay = .Batch(move b)
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .BatchFind(text) => {
+            if s.windows[win_idx].overlay is .Batch(_) {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .Batch(b) => {
+                        b.find = text.clone()
+                        let _ = b.plan()
+                        s.windows[win_idx].overlay = .Batch(move b)
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .BatchReplace(text) => {
+            if s.windows[win_idx].overlay is .Batch(_) {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .Batch(b) => {
+                        b.replace = text.clone()
+                        let _ = b.plan()
+                        s.windows[win_idx].overlay = .Batch(move b)
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .BatchAdd(text) => {
+            if s.windows[win_idx].overlay is .Batch(_) {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .Batch(b) => {
+                        b.add = text.clone()
+                        let _ = b.plan()
+                        s.windows[win_idx].overlay = .Batch(move b)
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .BatchPrefix(text) => {
+            if s.windows[win_idx].overlay is .Batch(_) {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .Batch(b) => {
+                        b.pattern = text.clone()
+                        let _ = b.plan()
+                        s.windows[win_idx].overlay = .Batch(move b)
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .BatchStart(text) => {
+            if s.windows[win_idx].overlay is .Batch(_) {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .Batch(b) => {
+                        let parsed: u64 = try {
+                            std.num.parse_u64(text)?
+                        } catch {
+                            std.Malformed { .. } => b.start,
+                            std.Overflow { .. } => b.start,
+                        }
+                        b.start = parsed
+                        let _ = b.plan()
+                        s.windows[win_idx].overlay = .Batch(move b)
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .BatchToggleRegex => {
+            if s.windows[win_idx].overlay is .Batch(_) {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .Batch(b) => {
+                        b.regex = !b.regex
+                        let _ = b.plan()
+                        s.windows[win_idx].overlay = .Batch(move b)
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .BatchToggleCase => {
+            if s.windows[win_idx].overlay is .Batch(_) {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .Batch(b) => {
+                        b.case_sensitive = !b.case_sensitive
+                        let _ = b.plan()
+                        s.windows[win_idx].overlay = .Batch(move b)
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .BatchToggleAfter => {
+            if s.windows[win_idx].overlay is .Batch(_) {
+                let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+                match move held {
+                    .Batch(b) => {
+                        b.add_at = if b.add_at == .After { .Before } else { .After }
+                        let _ = b.plan()
+                        s.windows[win_idx].overlay = .Batch(move b)
+                    }
+                    other => { s.windows[win_idx].overlay = move other }
+                }
+            }
+        }
+        .BatchApply => {
+            let held: Overlay = std.mem.replace(mut s.windows[win_idx].overlay, .None)
+            match move held {
+                .Batch(b) => {
+                    let _ = b.plan()
+                    match b.request() {
+                        .Some(request) => {
+                            let pane: app.pane.PaneId = s.windows[win_idx].tabs.focused().id
+                            tx.blur()
+                            let _ = submit_request(
+                                mut s, win_idx, move request, .Forward, pane, mut tx
+                            )
+                        }
+                        .None => { s.windows[win_idx].overlay = .Batch(move b) }
+                    }
+                }
+                other => { s.windows[win_idx].overlay = move other }
+            }
+        }
+
+        .OpenSettings => { open_settings_window(mut s, win_idx, mut tx) }
+        .SettingsToggleHidden => { toggle_hidden_all(mut s, mut tx) }
+        .SettingsTogglePreview => { toggle_previews_all(mut s, mut tx) }
+        .SettingsToggleBlood => {
+            s.prefs.blood = !s.prefs.blood
+            let on: bool = s.prefs.blood
+            s.blood.reset()
+            apply_blood_all(mut s, on, mut tx)
+            if on {
+                s.blood.request_update(true, mut tx)
+            }
+        }
+        .SettingsBloodUpdate => {
+            s.blood.request_update(s.prefs.blood, mut tx)
+        }
+        .SettingsToggleViewer => {
+            let ours: bool = match s.viewer.is_ours() {
+                .Some(value) => value
+                .None => false
+            }
+            request_viewer(mut s, .Some(!ours), mut tx)
+        }
+        .SettingsToggleConfirmDelete => {
+            s.prefs.confirm_delete = !s.prefs.confirm_delete
+        }
+        .OpenQuickLook => { open_quicklook_window(mut s, win_idx, mut tx) }
+        .CloseOverlay => { close_overlay_window(mut s, win_idx, mut tx) }
+
+        .Action(action) => {
+            State.run_action(mut s, win_idx, action, mut tx)
+        }
+        .Key(chord) => {
+            let _ = State.on_key(mut s, win_idx, chord, mut tx)
+        }
+        .TypeAhead(text) => { typeahead_focused(mut s, win_idx, text, mut tx) }
+        .ScrollBy { pane, dy } => {
+            let ti: u64 = s.windows[win_idx].tabs.active
+            if s.windows[win_idx].tabs.tabs[ti].left.id == pane {
+                let p = s.windows[win_idx].tabs.tabs[ti].left
+                let cur: f32 = p.scroll_for(p.location()) ?? 0.0
+                let row_h: f32 = if p.results_shown() { 44.0 } else { 28.0 }
+                let total_h: f32 = p.listing.len().to_f32() * row_h
+                let max_y: f32 = if total_h > 200.0 { total_h - 200.0 } else { 0.0 }
+                let next: f32 = cur - dy
+                let clamped: f32 = if next < 0.0 { 0.0 } else if next > max_y { max_y } else { next }
+                s.windows[win_idx].tabs.tabs[ti].left.set_scroll(clamped)
+            } else if s.windows[win_idx].tabs.tabs[ti].right.len() > 0u64
+                && s.windows[win_idx].tabs.tabs[ti].right[0].id == pane
+            {
+                let rp = s.windows[win_idx].tabs.tabs[ti].right[0]
+                let cur: f32 = rp.scroll_for(rp.location()) ?? 0.0
+                let row_h: f32 = if rp.results_shown() { 44.0 } else { 28.0 }
+                let total_h: f32 = rp.listing.len().to_f32() * row_h
+                let max_y: f32 = if total_h > 200.0 { total_h - 200.0 } else { 0.0 }
+                let next: f32 = cur - dy
+                let clamped: f32 = if next < 0.0 { 0.0 } else if next > max_y { max_y } else { next }
+                s.windows[win_idx].tabs.tabs[ti].right[0].set_scroll(clamped)
+            }
+        }
+        .Noop => {}
+    }
+    sync_previews(mut s, mut tx)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+priv fn test_entry(name: str, kind: app.reader.Kind) -> app.reader.Entry {
+    app.reader.Entry {
+        ty: app.file_types.classify(name, kind)
+        name: name.clone()
+        kind
+        size: 0u64
+        modified: 0i64
+        hidden: name.starts_with(".")
+        found: .None
+    }
+}
+
+priv fn test_file(name: str) -> app.reader.Entry { test_entry(name, .File) }
+
+priv fn test_dir(name: str) -> app.reader.Entry { test_entry(name, .Dir) }
+
+priv fn test_state(start: str) -> (State, app.Tx) needs { app.World } {
+    let tx = app.Tx.new()
+    let s = State.new(start, app.settings.Saved {}, app.shortcuts.Shortcuts.new(), mut tx)
+    (s, tx)
+}
+
+priv fn feed_loaded(mut s: State, win_idx: u64, entries: Vec<app.reader.Entry>) {
+    let task: app.TaskId =
+        s.windows[win_idx].tabs.focused().task_id() ?? app.TaskId { n: 0u64 }
+    let tx1 = app.Tx.new()
+    State.on_event(
+        mut s, app.Event { task, news: .Read(.Entries(entries.clone())) }, mut tx1
+    )
+    let tx2 = app.Tx.new()
+    State.on_event(mut s, app.Event { task, news: .Read(.Done) }, mut tx2)
+}
+
+priv fn start_count(tx: app.Tx) -> u64 {
+    let count: u64 = 0u64
+    for e in tx.effects {
+        if e is .Start { .. } { count += 1u64 }
+    }
+    count
+}
+
+priv fn cancel_count(tx: app.Tx) -> u64 {
+    let count: u64 = 0u64
+    for e in tx.effects {
+        if e is .Cancel(_) { count += 1u64 }
+    }
+    count
+}
+
+priv fn last_start_task(tx: app.Tx) -> Option<app.TaskId> {
+    let found: Option<app.TaskId> = .None
+    for e in tx.effects {
+        if e is .Start { task, .. } { found = .Some(task) }
+    }
+    found
+}
+
+priv fn has_read_start(tx: app.Tx, path: str) -> bool {
+    for e in tx.effects {
+        if e is .Start { job, .. } && job is .Read { path: p } && p == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_preview_start(tx: app.Tx, path: str) -> bool {
+    for e in tx.effects {
+        if e is .Start { job, .. } && job is .Preview { path: p } && p == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_operation_start(tx: app.Tx) -> bool {
+    for e in tx.effects {
+        if e is .Start { job, .. } && job is .Operation(_) { return true }
+    }
+    false
+}
+
+priv fn has_blood_start(tx: app.Tx, kind: app.blood_tools.Task) -> bool {
+    for e in tx.effects {
+        if e is .Start { job, .. } && job is .Blood(k) && k == kind { return true }
+    }
+    false
+}
+
+priv fn has_viewer_start(tx: app.Tx, on: Option<bool>) -> bool {
+    for e in tx.effects {
+        if e is .Start { job, .. } && job is .Viewer { set } {
+            if same_opt_bool(set, on) { return true }
+        }
+    }
+    false
+}
+
+priv fn same_opt_bool(a: Option<bool>, b: Option<bool>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn has_quit(tx: app.Tx) -> bool {
+    for e in tx.effects {
+        if e is .Quit { return true }
+    }
+    false
+}
+
+priv fn has_focus(tx: app.Tx, key: str) -> bool {
+    for e in tx.effects {
+        if e is .Focus { key: k } && k == key { return true }
+    }
+    false
+}
+
+priv fn has_copy_files(tx: app.Tx, path: str) -> bool {
+    for e in tx.effects {
+        if e is .CopyFiles { paths } {
+            for p in paths {
+                if p == path { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn selected_names_of(s: State, win_idx: u64) -> Vec<str> {
+    s.windows[win_idx].tabs.focused().listing.selected_names()
+}
+
+test "startup creates the main window, starts its read and seeds defaults" {
+    provide { app.World } {
+        let (s, tx) = test_state("/root")
+        assert s.windows.len() == 1u64
+        assert s.active_window == 0u64
+        assert s.start == "/root"
+        assert s.windows[0].id == 1u64
+        assert s.windows[0].title == "root"
+        assert s.windows[0].tabs.len() == 1u64
+        assert s.windows[0].tabs.focused().location() == "/root"
+        assert s.windows[0].preview_shown == false
+        assert s.windows[0].overlay is .None
+        assert s.windows[0].notice is .None
+        assert s.windows[0].preview.path is .None
+        assert s.windows[0].preview.loading == false
+        assert s.prefs == app.settings.Saved {}
+        assert s.cut.len() == 0u64
+        assert s.asked_from.len() == 0u64
+        assert s.quit_asked == false
+        assert start_count(tx) == 1u64
+        assert has_read_start(tx, "/root")
+        assert State.folder_title("/") == "/"
+        assert State.folder_title("/a/b/") == "b"
+        assert State.folder_title("/root/note.txt") == "note.txt"
+    }
+}
+
+test "navigation back forward up refresh and titles" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_dir("sub"), test_file("a.txt")])
+        assert s.windows[0].tabs.focused().listing.len() == 2u64
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Navigate("/root/sub"), mut tx)
+        assert s.windows[0].tabs.focused().location() == "/root/sub"
+        assert s.windows[0].title == "sub"
+        assert has_read_start(tx, "/root/sub")
+        feed_loaded(mut s, 0u64, [test_dir("inner")])
+        assert selected_names_of(s, 0u64).len() == 0u64
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Back, mut tx)
+        assert s.windows[0].tabs.focused().location() == "/root"
+        assert s.windows[0].title == "root"
+        assert has_read_start(tx, "/root")
+        feed_loaded(mut s, 0u64, [test_dir("sub"), test_file("a.txt")])
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Forward, mut tx)
+        assert s.windows[0].tabs.focused().location() == "/root/sub"
+        feed_loaded(mut s, 0u64, [test_dir("inner")])
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Up, mut tx)
+        assert s.windows[0].tabs.focused().location() == "/root"
+        assert s.windows[0].title == "root"
+        feed_loaded(mut s, 0u64, [test_dir("sub"), test_file("a.txt")])
+        assert s.windows[0].tabs.focused().listing.selected() is .Some("sub")
+
+        // Refresh starts another read and clears the notice without changing Location.
+        s.windows[0].notice = .Some("old")
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Refresh, mut tx)
+        assert s.windows[0].notice is .None
+        assert has_read_start(tx, "/root")
+        assert s.windows[0].tabs.focused().location() == "/root"
+
+        // OpenItem opens a folder in place and a file begins an Open job.
+        feed_loaded(mut s, 0u64, [test_dir("sub"), test_file("a.txt")])
+        let pane = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenItem { pane, name: "sub" }, mut tx)
+        assert s.windows[0].tabs.focused().location() == "/root/sub"
+        assert s.windows[0].title == "sub"
+        feed_loaded(mut s, 0u64, [test_file("a.txt")])
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenItem { pane, name: "a.txt" }, mut tx)
+        let opened: bool = false
+        for e in tx.effects {
+            if e is .Start { job, .. } && job is .Open { path } && path == "/root/sub/a.txt" {
+                opened = true
+            }
+        }
+        assert opened
+    }
+}
+
+test "selection messages focus panes and handle single toggle and range clicks" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt"), test_file("b.txt"), test_file("c.txt")])
+        let pid = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane: pid, name: "b.txt" }, mut tx)
+        assert s.windows[0].tabs.focused().listing.selected() is .Some("b.txt")
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .ToggleItem { pane: pid, name: "c.txt" }, mut tx)
+        assert selected_names_of(s, 0u64) == ["b.txt", "c.txt"]
+        assert s.windows[0].tabs.focused().listing.selected() is .Some("c.txt")
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane: pid, name: "a.txt" }, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .RangeItem { pane: pid, name: "c.txt" }, mut tx)
+        assert selected_names_of(s, 0u64) == ["a.txt", "b.txt", "c.txt"]
+    }
+}
+
+test "tabs open switch cycle close and last close asks to quit" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_dir("sub")])
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .NewTab, mut tx)
+        assert s.windows[0].tabs.len() == 2u64
+        assert s.windows[0].tabs.active_index() == 1u64
+        assert s.windows[0].tabs.focused().location() == "/root"
+        assert has_read_start(tx, "/root")
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectTab(0u64), mut tx)
+        assert s.windows[0].tabs.active_index() == 0u64
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .NextTab, mut tx)
+        assert s.windows[0].tabs.active_index() == 1u64
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PrevTab, mut tx)
+        assert s.windows[0].tabs.active_index() == 0u64
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .CloseTab, mut tx)
+        assert s.windows[0].tabs.len() == 1u64
+        assert s.windows.len() == 1u64
+
+        // Closing the last Tab of the only Window asks to quit rather than leaving none.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .CloseTab, mut tx)
+        assert s.windows.len() == 1u64
+        assert has_quit(tx)
+    }
+}
+
+test "split toggles sides and keeps the focused pane" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_dir("sub"), test_file("a.txt")])
+        let left_id = s.windows[0].tabs.focused().id
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .ToggleSplit, mut tx)
+        assert s.windows[0].tabs.active().is_split()
+        assert s.windows[0].tabs.active().focus() == .Right
+        assert s.windows[0].tabs.pane_count() == 2u64
+        let right_id = s.windows[0].tabs.focused().id
+        assert right_id != left_id
+        assert has_read_start(tx, "/root")
+        // The new right Pane has its own selection.
+        feed_loaded(mut s, 0u64, [test_file("r.txt")])
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .FocusPane(left_id), mut tx)
+        assert s.windows[0].tabs.active().focus() == .Left
+        assert s.windows[0].tabs.focused().id == left_id
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Action(.FocusRightPane), mut tx)
+        assert s.windows[0].tabs.active().focus() == .Right
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .ToggleSplit, mut tx)
+        assert !s.windows[0].tabs.active().is_split()
+        assert s.windows[0].tabs.active().focus() == .Left
+        assert s.windows[0].tabs.pane_count() == 1u64
+        // Turning Split off with focus on Right kept that right Pane.
+        assert s.windows[0].tabs.focused().id == right_id
+    }
+}
+
+test "windows open and close independently and session saves them" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_dir("sub"), test_file("a.txt")])
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Navigate("/root/sub"), mut tx)
+        feed_loaded(mut s, 0u64, [test_file("inner.txt")])
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .NewTab, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .ToggleSplit, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .TogglePreview, mut tx)
+        assert s.windows[0].preview_shown
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .NewWindow, mut tx)
+        assert s.windows.len() == 2u64
+        assert s.windows[1].id == 2u64
+        assert s.active_window == 1u64
+        assert s.windows[1].tabs.focused().location() == "/root"
+        assert has_read_start(tx, "/root")
+
+        let session: app.windows.Session = State.to_session(s)
+        assert session.windows.len() == 2u64
+        assert session.front == 1u64
+        assert session.windows[0].tabs.len() == 2u64
+        assert session.windows[0].tabs[0].left == "/root/sub"
+        assert session.windows[0].tabs[1].right is .Some(right) && right == "/root/sub"
+        assert session.windows[0].tabs[1].focus_right == true
+        assert session.windows[0].preview == true
+        assert session.windows[0].bounds is .None
+        assert session.windows[1].tabs.len() == 1u64
+        assert session.windows[1].preview == true
+
+        // Closing the second window returns to the first; closing the last asks to quit.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .CloseWindow, mut tx) // closes window 0, active becomes 0? no: win_idx 0
+        assert s.windows.len() == 1u64
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .CloseWindow, mut tx)
+        assert s.windows.len() == 1u64
+        assert has_quit(tx)
+    }
+}
+
+test "path bar opens submits folders items missing paths and completes folders" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("state-path-bar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let sub: str = std.path.join(root, "sub")
+        let docs: str = std.path.join(root, "Documents")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(docs)?
+        std.sys.write_text(std.path.join(root, "note.txt"), "hi")?
+
+        let (s, _boot) = test_state(root)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenPathBar, mut tx)
+        assert s.windows[0].overlay is .PathBar { text: t, error: .None } && t == root
+        assert has_focus(tx, "path-field")
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PathInput(sub.clone()), mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PathSubmit, mut tx)
+        assert s.windows[0].tabs.focused().location() == sub
+        assert s.windows[0].overlay is .None
+        assert has_read_start(tx, sub)
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenPathBar, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PathInput(std.path.join(root, "note.txt")), mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PathSubmit, mut tx)
+        assert s.windows[0].tabs.focused().location() == root
+        assert s.windows[0].tabs.focused().listing.selected() is .Some("note.txt")
+        assert s.windows[0].overlay is .None
+
+        // Missing paths keep the field open with an error and stay where we were.
+        let missing: str = std.path.join(root, "nope")
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenPathBar, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PathInput(missing.clone()), mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PathSubmit, mut tx)
+        assert s.windows[0].tabs.focused().location() == root
+        assert s.windows[0].overlay is .PathBar { text: t, error: e } && t == missing && e is .Some(_)
+
+        // Tab completion finds the one matching folder and appends a slash.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PathInput("Doc"), mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PathComplete, mut tx)
+        assert s.windows[0].overlay is .PathBar { text: t, error: .None } && t == "Documents/"
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PathCancel, mut tx)
+        assert s.windows[0].overlay is .None
+    }
+}
+
+test "search opens types switches modes and closes back to the folder" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt"), test_file("notes.txt")])
+        let pid = s.windows[0].tabs.focused().id
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenSearch(.Names), mut tx)
+        assert s.windows[0].tabs.focused().search is .Some(_)
+        assert has_focus(tx, app.pane.search_field_key(pid))
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SearchInput("note"), mut tx)
+        assert s.windows[0].tabs.focused().search_text() is .Some("note")
+        let searched: bool = false
+        for e in tx.effects {
+            if e is .Start { job, .. } && job is .Search { query, blood } {
+                searched = true
+                assert query.root == "/root"
+                assert query.text == "note"
+                assert query.what == .Names
+                assert !query.hidden
+                assert !blood
+            }
+        }
+        assert searched
+        feed_loaded(mut s, 0u64, [test_file("src/notes.txt")])
+        assert s.windows[0].tabs.focused().listing.len() == 1u64
+
+        // Switching modes keeps the text and searches contents.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SearchMode(.Contents), mut tx)
+        let contents: bool = false
+        for e in tx.effects {
+            if e is .Start { job, .. } && job is .Search { query, .. } {
+                if query.what == .Contents && query.text == "note" { contents = true }
+            }
+        }
+        assert contents
+        assert s.windows[0].tabs.focused().search_text() is .Some("note")
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SearchClose, mut tx)
+        assert s.windows[0].tabs.focused().search is .None
+        assert s.windows[0].notice is .None
+        assert has_read_start(tx, "/root")
+
+        // Closing when no search is open does nothing.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SearchClose, mut tx)
+        assert start_count(tx) == 0u64
+    }
+}
+
+test "preview follows selection starts cancels and accepts loaded items" {
+    provide { app.World } {
+        let prefs: app.settings.Saved = app.settings.Saved { preview: true }
+        let boot = app.Tx.new()
+        let s = State.new(
+            "/root", prefs, app.shortcuts.Shortcuts.new(), mut boot
+        )
+        feed_loaded(mut s, 0u64, [test_file("a.txt"), test_file("b.txt")])
+        let pid = s.windows[0].tabs.focused().id
+        assert s.windows[0].preview.path is .None
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane: pid, name: "a.txt" }, mut tx)
+        assert has_preview_start(tx, "/root/a.txt")
+        tx.effects.clear()
+        assert s.windows[0].preview.path is .Some("/root/a.txt")
+        assert s.windows[0].preview.loading
+        let task_a: app.TaskId = s.windows[0].preview.task ?? app.TaskId { n: 0u64 }
+
+        // Moving the selection cancels the stale task and starts the new one.
+        State.on_msg(mut s, 0u64, .SelectItem { pane: pid, name: "b.txt" }, mut tx)
+        assert s.windows[0].preview.path is .Some("/root/b.txt")
+        assert cancel_count(tx) == 1u64
+        assert has_preview_start(tx, "/root/b.txt")
+        let task_b: app.TaskId = s.windows[0].preview.task ?? app.TaskId { n: 0u64 }
+        assert task_b != task_a
+
+        let loaded_a: app.preview.load.Loaded = app.preview.load.Loaded {
+            meta: app.preview.load.Meta {
+                kind_text: "Text"
+                size: 2u64
+                created: 0i64
+                modified: 0i64
+                dimensions: .None
+            }
+            body: .Text { text: "old", truncated: false }
+        }
+        tx.effects.clear()
+        State.on_event(
+            mut s, app.Event { task: task_a, news: .Previewed(loaded_a) }, mut tx
+        )
+        assert s.windows[0].preview.task == .Some(task_b)
+        assert s.windows[0].preview.loaded is .None
+
+        let loaded_b: app.preview.load.Loaded = app.preview.load.Loaded {
+            meta: app.preview.load.Meta {
+                kind_text: "Text"
+                size: 2u64
+                created: 0i64
+                modified: 0i64
+                dimensions: .None
+            }
+            body: .Text { text: "new", truncated: false }
+        }
+        tx.effects.clear()
+        State.on_event(
+            mut s, app.Event { task: task_b, news: .Previewed(loaded_b) }, mut tx
+        )
+        assert !s.windows[0].preview.loading
+        assert s.windows[0].preview.task is .None
+        assert s.windows[0].preview.loaded is .Some(loaded)
+            && loaded.body is .Text { text: "new", .. }
+
+        // Hiding the Preview Panel clears the target.
+        tx.effects.clear()
+        State.on_msg(mut s, 0u64, .TogglePreview, mut tx)
+        assert !s.windows[0].preview_shown
+        assert s.windows[0].preview.path is .None
+        assert s.windows[0].preview.loaded is .None
+
+        // Turning it on starts a load, turning it off again cancels it.
+        tx.effects.clear()
+        State.on_msg(mut s, 0u64, .TogglePreview, mut tx)
+        assert s.windows[0].preview.path is .Some("/root/b.txt")
+        let task_c: app.TaskId = s.windows[0].preview.task ?? app.TaskId { n: 0u64 }
+        tx.effects.clear()
+        State.on_msg(mut s, 0u64, .TogglePreview, mut tx)
+        assert cancel_count(tx) == 1u64
+        assert s.windows[0].preview.path is .None
+        let _ = task_c
+    }
+}
+
+test "quick look opens on a selection follows and cancels on close" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt"), test_file("b.txt")])
+        let pid = s.windows[0].tabs.focused().id
+
+        // Without a selection Quick Look does not open.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenQuickLook, mut tx)
+        assert s.windows[0].overlay is .None
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane: pid, name: "a.txt" }, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenQuickLook, mut tx)
+        assert s.windows[0].overlay is .QuickLook
+        assert s.windows[0].preview.path is .Some("/root/a.txt")
+        assert has_preview_start(tx, "/root/a.txt")
+        let task: app.TaskId = s.windows[0].preview.task ?? app.TaskId { n: 0u64 }
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .CloseOverlay, mut tx)
+        assert s.windows[0].overlay is .None
+        assert cancel_count(tx) == 1u64
+        assert s.windows[0].preview.path is .None
+        let _ = task
+    }
+}
+
+test "rename edits commits refuses and succeeds on the direct operation job" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt"), test_file("b.txt")])
+        let pid = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane: pid, name: "a.txt" }, mut tx)
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .StartRename, mut tx)
+        assert s.windows[0].tabs.focused().rename is .Some(rename)
+            && rename.edit.text == "a.txt"
+            && rename.edit.selection() == (0u64, 1u64)
+            && rename.name == "a.txt"
+            && rename.item == "/root/a.txt"
+        assert has_focus(tx, app.pane.RENAME_FIELD)
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .RenameInput("renamed"), mut tx)
+        assert s.windows[0].tabs.focused().rename_text() is .Some("renamed")
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .RenameCommit, mut tx)
+        let task: app.TaskId = last_start_task(tx) ?? app.TaskId { n: 0u64 }
+        let rename_req: bool = false
+        for e in tx.effects {
+            if e is .Start { job, .. } && job is .Operation(.Rename { item, to }) {
+                assert item == "/root/a.txt"
+                assert to == "renamed"
+                rename_req = true
+            }
+        }
+        assert rename_req
+        assert s.windows[0].tabs.focused().rename is .Some(r) && r.job == .Some(task)
+
+        // A refusal leaves the field open with the reason.
+        let refused_outcome: app.ops.Outcome = app.ops.Outcome {
+            label: "Rename"
+            refused: .Some("This name is taken.")
+        }
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s,
+            app.Event { task, news: .Finished(refused_outcome) },
+            mut tx
+        )
+        assert s.windows[0].tabs.focused().rename is .Some(r)
+            && r.job is .None
+            && r.refused is .Some("This name is taken.")
+        assert has_focus(tx, app.pane.RENAME_FIELD)
+
+        // A successful rename closes the field, refreshes and records history.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .RenameCommit, mut tx)
+        let task2: app.TaskId = last_start_task(tx) ?? app.TaskId { n: 0u64 }
+        let ok_outcome: app.ops.Outcome = app.ops.Outcome {
+            label: "Rename"
+            steps: [app.ops.Step.Moved {
+                from: "/root/a.txt"
+                to: "/root/renamed"
+                id: app.ops.FileId { dev: 1u64, ino: 2u64, size: 1u64, mtime_ns: 1i64 }
+            }]
+            placed: ["/root/renamed"]
+        }
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s, app.Event { task: task2, news: .Finished(ok_outcome) }, mut tx
+        )
+        assert s.windows[0].tabs.focused().rename is .None
+        assert s.history.undo_label() is .Some("Rename")
+        assert has_read_start(tx, "/root")
+        feed_loaded(mut s, 0u64, [test_file("renamed"), test_file("b.txt")])
+        assert selected_names_of(s, 0u64) == ["renamed"]
+
+        // Committing an unchanged name just closes the field.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .StartRename, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .RenameCommit, mut tx)
+        assert s.windows[0].tabs.focused().rename is .None
+        assert start_count(tx) == 0u64
+    }
+}
+
+test "start rename on several selected items opens the batch overlay" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt"), test_file("b.txt")])
+        let pid = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane: pid, name: "a.txt" }, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .ToggleItem { pane: pid, name: "b.txt" }, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .StartRename, mut tx)
+        assert s.windows[0].overlay is .Batch(batch) && batch.items.len() == 2u64
+        assert has_focus(tx, app.batch.FIRST)
+    }
+}
+
+test "typeahead and key routing select rows and run shortcuts" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [
+            test_file("alpha.txt"), test_file("beta.txt"), test_file("bravo.txt")
+        ])
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .TypeAhead("br"), mut tx)
+        assert s.windows[0].tabs.focused().listing.selected() is .Some("bravo.txt")
+
+        let tx = app.Tx.new()
+        let down: app.keys.Chord = app.keys.Chord {
+            key: .Down, mods: app.keys.Mods {}
+        }
+        assert State.on_key(mut s, 0u64, down, mut tx)
+        assert s.windows[0].tabs.focused().listing.selected() is .Some("bravo.txt")
+        let tx = app.Tx.new()
+        let up: app.keys.Chord = app.keys.Chord {
+            key: .Up, mods: app.keys.Mods {}
+        }
+        assert State.on_key(mut s, 0u64, up, mut tx)
+        assert s.windows[0].tabs.focused().listing.selected() is .Some("beta.txt")
+
+        let hidden_keys: Vec<app.keys.Chord> = app.actions.keys(.ToggleHidden)
+        let chord: app.keys.Chord = hidden_keys[0]
+        let tx = app.Tx.new()
+        assert State.on_key(mut s, 0u64, chord, mut tx)
+        assert s.prefs.show_hidden
+        assert s.windows[0].tabs.focused().listing.show_hidden()
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Noop, mut tx)
+        assert tx.effects.len() == 0u64
+    }
+}
+
+test "copy cut paste and clipboard effects" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt"), test_file("b.txt")])
+        let pane = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane, name: "a.txt" }, mut tx)
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Cut, mut tx)
+        assert s.windows[0].notice is .Some("Cut “a.txt”.")
+        assert has_copy_files(tx, "/root/a.txt")
+        assert s.cut == ["/root/a.txt"]
+        assert State.is_cut(s, "/root", "a.txt")
+        assert !State.is_cut(s, "/root", "b.txt")
+        assert !State.is_cut(s, "/other", "a.txt")
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Copy, mut tx)
+        assert s.windows[0].notice is .Some("Copied “a.txt”.")
+        assert s.cut.len() == 0u64
+        assert has_copy_files(tx, "/root/a.txt")
+
+        // Copying several selected items says how many.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .ToggleItem { pane, name: "b.txt" }, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Copy, mut tx)
+        assert s.windows[0].notice is .Some("Copied 2 items.")
+
+        // With nothing on the clipboard Paste says so and starts no job.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Paste, mut tx)
+        assert s.windows[0].notice is .Some("No files on the clipboard.")
+        assert s.queue.jobs().len() == 0u64
+
+        // Cutting then pasting the same files on the clipboard moves them and clears cut.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Cut, mut tx)
+        let tx = app.Tx.new()
+        tx.clipboard = ["/root/a.txt", "/root/b.txt"]
+        State.on_msg(mut s, 0u64, .Paste, mut tx)
+        assert s.cut.len() == 0u64
+        assert s.queue.jobs().len() == 1u64
+        assert s.queue.jobs()[0].title == "Moving 2 items to “root”"
+        assert s.queue.jobs()[0].direction == .Forward
+        assert s.asked_from.len() == 1u64
+
+        // Other clipboard files are copied instead.
+        let tx = app.Tx.new()
+        tx.clipboard = ["/other/x.txt"]
+        State.on_msg(mut s, 0u64, .Paste, mut tx)
+        assert s.queue.jobs().len() == 2u64
+        assert s.queue.jobs()[1].title == "Copying “x.txt” to “root”"
+    }
+}
+
+test "duplicate trash delete confirmation and extract compress submit requests" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [
+            test_file("a.txt"), test_file("b.txt"), test_file("pack.zip")
+        ])
+        let pane = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane, name: "a.txt" }, mut tx)
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Duplicate, mut tx)
+        assert s.queue.jobs().len() == 1u64
+        assert s.queue.jobs()[0].title == "Duplicating “a.txt”"
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Trash, mut tx)
+        assert s.queue.jobs().len() == 2u64
+        assert s.queue.jobs()[1].title == "Moving “a.txt” to the Trash"
+
+        // AskDelete opens the confirmation; Escape-like CancelDelete closes it.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .AskDelete, mut tx)
+        assert s.windows[0].overlay is .ConfirmDelete { items, dont_ask_again: false }
+            && items == ["/root/a.txt"]
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .CancelDelete, mut tx)
+        assert s.windows[0].overlay is .None
+        assert s.queue.jobs().len() == 2u64
+        assert s.prefs.confirm_delete
+
+        // Don't ask again toggles in the overlay; confirming deletes and turns the prompt off.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .AskDelete, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .ToggleConfirmDontAsk, mut tx)
+        assert s.windows[0].overlay is .ConfirmDelete { dont_ask_again: true, .. }
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .ConfirmDelete { dont_ask: false }, mut tx)
+        assert s.windows[0].overlay is .None
+        assert !s.prefs.confirm_delete
+        assert s.queue.jobs().len() == 3u64
+        assert s.queue.jobs()[2].title == "Deleting “a.txt”"
+
+        // With confirmation off AskDelete submits at once; dont_ask also turns it off.
+        s.prefs.confirm_delete = true
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .AskDelete, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .ConfirmDelete { dont_ask: true }, mut tx)
+        assert !s.prefs.confirm_delete
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .AskDelete, mut tx)
+        assert s.windows[0].overlay is .None
+        assert s.queue.jobs().len() == 5u64
+
+        // Compress selected items into the parent of the first selected one.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane, name: "a.txt" }, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .ToggleItem { pane, name: "pack.zip" }, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Compress, mut tx)
+        assert s.queue.jobs().len() == 6u64
+        assert s.queue.jobs()[5].title == "Compressing 2 items"
+
+        // Extract acts only on ZIP selections.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane, name: "a.txt" }, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Extract, mut tx)
+        assert s.queue.jobs().len() == 6u64
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane, name: "pack.zip" }, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Extract, mut tx)
+        assert s.queue.jobs().len() == 7u64
+        assert s.queue.jobs()[6].title == "Extracting “pack.zip”"
+    }
+}
+
+test "drop files hover cancel answers a clash and records progress" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt")])
+        let pane = s.windows[0].tabs.focused().id
+
+        // A dropped item from elsewhere is copied; one already in the folder is skipped.
+        let tx = app.Tx.new()
+        State.on_msg(
+            mut s, 0u64,
+            .DropFiles {
+                pane,
+                into: .None,
+                paths: ["/other/a.txt", "/root/a.txt"],
+            },
+            mut tx
+        )
+        assert s.queue.jobs().len() == 1u64
+        assert s.queue.jobs()[0].title == "Copying “a.txt” to “root”"
+
+        // Dropping on a folder inside the Pane uses that folder (same Tx keeps task ids unique).
+        State.on_msg(
+            mut s, 0u64,
+            .DropFiles {
+                pane,
+                into: .Some("sub"),
+                paths: ["/other/x.txt"],
+            },
+            mut tx
+        )
+        assert s.queue.jobs().len() == 2u64
+        assert s.queue.jobs()[1].title == "Copying “x.txt” to “sub”"
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .HoverDrop { pane, into: .Some("sub"), over: true }, mut tx)
+        assert s.windows[0].drop_over is .Some((p, dir)) && p == pane && dir is .Some(d) && d == "sub"
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .HoverDrop { pane, into: .None, over: false }, mut tx)
+        assert s.windows[0].drop_over is .Some((p, dir)) && p == pane && dir is .Some(d) && d == "sub"
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .HoverDrop { pane, into: .Some("sub"), over: false }, mut tx)
+        assert s.windows[0].drop_over is .None
+
+        // Progress and a clash update the job; answering Skip applies to the rest.
+        let job = s.queue.jobs()[1].id
+        let progress = app.ops.Progress { items_done: 1u64, items_total: 2u64 }
+        let tx = app.Tx.new()
+        State.on_event(mut s, app.Event { task: job, news: .Progress(progress) }, mut tx)
+        assert s.queue.jobs()[1].progress == progress
+        let clash = app.ops.Clash {
+            name: "x.txt", into: "/root/sub", incoming_is_dir: false, existing_is_dir: false
+        }
+        let tx = app.Tx.new()
+        State.on_event(mut s, app.Event { task: job, news: .Clash(clash) }, mut tx)
+        assert s.queue.jobs()[1].clash is .Some(_)
+
+        // Merge is refused for files and leaves the clash waiting.
+        let tx = app.Tx.new()
+        State.on_msg(
+            mut s, 0u64,
+            .AnswerClash { job, choice: .Merge, apply_to_all: false },
+            mut tx
+        )
+        assert s.queue.jobs()[1].clash is .Some(_)
+        assert tx.effects.len() == 0u64
+
+        let tx = app.Tx.new()
+        State.on_msg(
+            mut s, 0u64,
+            .AnswerClash { job, choice: .Skip, apply_to_all: true },
+            mut tx
+        )
+        assert s.queue.jobs()[1].clash is .None
+        let answered: bool = false
+        for e in tx.effects {
+            if e is .Answer { task, answer } && task == job {
+                assert answer.choice == .Skip
+                assert answer.apply_to_all
+                answered = true
+            }
+        }
+        assert answered
+
+        // Cancelling marks the job and asks its task to stop.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .CancelJob(job), mut tx)
+        assert s.queue.jobs()[1].cancelled
+        assert cancel_count(tx) == 1u64
+    }
+}
+
+test "undo and redo take history records and report nothing to do" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt")])
+        let pane = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane, name: "a.txt" }, mut tx)
+
+        // Empty history reports nothing rather than starting a job.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Undo, mut tx)
+        assert s.windows[0].notice is .Some("Nothing to undo.")
+        assert s.queue.jobs().len() == 0u64
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Redo, mut tx)
+        assert s.windows[0].notice is .Some("Nothing to redo.")
+
+        // Finish a Duplicate so the Undo History has its record.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Duplicate, mut tx)
+        let dup = s.queue.jobs()[0].id
+        let done: app.ops.Outcome = app.ops.Outcome {
+            label: "Duplicate"
+            steps: [app.ops.Step.Copied {
+                to: "/root/a copy.txt"
+                id: app.ops.FileId { dev: 1u64, ino: 5u64, size: 1u64, mtime_ns: 1i64 }
+            }]
+            placed: ["/root/a copy.txt"]
+        }
+        let tx = app.Tx.new()
+        State.on_event(mut s, app.Event { task: dup, news: .Finished(done) }, mut tx)
+        assert s.queue.jobs().len() == 0u64
+        assert s.history.undo_label() is .Some("Duplicate")
+        assert s.history.redo_label() is .None
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Undo, mut tx)
+        assert s.queue.jobs().len() == 1u64
+        assert s.queue.jobs()[0].title == "Reversing Duplicate"
+        assert s.queue.jobs()[0].direction == .Undo
+        let undo_job = s.queue.jobs()[0].id
+        let undone: app.ops.Outcome = app.ops.Outcome {
+            label: "Duplicate"
+            steps: [app.ops.Step.Trashed {
+                from: "/root/a copy.txt"
+                in_trash: "/Trash/a copy.txt"
+                id: app.ops.FileId { dev: 1u64, ino: 5u64, size: 1u64, mtime_ns: 1i64 }
+            }]
+        }
+        let tx = app.Tx.new()
+        State.on_event(mut s, app.Event { task: undo_job, news: .Finished(undone) }, mut tx)
+        assert s.history.undo_label() is .None
+        assert s.history.redo_label() is .Some("Duplicate")
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Redo, mut tx)
+        assert s.queue.jobs().len() == 1u64
+        assert s.queue.jobs()[0].title == "Reversing Duplicate"
+        assert s.queue.jobs()[0].direction == .Redo
+    }
+}
+
+test "finished operations refresh every window select placed items and put notices home" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt"), test_file("b.txt")])
+        let pane = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane, name: "a.txt" }, mut tx)
+
+        // Open a second window at the same folder and make it active.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .NewWindow, mut tx)
+        assert s.windows.len() == 2u64
+        assert s.active_window == 1u64
+        feed_loaded(mut s, 1u64, [test_file("a.txt"), test_file("b.txt")])
+
+        // Ask from window 0 by selecting its pane id (both panes are at /root).
+        s.active_window = 0u64
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Duplicate, mut tx)
+        assert s.queue.jobs().len() == 1u64
+        let job = s.queue.jobs()[0].id
+        // Switch active window so home routing must find window 0 by pane id.
+        s.active_window = 1u64
+        let tx = app.Tx.new()
+        let outcome: app.ops.Outcome = app.ops.Outcome {
+            label: "Duplicate"
+            steps: [app.ops.Step.Copied {
+                to: "/root/a copy.txt"
+                id: app.ops.FileId { dev: 1u64, ino: 9u64, size: 1u64, mtime_ns: 1i64 }
+            }]
+            placed: ["/root/a copy.txt"]
+        }
+        State.on_event(mut s, app.Event { task: job, news: .Finished(outcome) }, mut tx)
+        assert s.queue.jobs().len() == 0u64
+        assert s.windows[0].notice is .None
+        assert s.windows[1].notice is .None
+        // Both windows' Panes refresh; the one that asked selects the placed item.
+        let reads: u64 = 0u64
+        for e in tx.effects {
+            if e is .Start { job, .. } && job is .Read { path } && path == "/root" {
+                reads += 1u64
+            }
+        }
+        assert reads == 2u64
+        feed_loaded(mut s, 0u64, [test_file("a.txt"), test_file("a copy.txt"), test_file("b.txt")])
+        feed_loaded(mut s, 1u64, [test_file("a.txt"), test_file("a copy.txt"), test_file("b.txt")])
+        assert selected_names_of(s, 0u64) == ["a copy.txt"]
+        assert selected_names_of(s, 1u64).len() == 0u64
+    }
+}
+
+test "palette filters moves runs and picks actions" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt")])
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenPalette, mut tx)
+        assert s.windows[0].overlay is .Palette(p) && p.query == "" && p.picked == 0u64
+        assert has_focus(tx, "palette-field")
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PaletteMove(1i64), mut tx)
+        assert s.windows[0].overlay is .Palette(p) && p.picked == 1u64
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PaletteMove(-5i64), mut tx)
+        assert s.windows[0].overlay is .Palette(p) && p.picked == 0u64
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PaletteMove(1000i64), mut tx)
+        assert s.windows[0].overlay is .Palette(p)
+            && p.picked == app.actions.ALL.len() - 1u64
+
+        // Filtering resets the pick; Return runs the match.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PaletteInput("hid"), mut tx)
+        assert s.windows[0].overlay is .Palette(p) && p.query == "hid" && p.picked == 0u64
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PaletteRun, mut tx)
+        assert s.windows[0].overlay is .None
+        assert s.prefs.show_hidden
+        assert s.windows[0].tabs.focused().listing.show_hidden()
+
+        // Clicking a disabled row keeps the palette open; Return closes it without running.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenPalette, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PaletteInput("back"), mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PalettePick(0u64), mut tx)
+        assert s.windows[0].overlay is .Palette(_)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PaletteRun, mut tx)
+        assert s.windows[0].overlay is .None
+        assert s.windows[0].tabs.focused().location() == "/root"
+
+        // Clicking an enabled row runs it and closes the palette.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenPalette, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PaletteInput("hid"), mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .PalettePick(0u64), mut tx)
+        assert s.windows[0].overlay is .None
+        assert !s.prefs.show_hidden
+    }
+}
+
+test "batch rename fields plan previews validity and applies" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt"), test_file("b.txt")])
+        let pane = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane, name: "a.txt" }, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .ToggleItem { pane, name: "b.txt" }, mut tx)
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenBatch, mut tx)
+        assert s.windows[0].overlay is .Batch(b)
+            && b.items.len() == 2u64
+            && b.names == ["a.txt", "b.txt"]
+        assert has_focus(tx, app.batch.FIRST)
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchFind("a"), mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchReplace("o"), mut tx)
+        assert s.windows[0].overlay is .Batch(b) && b.names == ["o.txt", "b.txt"]
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchAdd("pre"), mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchToggleAfter, mut tx)
+        assert s.windows[0].overlay is .Batch(b) && b.add_at == .Before
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchMode(.AddText), mut tx)
+        assert s.windows[0].overlay is .Batch(b)
+            && b.names == ["preo.txt", "preb.txt"]
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchToggleRegex, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchToggleCase, mut tx)
+        assert s.windows[0].overlay is .Batch(b)
+            && b.regex
+            && !b.case_sensitive
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchPrefix("Photo {n}"), mut tx)
+        assert s.windows[0].overlay is .Batch(b)
+            && b.names == ["Photo 1.txt", "Photo 2.txt"]
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchStart("5"), mut tx)
+        assert s.windows[0].overlay is .Batch(b)
+            && b.names == ["Photo 5.txt", "Photo 6.txt"]
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchStart("not a number"), mut tx)
+        assert s.windows[0].overlay is .Batch(b)
+            && b.start == 5u64
+            && b.names == ["Photo 5.txt", "Photo 6.txt"]
+
+        // Shared names are invalid and BatchApply keeps the overlay open.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchPrefix("same"), mut tx)
+        assert s.windows[0].overlay is .Batch(b)
+            && b.clashes() == 2u64
+            && !b.is_valid()
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchApply, mut tx)
+        assert s.windows[0].overlay is .Batch(_)
+        assert s.queue.jobs().len() == 0u64
+
+        // A fresh valid batch opens, applies and submits the BatchRename request.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .CloseOverlay, mut tx)
+        assert s.windows[0].overlay is .None
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenBatch, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchPrefix("Photo {n}"), mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .BatchApply, mut tx)
+        assert s.windows[0].overlay is .None
+        assert s.queue.jobs().len() == 1u64
+        assert s.queue.jobs()[0].title == "Renaming 2 items"
+        let batch_req: bool = false
+        for e in tx.effects {
+            if e is .Start { job, .. } && job is .Operation(.BatchRename { items }) {
+                assert items == [("/root/a.txt", "Photo 1.txt"), ("/root/b.txt", "Photo 2.txt")]
+                batch_req = true
+            }
+        }
+        assert batch_req
+    }
+}
+
+test "settings toggles update every pane window and background job" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt"), test_file("b.txt")])
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .ToggleSplit, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .NewWindow, mut tx)
+        assert s.windows.len() == 2u64
+
+        // Settings opens over the window and reads the Default File Viewer only while off.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .OpenSettings, mut tx)
+        assert s.windows[1].overlay is .Settings
+        assert has_viewer_start(tx, .None)
+        assert s.viewer.busy
+        assert !has_blood_start(tx, .Version)
+
+        // A Viewer answer fills in who owns the role.
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s,
+            app.Event { task: app.TaskId { n: 1u64 }, news: .Viewer { ours: .Some(true), problem: .None } },
+            mut tx
+        )
+        assert !s.viewer.busy
+        assert s.viewer.is_ours() == .Some(true)
+        assert s.viewer.problem is .None
+
+        // Toggling requests a change and a fresh read; failure is kept as a problem.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .SettingsToggleViewer, mut tx)
+        assert s.viewer.busy
+        assert has_viewer_start(tx, .Some(false))
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s,
+            app.Event { task: app.TaskId { n: 2u64 }, news: .Viewer { ours: .Some(false), problem: .None } },
+            mut tx
+        )
+        let .Some(cur) = s.viewer.current else { assert false; return }
+        assert cur == app.file_viewer.FINDER
+        assert s.viewer.is_ours() == .Some(false)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .SettingsToggleViewer, mut tx)
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s,
+            app.Event { task: app.TaskId { n: 3u64 }, news: .Viewer { ours: .None, problem: .Some("denied") } },
+            mut tx
+        )
+        assert !s.viewer.busy
+        assert s.viewer.problem is .Some("denied")
+
+        // Hidden files apply to every Pane in every window and tab.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .SettingsToggleHidden, mut tx)
+        assert s.prefs.show_hidden
+        assert s.windows[0].tabs.tabs[0].left.listing.show_hidden()
+        assert s.windows[0].tabs.tabs[0].right[0].listing.show_hidden()
+        assert s.windows[1].tabs.focused().listing.show_hidden()
+
+        // Preview applies to every window.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .SettingsTogglePreview, mut tx)
+        assert s.prefs.preview
+        assert s.windows[0].preview_shown
+        assert s.windows[1].preview_shown
+
+        // Confirm delete is a plain preference flip.
+        assert s.prefs.confirm_delete
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .SettingsToggleConfirmDelete, mut tx)
+        assert !s.prefs.confirm_delete
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .SettingsToggleConfirmDelete, mut tx)
+        assert s.prefs.confirm_delete
+
+        // Blood Tools toggle installs, updates and applies to every Pane.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .SettingsToggleBlood, mut tx)
+        assert s.prefs.blood
+        assert s.blood.busy
+        let blood_task: app.TaskId = s.blood.task ?? app.TaskId { n: 0u64 }
+        assert has_blood_start(tx, .Update)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .SettingsBloodUpdate, mut tx)
+        assert !has_blood_start(tx, .Update)
+
+        // An install result clears busy, stores the version and asks the tap again.
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s,
+            app.Event {
+                task: blood_task,
+                news: .Blood(.Updated {
+                    problem: .None
+                    check: .None
+                    version: .Some("1.0")
+                }),
+            },
+            mut tx
+        )
+        assert !s.blood.busy
+        assert s.blood.version is .Some("1.0")
+        assert has_blood_start(tx, .Check)
+
+        // A stale result for another task is ignored while busy.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .SettingsBloodUpdate, mut tx)
+        assert s.blood.busy
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s,
+            app.Event {
+                task: app.TaskId { n: 999u64 },
+                news: .Blood(.Updated { problem: .None, check: .None, version: .Some("bad") }),
+            },
+            mut tx
+        )
+        assert s.blood.busy
+        assert s.blood.version is .Some("1.0")
+
+        // Turning Blood Tools off stops a new version read from starting.
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .SettingsToggleBlood, mut tx)
+        assert !s.prefs.blood
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .SettingsToggleBlood, mut tx)
+        assert s.prefs.blood
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 1u64, .CloseOverlay, mut tx)
+        assert s.windows[1].overlay is .None
+    }
+}
+
+test "worker notices viewer news blood news and stale updates route cleanly" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt")])
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .NewWindow, mut tx)
+        assert s.active_window == 1u64
+
+        // Notices go to the active window only.
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s,
+            app.Event { task: app.TaskId { n: 1u64 }, news: .Notice { text: "hello" } },
+            mut tx
+        )
+        assert s.windows[1].notice is .Some("hello")
+        assert s.windows[0].notice is .None
+
+        // Stale read updates for unknown tasks are ignored.
+        let before: u64 = s.windows[0].tabs.tabs[0].left.listing.len()
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s,
+            app.Event {
+                task: app.TaskId { n: 123456u64 }
+                news: .Read(.Entries([test_file("ghost.txt")]))
+            },
+            mut tx
+        )
+        assert s.windows[0].tabs.tabs[0].left.listing.len() == before
+
+        // Viewer news without a problem records who owns the role.
+        s.viewer.busy = true
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s,
+            app.Event {
+                task: app.TaskId { n: 7u64 }
+                news: .Viewer { ours: .Some(true), problem: .None }
+            },
+            mut tx
+        )
+        assert !s.viewer.busy
+        assert s.viewer.is_ours() == .Some(true)
+
+        // Blood news updates the version when no install is running; Ended/FolderThere are safe.
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s,
+            app.Event {
+                task: app.TaskId { n: 8u64 }
+                news: .Blood(.Version { version: .Some("2.0") })
+            },
+            mut tx
+        )
+        assert s.blood.version is .Some("2.0")
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s,
+            app.Event { task: app.TaskId { n: 9u64 }, news: .Ended },
+            mut tx
+        )
+        let tx = app.Tx.new()
+        State.on_event(
+            mut s,
+            app.Event { task: app.TaskId { n: 9u64 }, news: .FolderThere { path: "/root" } },
+            mut tx
+        )
+        assert s.windows.len() == 2u64
+    }
+}
+
+test "finished errors and cancellation report notices without undo history" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt")])
+        let pane = s.windows[0].tabs.focused().id
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane, name: "a.txt" }, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Duplicate, mut tx)
+        let job = s.queue.jobs()[0].id
+        let failed: app.ops.Outcome = app.ops.Outcome {
+            label: "Duplicate"
+            errors: ["Couldn’t copy “a.txt”: Permission denied"]
+        }
+        let tx = app.Tx.new()
+        State.on_event(mut s, app.Event { task: job, news: .Finished(failed) }, mut tx)
+        assert s.windows[0].notice is .Some("Couldn’t copy “a.txt”: Permission denied")
+        assert s.history.undo_label() is .None
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .Duplicate, mut tx)
+        let job2 = s.queue.jobs()[0].id
+        let cancelled: app.ops.Outcome = app.ops.Outcome {
+            label: "Duplicate"
+            cancelled: true
+        }
+        let tx = app.Tx.new()
+        State.on_event(mut s, app.Event { task: job2, news: .Finished(cancelled) }, mut tx)
+        assert s.windows[0].notice is .Some("Duplicate stopped.")
+        assert s.history.undo_label() is .None
+    }
+}
+
+test "escape closes overlays search rename and quick look" {
+    provide { app.World } {
+        let (s, _boot) = test_state("/root")
+        feed_loaded(mut s, 0u64, [test_file("a.txt"), test_file("b.txt")])
+        let pane = s.windows[0].tabs.focused().id
+        let esc: app.keys.Chord = app.keys.Chord { key: .Escape, mods: app.keys.Mods {} }
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .SelectItem { pane, name: "a.txt" }, mut tx)
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenQuickLook, mut tx)
+        assert s.windows[0].overlay is .QuickLook
+        let tx = app.Tx.new()
+        assert State.on_key(mut s, 0u64, esc, mut tx)
+        assert s.windows[0].overlay is .None
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenPathBar, mut tx)
+        assert s.windows[0].overlay is .PathBar { .. }
+        let tx = app.Tx.new()
+        assert State.on_key(mut s, 0u64, esc, mut tx)
+        assert s.windows[0].overlay is .None
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenPalette, mut tx)
+        let down: app.keys.Chord = app.keys.Chord { key: .Down, mods: app.keys.Mods {} }
+        let tx = app.Tx.new()
+        assert State.on_key(mut s, 0u64, down, mut tx)
+        assert s.windows[0].overlay is .Palette(p) && p.picked == 1u64
+        let tx = app.Tx.new()
+        assert State.on_key(mut s, 0u64, esc, mut tx)
+        assert s.windows[0].overlay is .None
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .OpenSearch(.Names), mut tx)
+        assert s.windows[0].tabs.focused().search is .Some(_)
+        let tx = app.Tx.new()
+        assert State.on_key(mut s, 0u64, esc, mut tx)
+        assert s.windows[0].tabs.focused().search is .None
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .StartRename, mut tx)
+        assert s.windows[0].tabs.focused().rename is .Some(_)
+        let tx = app.Tx.new()
+        assert State.on_key(mut s, 0u64, esc, mut tx)
+        assert s.windows[0].tabs.focused().rename is .None
+
+        let tx = app.Tx.new()
+        State.on_msg(mut s, 0u64, .AskDelete, mut tx)
+        assert s.windows[0].overlay is .ConfirmDelete { .. }
+        let tx = app.Tx.new()
+        assert State.on_key(mut s, 0u64, esc, mut tx)
+        assert s.windows[0].overlay is .None
+    }
+}

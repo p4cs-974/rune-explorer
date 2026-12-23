@@ -1,0 +1,809 @@
+/// Tabs and Split: a window has Tabs, each holding one Pane, or two side by side when its Split
+/// is on. Exactly one Pane per window is focused: the active Tab's focused side.
+namespace app.tabs
+
+@derive(Copy, Eq, Show)
+pub enum Side {
+    Left
+    Right
+}
+
+/// One Tab. `focus` is `Right` only while `right` holds a Pane.
+pub struct Tab {
+    pub left: app.pane.Pane
+    /// The right Pane while split: 0 or 1 entries. A Vec lets callers borrow it as a `view`.
+    pub right: Vec<app.pane.Pane>
+    pub focus: Side
+    pub pinned: bool
+    pub title: str
+}
+
+/// A Tab closed with `Tabs.close`, with the index it held, for reopening.
+pub struct ClosedTab {
+    pub tab: Tab
+    pub at: u64
+}
+
+/// A window's Tabs; never empty.
+pub struct Tabs {
+    pub tabs: Vec<Tab>
+    pub active: u64
+    pub closed: Vec<ClosedTab>
+}
+
+/// A Tab holding `pane` on the left, not split.
+pub fn Tab.new(move pane: app.pane.Pane) -> Tab {
+    Tab { left: pane, right: Vec.new<app.pane.Pane>(), focus: .Left, pinned: false, title: "" }
+}
+
+pub fn Tab.focus(t: Tab) -> Side { t.focus }
+
+pub fn Tab.is_split(t: Tab) -> bool { t.right.len() > 0u64 }
+
+pub fn Tab.right_count(t: Tab) -> u64 { t.right.len() }
+
+/// The right Pane, if the Tab is split.
+pub fn Tab.right_pane(t: Tab) -> Option<view app.pane.Pane> {
+    match t.right.get_view(0) {
+        .Some(pane) => .Some(pane),
+        .None => .None,
+    }
+}
+
+/// The Pane keys go to.
+pub fn Tab.focused(t: Tab) -> view app.pane.Pane {
+    if t.focus == .Right {
+        match t.right.get_view(0) {
+            .Some(pane) => return pane,
+            .None => {}
+        }
+    }
+    t.left
+}
+
+/// Focuses `side`; Right does nothing while the Tab isn't split.
+pub fn Tab.set_focus(mut t: Tab, side: Side) {
+    if side == .Left || t.right.len() > 0u64 {
+        t.focus = side
+    }
+}
+
+/// Split on adds a right Pane made by `make` from the focused Pane's Location and focuses it;
+/// Split off keeps the focused Pane (on the left) and drops the other.
+pub fn Tab.set_split(mut t: Tab, on: bool, make: (str) -> app.pane.Pane) -> bool {
+    if on {
+        if t.right.len() > 0u64 { return false }
+        let at: str = t.left.location()
+        let pane: app.pane.Pane = make(at)
+        t.right.push(move pane)
+        t.focus = .Right
+        true
+    } else {
+        let held: Option<app.pane.Pane> = t.right.try_pop()
+        match move held {
+            .Some(right) => {
+                if t.focus == .Right {
+                    t.left = move right
+                }
+                t.focus = .Left
+                true
+            }
+            .None => false,
+        }
+    }
+}
+
+/// The Tab's left Pane.
+pub fn Tab.left_pane(t: Tab) -> view app.pane.Pane { t.left }
+
+/// Number of Panes: one, or two when split.
+pub fn Tab.pane_count(t: Tab) -> u64 { 1u64 + t.right.len() }
+
+pub fn Tab.side_of(t: Tab, id: app.pane.PaneId) -> Option<Side> {
+    if t.left.id == id { return .Some(.Left) }
+    if t.right.get_view(0) is .Some(pane) {
+        if pane.id == id { return .Some(.Right) }
+    }
+    .None
+}
+
+pub fn Tab.pane(t: Tab, id: app.pane.PaneId) -> Option<view app.pane.Pane> {
+    if t.left.id == id { return .Some(t.left) }
+    if t.right.get_view(0) is .Some(pane) {
+        if pane.id == id { return .Some(pane) }
+    }
+    .None
+}
+
+/// Whether either Pane accepts updates for `task`.
+pub fn Tab.has_task(t: Tab, task: app.TaskId) -> bool {
+    if t.left.is_task(task) { return true }
+    if t.right.get_view(0) is .Some(pane) {
+        if pane.is_task(task) { return true }
+    }
+    false
+}
+
+/// The right Pane of a split Tab, if any, moved out.
+pub fn Tab.take_right(mut t: Tab) -> Option<app.pane.Pane> {
+    let held: Option<app.pane.Pane> = t.right.try_pop()
+    held
+}
+
+/// Adds `pane` as the right side and focuses it.
+pub fn Tab.set_right(mut t: Tab, move pane: app.pane.Pane) {
+    if t.right.len() == 0u64 {
+        t.right.push(move pane)
+    }
+    t.focus = .Right
+}
+
+pub fn Tab.set_title(mut t: Tab, title: str) { t.title = title.clone() }
+
+pub fn Tab.set_pinned(mut t: Tab, on: bool) { t.pinned = on }
+
+pub fn Tab.is_pinned(t: Tab) -> bool { t.pinned }
+
+/// The Tab's own title, else the focused folder's name.
+pub fn Tab.display_title(t: Tab) -> str {
+    if t.title.len() > 0u64 { return t.title.clone() }
+    let pane: view app.pane.Pane = Tab.focused(t)
+    app.leaf(pane.location())
+}
+
+/// A copy of the Tab at the same Location(s) and split, with fresh Pane ids.
+pub fn Tab.duplicate(t: Tab) -> Tab {
+    let out = Tab.new(move app.pane.Pane.duplicate(t.left))
+    if t.right.get_view(0) is .Some(pane) {
+        out.right.push(app.pane.Pane.duplicate(pane))
+        out.focus = t.focus
+    }
+    out.title = t.title.clone()
+    out.pinned = t.pinned
+    out
+}
+
+/// A Pane mutation for the focused side. True when the Tab had that Pane.
+pub fn Tab.on_update(
+    mut t: Tab, task: app.TaskId, move update: app.reader.Update, mut tx: app.Tx
+) -> Option<app.pane.Polled> {
+    if t.left.is_task(task) {
+        return .Some(t.left.on_update(task, move update, mut tx))
+    }
+    if t.right.len() > 0u64 && t.right[0].is_task(task) {
+        return .Some(t.right[0].on_update(task, move update, mut tx))
+    }
+    .None
+}
+
+/// The focused Pane's update; `update` is dropped if neither side owns `task`.
+pub fn Tab.navigate(mut t: Tab, move to: str, mut tx: app.Tx) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].navigate(move to, mut tx)
+    } else {
+        t.left.navigate(move to, mut tx)
+    }
+}
+
+pub fn Tab.back(mut t: Tab, mut tx: app.Tx) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].back(mut tx)
+    } else {
+        t.left.back(mut tx)
+    }
+}
+
+pub fn Tab.forward(mut t: Tab, mut tx: app.Tx) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].forward(mut tx)
+    } else {
+        t.left.forward(mut tx)
+    }
+}
+
+pub fn Tab.parent(mut t: Tab, mut tx: app.Tx) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].parent(mut tx)
+    } else {
+        t.left.parent(mut tx)
+    }
+}
+
+pub fn Tab.refresh(mut t: Tab, mut tx: app.Tx) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].refresh(mut tx)
+    } else {
+        t.left.refresh(mut tx)
+    }
+}
+
+pub fn Tab.start_load(mut t: Tab, mut tx: app.Tx) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].start_load(mut tx)
+    } else {
+        t.left.start_load(mut tx)
+    }
+}
+
+/// Starts loading both sides of a split Tab.
+pub fn Tab.start_all_loads(mut t: Tab, mut tx: app.Tx) {
+    t.left.start_load(mut tx)
+    if t.right.len() > 0u64 {
+        t.right[0].start_load(mut tx)
+    }
+}
+
+pub fn Tab.key(mut t: Tab, press: app.keys.Press, mut tx: app.Tx) -> bool {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].key(press, mut tx)
+    } else {
+        t.left.key(press, mut tx)
+    }
+}
+
+pub fn Tab.open_selected(mut t: Tab, mut tx: app.Tx) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].open_selected(mut tx)
+    } else {
+        t.left.open_selected(mut tx)
+    }
+}
+
+pub fn Tab.select(mut t: Tab, name: str) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].select(name)
+    } else {
+        t.left.select(name)
+    }
+}
+
+pub fn Tab.set_show_hidden(mut t: Tab, on: bool, mut tx: app.Tx) {
+    t.left.set_show_hidden(on, mut tx)
+    if t.right.len() > 0u64 {
+        t.right[0].set_show_hidden(on, mut tx)
+    }
+}
+
+pub fn Tab.set_blood(mut t: Tab, on: bool, mut tx: app.Tx) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].set_blood(on, mut tx)
+    } else {
+        t.left.set_blood(on, mut tx)
+    }
+}
+
+pub fn Tab.set_sort(mut t: Tab, sort: app.listing.Sort) {
+    t.left.set_sort(sort)
+    if t.right.len() > 0u64 {
+        t.right[0].set_sort(sort)
+    }
+}
+
+pub fn Tab.reveal_selection(mut t: Tab, mut tx: app.Tx) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].reveal_selection(mut tx)
+    } else {
+        t.left.reveal_selection(mut tx)
+    }
+}
+
+pub fn Tab.close_search(mut t: Tab, mut tx: app.Tx) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].close_search(mut tx)
+    } else {
+        t.left.close_search(mut tx)
+    }
+}
+
+pub fn Tab.run_search(mut t: Tab, mut tx: app.Tx) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].run_search(mut tx)
+    } else {
+        t.left.run_search(mut tx)
+    }
+}
+
+pub fn Tab.search_for(mut t: Tab, what: app.search.What, move text: str, mut tx: app.Tx) {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].search_for(what, move text, mut tx)
+    } else {
+        t.left.search_for(what, move text, mut tx)
+    }
+}
+
+pub fn Tab.start_rename(mut t: Tab, mut tx: app.Tx) -> bool {
+    if t.focus == .Right && t.right.len() > 0u64 {
+        t.right[0].start_rename(mut tx)
+    } else {
+        t.left.start_rename(mut tx)
+    }
+}
+
+pub fn Tab.cancel_rename(mut t: Tab, mut tx: app.Tx) {
+    if t.left.rename.is_some() { t.left.cancel_rename(mut tx) }
+    if t.right.len() > 0u64 && t.right[0].rename.is_some() {
+        t.right[0].cancel_rename(mut tx)
+    }
+}
+
+pub fn Tabs.new(move first: Tab) -> Tabs {
+    let tabs: Vec<Tab> = Vec.new<Tab>()
+    tabs.push(move first)
+    Tabs { tabs, active: 0u64, closed: Vec.new<ClosedTab>() }
+}
+
+pub fn Tabs.active(t: Tabs) -> view Tab { t.tabs[t.active] }
+
+pub fn Tabs.tab(t: Tabs, index: u64) -> Option<view Tab> {
+    match t.tabs.get_view(index) {
+        .Some(tab) => .Some(tab),
+        .None => .None,
+    }
+}
+
+pub fn Tabs.active_index(t: Tabs) -> u64 { t.active }
+
+pub fn Tabs.len(t: Tabs) -> u64 { t.tabs.len() }
+
+pub fn Tabs.closed_count(t: Tabs) -> u64 { t.closed.len() }
+
+/// Adds `tab` right after the active Tab and makes it active.
+pub fn Tabs.open(mut t: Tabs, move tab: Tab) {
+    t.tabs.push(move tab)
+    let i: u64 = t.tabs.len() - 1u64
+    let target: u64 = t.active + 1u64
+    while i > target {
+        t.tabs.swap(i, i - 1u64)
+        i -= 1u64
+    }
+    t.active = target
+}
+
+/// Closes Tab `index`; false (and nothing closes) when it is the last Tab.
+pub fn Tabs.close(mut t: Tabs, index: u64) -> bool {
+    if t.tabs.len() == 1u64 || index >= t.tabs.len() { return false }
+    let held: Option<Tab> = t.tabs.try_remove(index)
+    let .Some(tab) = held else { return false }
+    t.closed.push(ClosedTab { tab, at: index })
+    if t.active > index || t.active == t.tabs.len() {
+        t.active -= 1u64
+    }
+    true
+}
+
+/// Makes Tab `index` active, clamped to the last Tab.
+pub fn Tabs.select(mut t: Tabs, index: u64) {
+    let last: u64 = t.tabs.len() - 1u64
+    t.active = if index < last { index } else { last }
+}
+
+pub fn Tabs.next(mut t: Tabs) {
+    let len: u64 = t.tabs.len()
+    t.active = (t.active + 1u64) % len
+}
+
+pub fn Tabs.previous(mut t: Tabs) {
+    let len: u64 = t.tabs.len()
+    t.active = (t.active + len - 1u64) % len
+}
+
+/// Reopens the most recently closed Tab at its old index and activates it.
+pub fn Tabs.reopen_closed(mut t: Tabs) -> bool {
+    let held: Option<ClosedTab> = t.closed.try_pop()
+    let .Some(closed) = held else { return false }
+    let ClosedTab { tab, at } = closed
+    t.tabs.push(move tab)
+    let last: u64 = t.tabs.len() - 1u64
+    let target: u64 = if at < last { at } else { last }
+    let i: u64 = last
+    while i > target {
+        t.tabs.swap(i, i - 1u64)
+        i -= 1u64
+    }
+    t.active = target
+    true
+}
+
+/// Duplicates the active Tab right after itself, starts loading its Panes and makes it active.
+pub fn Tabs.duplicate_active(mut t: Tabs, mut tx: app.Tx) -> u64 {
+    let copy: Tab = Tab.duplicate(t.tabs[t.active])
+    copy.start_all_loads(mut tx)
+    t.open(move copy)
+    t.active
+}
+
+/// Duplicates Tab `index`, if it exists, and activates the copy.
+pub fn Tabs.duplicate(mut t: Tabs, index: u64, mut tx: app.Tx) -> Option<u64> {
+    let source: Option<view Tab> = t.tabs.get_view(index)
+    let .Some(source) = source else { return .None }
+    let copy: Tab = Tab.duplicate(source)
+    copy.start_all_loads(mut tx)
+    t.open(move copy)
+    .Some(t.active)
+}
+
+/// The Pane named `id` in any Tab, if any.
+pub fn Tabs.pane(t: Tabs, id: app.pane.PaneId) -> Option<view app.pane.Pane> {
+    let i: u64 = 0u64
+    while i < t.tabs.len() {
+        if t.tabs[i].left.id == id { return .Some(t.tabs[i].left) }
+        if Tab.right_pane(t.tabs[i]) is .Some(pane) {
+            if pane.id == id { return .Some(pane) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// The focused Pane of the active Tab.
+pub fn Tabs.focused(t: Tabs) -> view app.pane.Pane { Tab.focused(Tabs.active(t)) }
+
+/// Total Panes across every Tab.
+pub fn Tabs.pane_count(t: Tabs) -> u64 {
+    let count: u64 = 0u64
+    for tab in t.tabs { count += Tab.pane_count(tab) }
+    count
+}
+
+pub fn Tabs.pane_ids(t: Tabs) -> Vec<app.pane.PaneId> {
+    let out: Vec<app.pane.PaneId> = Vec.with_capacity<app.pane.PaneId>(Tabs.pane_count(t))
+    for tab in t.tabs {
+        out.push(tab.left.id)
+        if Tab.right_pane(tab) is .Some(pane) { out.push(pane.id) }
+    }
+    out
+}
+
+/// Starts loading every Pane of every Tab.
+pub fn Tabs.start_loads(mut t: Tabs, mut tx: app.Tx) {
+    for tab in mut t.tabs {
+        tab.start_all_loads(mut tx)
+    }
+}
+
+/// Applies hidden-file visibility to every Pane.
+pub fn Tabs.set_show_hidden(mut t: Tabs, on: bool, mut tx: app.Tx) {
+    for tab in mut t.tabs {
+        tab.set_show_hidden(on, mut tx)
+    }
+}
+
+/// Applies a sort order to every Pane.
+pub fn Tabs.set_sort(mut t: Tabs, sort: app.listing.Sort) {
+    for tab in mut t.tabs {
+        tab.set_sort(sort)
+    }
+}
+
+/// Applies the Blood Tools switch to the active Tab's focused Pane.
+pub fn Tabs.set_blood(mut t: Tabs, on: bool, mut tx: app.Tx) {
+    t.tabs[t.active].set_blood(on, mut tx)
+}
+
+/// Routes a read update to the Pane that owns `task`, if any.
+pub fn Tabs.on_update(
+    mut t: Tabs, task: app.TaskId, move update: app.reader.Update, mut tx: app.Tx
+) -> Option<app.pane.Polled> {
+    for i in 0..t.tabs.len() {
+        if t.tabs[i].has_task(task) {
+            return t.tabs[i].on_update(task, move update, mut tx)
+        }
+    }
+    .None
+}
+
+/// Routes a worker event to the Pane that owns `task`, if any.
+pub fn Tabs.on_event(
+    mut t: Tabs, task: app.TaskId, move news: app.News, mut tx: app.Tx
+) -> Option<app.pane.Polled> {
+    for i in 0..t.tabs.len() {
+        if t.tabs[i].has_task(task) {
+            return match move news {
+                .Read(update) => t.tabs[i].on_update(task, move update, mut tx),
+                _ => .None,
+            }
+        }
+    }
+    .None
+}
+
+pub fn Tabs.navigate(mut t: Tabs, move to: str, mut tx: app.Tx) {
+    t.tabs[t.active].navigate(move to, mut tx)
+}
+
+pub fn Tabs.back(mut t: Tabs, mut tx: app.Tx) { t.tabs[t.active].back(mut tx) }
+
+pub fn Tabs.forward(mut t: Tabs, mut tx: app.Tx) { t.tabs[t.active].forward(mut tx) }
+
+pub fn Tabs.parent(mut t: Tabs, mut tx: app.Tx) { t.tabs[t.active].parent(mut tx) }
+
+pub fn Tabs.refresh(mut t: Tabs, mut tx: app.Tx) { t.tabs[t.active].refresh(mut tx) }
+
+pub fn Tabs.key(mut t: Tabs, press: app.keys.Press, mut tx: app.Tx) -> bool {
+    t.tabs[t.active].key(press, mut tx)
+}
+
+pub fn Tabs.set_focus(mut t: Tabs, side: Side) {
+    t.tabs[t.active].set_focus(side)
+}
+
+pub fn Tabs.set_split(mut t: Tabs, on: bool, make: (str) -> app.pane.Pane) -> bool {
+    t.tabs[t.active].set_split(on, make)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+priv fn tabs_pane(path: str) -> app.pane.Pane needs { app.World } {
+    app.pane.Pane.new(path, app.settings.Saved {})
+}
+
+priv fn tabs_entry(name: str) -> app.reader.Entry {
+    app.reader.Entry {
+        ty: app.file_types.classify(name, .File)
+        name: name.clone()
+        kind: .File
+    }
+}
+
+priv fn tabs_locations(t: Tabs) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(t.len())
+    for i in 0..t.len() {
+        out.push(t.tabs[i].focused().location())
+    }
+    out
+}
+
+priv fn tabs_names_are(got: Vec<str>, want: Vec<str>) {
+    assert got.len() == want.len()
+    let i: u64 = 0u64
+    while i < got.len() {
+        assert got[i] == want[i]
+        i += 1u64
+    }
+}
+
+priv fn tabs_start_count(tx: app.Tx) -> u64 {
+    let count: u64 = 0u64
+    for e in tx.effects {
+        if e is .Start { .. } { count += 1u64 }
+    }
+    count
+}
+
+priv fn tabs_all_reads(tx: app.Tx, want: str) -> bool {
+    let any: bool = false
+    for e in tx.effects {
+        if e is .Start { job, .. } {
+            if job is .Read { path } {
+                any = true
+                if path != want { return false }
+            } else {
+                return false
+            }
+        }
+    }
+    any
+}
+
+test "split keeps the focused pane and swaps sides" {
+    provide { app.World } {
+        let today = app.format.Today.now()
+        let tab = Tab.new(move tabs_pane("/a"))
+        assert !tab.is_split()
+        assert tab.focus() == .Left
+        tab.set_focus(.Right)
+        assert tab.focus() == .Left
+
+        assert tab.set_split(true, { at => app.pane.Pane.new_at(at, app.settings.Saved {}, today) })
+        assert tab.is_split()
+        assert tab.focus() == .Right
+        assert tab.focused().location() == "/a"
+        let right_id = tab.focused().id
+        let left_id = tab.left_pane().id
+        assert right_id != left_id
+        assert tab.pane_count() == 2u64
+        assert tab.side_of(left_id) == .Some(.Left)
+        assert tab.side_of(right_id) == .Some(.Right)
+        assert tab.right_pane() is .Some(pane) && pane.id == right_id
+
+        // Turning split off while focus is on the right keeps that right pane (on the left).
+        assert tab.set_split(false, { at => app.pane.Pane.new_at(at, app.settings.Saved {}, today) })
+        assert !tab.is_split()
+        assert tab.focus() == .Left
+        assert tab.focused().id == right_id
+        assert tab.pane_count() == 1u64
+
+        // Turning it on again makes a new right pane; turn it off while focus is left.
+        assert tab.set_split(true, { at => app.pane.Pane.new_at(at, app.settings.Saved {}, today) })
+        assert tab.is_split()
+        assert tab.focus() == .Right
+        assert tab.focused().id != right_id
+        tab.set_focus(.Left)
+        assert tab.focus() == .Left
+        assert tab.set_split(false, { at => app.pane.Pane.new_at(at, app.settings.Saved {}, today) })
+        assert !tab.is_split()
+        assert tab.focused().id == right_id
+        assert tab.pane_count() == 1u64
+        // Split on when already split leaves it unchanged.
+        assert tab.set_split(true, { at => app.pane.Pane.new_at(at, app.settings.Saved {}, today) })
+        assert !tab.set_split(true, { at => app.pane.Pane.new_at(at, app.settings.Saved {}, today) })
+    }
+}
+
+test "tabs open after active close switch cycle and reopen closed" {
+    provide { app.World } {
+        let t0 = Tab.new(move tabs_pane("/0"))
+        let tabs = Tabs.new(move t0)
+        assert !tabs.close(0u64)
+        assert tabs.len() == 1u64
+
+        let t1 = Tab.new(move tabs_pane("/1"))
+        tabs.open(move t1)
+        let t2 = Tab.new(move tabs_pane("/2"))
+        tabs.open(move t2)
+        tabs.select(0u64)
+        let t3 = Tab.new(move tabs_pane("/3"))
+        tabs.open(move t3)
+        tabs_names_are(tabs_locations(tabs), ["/0", "/3", "/1", "/2"])
+        assert tabs.active_index() == 1u64
+
+        tabs.next()
+        tabs.next()
+        tabs.next()
+        assert tabs.active_index() == 0u64
+        tabs.previous()
+        assert tabs.active_index() == 3u64
+
+        // Closing the last-positioned active tab moves active left.
+        assert tabs.close(3u64)
+        assert tabs.active_index() == 2u64
+        assert tabs.closed_count() == 1u64
+        // Closing a tab before the active one keeps the active tab.
+        tabs.select(2u64)
+        assert tabs.active_index() == 2u64
+        assert tabs.close(0u64)
+        assert tabs.active_index() == 1u64
+        assert tabs.active().focused().location() == "/1"
+        tabs.select(99u64)
+        assert tabs.active_index() == 1u64
+
+        // Reopen puts the most recently closed tab back at its old index and focuses it.
+        assert tabs.reopen_closed()
+        assert tabs.active_index() == 0u64
+        assert tabs.active().focused().location() == "/0"
+        tabs_names_are(tabs_locations(tabs), ["/0", "/3", "/1"])
+        assert tabs.reopen_closed()
+        assert tabs.active_index() == 3u64
+        assert tabs.active().focused().location() == "/2"
+        tabs_names_are(tabs_locations(tabs), ["/0", "/3", "/1", "/2"])
+        assert !tabs.reopen_closed()
+        assert tabs.closed_count() == 0u64
+    }
+}
+
+test "duplicate copies location split title and pin, and starts loads" {
+    provide { app.World } {
+        let today = app.format.Today.now()
+        let tab = Tab.new(move tabs_pane("/work"))
+        assert tab.set_split(true, { at => app.pane.Pane.new_at(at, app.settings.Saved {}, today) })
+        tab.set_title("Work")
+        tab.set_pinned(true)
+        assert tab.is_pinned()
+        assert tab.display_title() == "Work"
+
+        let tabs = Tabs.new(move tab)
+        let source_left = tabs.tabs[0].left.id
+        let source_right = (tabs.tabs[0].right_pane() ?? tabs.tabs[0].left).id
+        let tx = app.Tx.new()
+        let copy_index = tabs.duplicate_active(mut tx)
+        assert copy_index == 1u64
+        assert tabs.active_index() == 1u64
+        assert tabs.len() == 2u64
+        let copy = tabs.active()
+        assert copy.is_split()
+        assert copy.pane_count() == 2u64
+        assert copy.focus() == .Right
+        assert copy.display_title() == "Work"
+        assert copy.is_pinned()
+        assert copy.focused().location() == "/work"
+        assert copy.left_pane().location() == "/work"
+        assert copy.right_pane() is .Some(right) && right.location() == "/work"
+        // Fresh pane ids, distinct from the source tab's panes.
+        assert copy.left_pane().id != source_left
+        assert copy.right_pane() is .Some(right2) && right2.id != source_right
+        // Both copied panes start reading.
+        assert tabs_start_count(tx) == 2u64
+        assert tabs_all_reads(tx, "/work")
+
+        // A non-duplicated tab remains as it was.
+        assert tabs.tabs[0].pane_count() == 2u64
+        // Duplicating a specific tab also opens after the active tab.
+        let tx2 = app.Tx.new()
+        let dup2 = tabs.duplicate(0u64, mut tx2)
+        assert dup2 == .Some(2u64)
+        assert tabs.active_index() == 2u64
+        assert tabs.tabs[2].focused().location() == "/work"
+        assert tabs.tabs[2].pane_count() == 2u64
+    }
+}
+
+test "titles follow the focused folder unless set" {
+    provide { app.World } {
+        let tab = Tab.new(move tabs_pane("/Users/me/Docs"))
+        assert tab.display_title() == "Docs"
+        tab.set_title("Project")
+        assert tab.display_title() == "Project"
+        tab.set_title("")
+        assert tab.display_title() == "Docs"
+        let root_tab = Tab.new(move tabs_pane("/"))
+        assert root_tab.display_title() == "/"
+        root_tab.set_pinned(true)
+        assert root_tab.is_pinned()
+        root_tab.set_pinned(false)
+        assert !root_tab.is_pinned()
+    }
+}
+
+test "tabs lookup panes and route read updates" {
+    provide { app.World } {
+        let today = app.format.Today.now()
+        let first = Tab.new(move tabs_pane("/a"))
+        let tabs = Tabs.new(move first)
+        let second = Tab.new(move tabs_pane("/b"))
+        tabs.open(move second)
+        // Split the active tab (/b).
+        assert tabs.set_split(true, { at => app.pane.Pane.new_at(at, app.settings.Saved {}, today) })
+        assert tabs.pane_count() == 3u64
+        let ids = tabs.pane_ids()
+        assert ids.len() == 3u64
+        assert tabs.pane(ids[0]) is .Some(pane) && pane.location() == "/a"
+        assert tabs.pane(ids[1]) is .Some(pane) && pane.location() == "/b"
+        assert tabs.pane(ids[2]) is .Some(pane) && pane.location() == "/b"
+        let unknown = app.pane.PaneId.next()
+        assert tabs.pane(unknown).is_none()
+
+        // Start loads for every pane in every tab.
+        let tx = app.Tx.new()
+        tabs.start_loads(mut tx)
+        assert tabs_start_count(tx) == 3u64
+        let task0 = tabs.tabs[0].left.task_id() ?? app.TaskId { n: 0u64 }
+        let task1 = tabs.tabs[1].left.task_id() ?? app.TaskId { n: 0u64 }
+        let task2 = (tabs.tabs[1].right_pane() ?? tabs.tabs[1].left).task_id() ?? app.TaskId { n: 0u64 }
+        assert task0 != task1 && task1 != task2 && task0 != task2
+        assert tabs.tabs[0].has_task(task0)
+
+        // Route updates and events to the owning pane only.
+        let polled = tabs.on_update(task2, .Entries([tabs_entry("a.txt")]), mut tx)
+        assert polled is .Some(p) && p.changed
+        assert tabs.tabs[0].left.listing.len() == 0u64
+        assert tabs.tabs[1].left.listing.len() == 0u64
+        assert (tabs.tabs[1].right_pane() ?? tabs.tabs[1].left).listing.len() == 1u64
+        assert tabs.on_update(app.TaskId { n: 999999u64 }, .Entries([tabs_entry("x")]), mut tx).is_none()
+        let done = tabs.on_event(task2, .Read(.Done), mut tx)
+        assert done is .Some(p) && p.changed
+        assert (tabs.tabs[1].right_pane() ?? tabs.tabs[1].left).listing.load_state() is .Done
+        assert tabs.on_event(task2, .Notice { text: "hi" }, mut tx).is_none()
+
+        // Settings apply to every Pane in every Tab.
+        tabs.set_show_hidden(true, mut tx)
+        for tab in tabs.tabs {
+            assert tab.left.listing.show_hidden()
+            if tab.right_pane() is .Some(right) { assert right.listing.show_hidden() }
+        }
+        tabs.set_sort(app.listing.Sort { column: .Kind, descending: true })
+        for tab in tabs.tabs {
+            assert tab.left.listing.sort().column == .Kind
+            if tab.right_pane() is .Some(right) { assert right.listing.sort().column == .Kind }
+        }
+
+        // Keys and navigation act on the active tab's focused pane.
+        assert tabs.focused().location() == "/b"
+        tabs.key(app.keys.Press { key: .Down }, mut tx)
+        assert tabs.focused().listing.selected() == .Some("a.txt")
+        tabs.navigate("/c", mut tx)
+        assert tabs.tabs[1].focused().location() == "/c"
+        assert tabs.tabs[1].left.location() == "/b"
+        assert tabs.tabs[0].focused().location() == "/a"
+    }
+}

@@ -1,0 +1,642 @@
+/// Root element tree for Rune Explorer: the titlebar (navigation, breadcrumbs or path field,
+/// count, notice, toolbar), the tab bar while there is more than one Tab, the active Tab's Pane
+/// panels and Preview Panel, the operations strip, and whichever overlay is open.
+namespace app.view
+
+pub const TITLEBAR_H: f32 = 44.0
+pub const TAB_H: f32 = 34.0
+pub const PREVIEW_W: f32 = 320.0
+pub const ROW_H: f32 = 30.0
+pub const RESULT_H: f32 = 46.0
+pub const HEADER_H: f32 = 26.0
+
+pub fn win_msg(win_id: u64, move msg: app.state.Msg) -> app.ui_msg.UiMsg {
+    app.ui_msg.UiMsg.Win { win: win_id, msg: move msg }
+}
+
+pub fn theme_of(dark: bool) -> ui.Theme {
+    if dark { ui.Theme.dark() } else { ui.Theme.light() }
+}
+
+pub fn tokens_of(dark: bool) -> ui.tokens.Theme {
+    if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+}
+
+pub fn win_index(s: app.state.State, win_id: u64) -> Option<u64> {
+    for i in 0..s.windows.len() {
+        if s.windows[i].id == win_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ui_key_of(k: app.keys.Key) -> ui.KeyIn {
+    match k {
+        .Char(cp) => if cp == 32u32 { ui.KeyIn.Space } else { ui.KeyIn.Char { ch: cp } },
+        .Enter => ui.KeyIn.Enter,
+        .Escape => ui.KeyIn.Escape,
+        .Tab => ui.KeyIn.Tab,
+        .Backspace => ui.KeyIn.Backspace,
+        .Delete => ui.KeyIn.Delete,
+        .Left => ui.KeyIn.Left,
+        .Right => ui.KeyIn.Right,
+        .Up => ui.KeyIn.Up,
+        .Down => ui.KeyIn.Down,
+        .Home => ui.KeyIn.Home,
+        .End => ui.KeyIn.End,
+        .PageUp => ui.KeyIn.PageUp,
+        .PageDown => ui.KeyIn.PageDown,
+        .Function(n) => ui.KeyIn.F { n },
+    }
+}
+
+pub fn ui_mods_of(m: app.keys.Mods) -> ui.Mods {
+    ui.Mods { cmd: m.cmd, shift: m.shift, opt: m.alt, ctrl: m.ctrl }
+}
+
+pub fn app_key_of(k: ui.KeyIn) -> Option<app.keys.Key> {
+    match k {
+        .Tab => .Some(app.keys.Key.Tab),
+        .Enter => .Some(app.keys.Key.Enter),
+        .Escape => .Some(app.keys.Key.Escape),
+        .Backspace => .Some(app.keys.Key.Backspace),
+        .Space => .Some(app.keys.Key.Char(32u32)),
+        .Delete => .Some(app.keys.Key.Delete),
+        .Home => .Some(app.keys.Key.Home),
+        .End => .Some(app.keys.Key.End),
+        .PageUp => .Some(app.keys.Key.PageUp),
+        .PageDown => .Some(app.keys.Key.PageDown),
+        .Left => .Some(app.keys.Key.Left),
+        .Right => .Some(app.keys.Key.Right),
+        .Up => .Some(app.keys.Key.Up),
+        .Down => .Some(app.keys.Key.Down),
+        .F { n } => .Some(app.keys.Key.Function(n)),
+        .Char { ch } => .Some(app.keys.Key.Char(ch)),
+        _ => .None,
+    }
+}
+
+pub fn app_mods_of(m: ui.Mods) -> app.keys.Mods {
+    app.keys.Mods { cmd: m.cmd, shift: m.shift, alt: m.opt, ctrl: m.ctrl }
+}
+
+pub fn key_chord_of(key: ui.KeyIn, mods: ui.Mods) -> Option<app.keys.Chord> {
+    let .Some(k) = app_key_of(key) else { return .None }
+    .Some(app.keys.Chord { key: k, mods: app_mods_of(mods) })
+}
+
+/// What a focused list row or list area does with one input event.
+pub fn list_key_reply(
+    win_id: u64, key: ui.KeyIn, mods: ui.Mods
+) -> ui.Reply<app.ui_msg.UiMsg> {
+    let .Some(chord) = key_chord_of(key, mods) else { return .Pass }
+    let plain: bool = !mods.cmd && !mods.ctrl && !mods.opt && !mods.shift
+    if plain && key is .Char { ch } && ch != 32u32 {
+        return .Send(win_msg(win_id, .TypeAhead(std.text.from_scalar(ch))))
+    }
+    .Send(win_msg(win_id, .Key(chord)))
+}
+
+/// One row's input: clicks select, double clicks open, modified clicks extend or toggle, and
+/// key events go to the state machine (with plain letters selecting by type-ahead).
+pub fn row_input(
+    win_id: u64,
+    pane: app.pane.PaneId,
+    name: str,
+    move ev: ui.InputEvent
+) -> ui.Reply<app.ui_msg.UiMsg> {
+    match ev.kind {
+        .Down { button: .Left, clicks } => {
+            if clicks >= 2u32 {
+                .Send(win_msg(win_id, .OpenItem { pane, name: name.clone() }))
+            } else if ev.mods.shift {
+                .Send(win_msg(win_id, .RangeItem { pane, name: name.clone() }))
+            } else if ev.mods.cmd || ev.mods.ctrl {
+                .Send(win_msg(win_id, .ToggleItem { pane, name: name.clone() }))
+            } else {
+                .Pass
+            }
+        }
+        .Key { key, repeat: _ } => list_key_reply(win_id, key, ev.mods),
+        .Text { text } => .Send(win_msg(win_id, .TypeAhead(text.clone()))),
+        .Wheel { dy, .. } => .Send(win_msg(win_id, .ScrollBy { pane, dy })),
+        _ => .Pass,
+    }
+}
+
+/// A blank list area's input: a click focuses the Pane; keys go to the state machine.
+pub fn area_input(
+    win_id: u64,
+    pane: app.pane.PaneId,
+    move ev: ui.InputEvent
+) -> ui.Reply<app.ui_msg.UiMsg> {
+    match ev.kind {
+        .Down { button: .Left, clicks: _ } => {
+            .Send(win_msg(win_id, .FocusPane(pane)))
+        }
+        .Key { key, repeat: _ } => list_key_reply(win_id, key, ev.mods),
+        .Text { text } => .Send(win_msg(win_id, .TypeAhead(text.clone()))),
+        .Wheel { dy, .. } => .Send(win_msg(win_id, .ScrollBy { pane, dy })),
+        _ => .Pass,
+    }
+}
+
+pub fn toolbar_button(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    key: str,
+    label: str,
+    move msg: app.state.Msg,
+    active: bool,
+    enabled: bool,
+    t: ui.Theme
+) {
+    let bg: ui.Color = if active { t.accent.with_alpha(0.16) } else { ui.Color.clear() }
+    let fg: ui.Color = if !enabled { t.subtle } else if active { t.accent } else { t.text }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(t.surface)
+        pressed_bg: .Some(t.border)
+        color: .Some(fg)
+        radius: 6.0
+        corners: .Rounded
+        pad: ui.Insets.xy(8.0, 5.0)
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+        opacity: if enabled { 1.0 } else { 0.45 }
+    })
+    if enabled {
+        v.button_styled(key, label, st, win_msg(win_id, move msg))
+    } else {
+        v.button_styled(key, label, st, win_msg(win_id, .Noop))
+    }
+}
+
+pub fn field_style(
+    mut v: ui.View<app.ui_msg.UiMsg>, t: ui.Theme
+) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        corners: .Rounded
+        pad: ui.Insets.xy(8.0, 4.0)
+        color: .Some(t.text)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+}
+
+pub fn bind_chord(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    chord: app.keys.Chord
+) {
+    v.key(
+        ui_key_of(chord.key),
+        ui_mods_of(chord.mods),
+        win_msg(win_id, .Key(chord))
+    )
+}
+
+pub fn bind_plain(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    key: app.keys.Key
+) {
+    bind_chord(mut v, win_id, app.keys.Chord { key, mods: app.keys.Mods {} })
+}
+
+fn bind_shortcuts(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    text_fields: bool
+) {
+    for action in app.actions.ALL {
+        let chords: Vec<app.keys.Chord> = s.shortcuts.keys(action)
+        for chord in chords {
+            // Tab is focus traversal in this UI; next/previous tab still have their modifier chords.
+            if chord.key is .Tab && app.keys.Mods.none(chord.mods) { continue }
+            if text_fields {
+                if app.actions.in_standard_menu(action) { continue }
+                let plain: bool = !chord.mods.cmd && !chord.mods.ctrl
+                if plain { continue }
+            }
+            bind_chord(mut v, win_id, chord)
+        }
+    }
+}
+
+fn bind_keys(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    wi: u64
+) {
+    let win = s.windows[wi]
+    let pane = win.tabs.focused()
+    // Escape closes whichever overlay, search, rename or selection is open.
+    bind_plain(mut v, win_id, .Escape)
+    match win.overlay {
+        .PathBar { .. } => {
+            bind_plain(mut v, win_id, .Enter)
+            bind_plain(mut v, win_id, .Tab)
+        }
+        .Palette(_) | .Batch(_) | .QuickLook | .ConfirmDelete { .. } | .Settings => {
+            // Modal overlays bind their own keys inside their overlay-scoped backdrop.
+        }
+        .None => {
+            let clash: bool = s.queue.pending_clash().is_some()
+            let text_fields: bool = pane.search.is_some() || pane.rename.is_some() || clash
+            bind_shortcuts(mut v, win_id, s, text_fields)
+            if clash { return }
+            if pane.rename is .Some(_) {
+                v.key(
+                    ui.KeyIn.Enter,
+                    ui.Mods {},
+                    win_msg(win_id, .RenameCommit)
+                )
+            }
+            if pane.search.is_none() && pane.rename.is_none() {
+                v.key(
+                    ui.KeyIn.Char { ch: 105u32 },
+                    ui.Mods { cmd: true },
+                    win_msg(win_id, .Action(.TogglePreview))
+                )
+                v.key(
+                    ui.KeyIn.Char { ch: 112u32 },
+                    ui.Mods { cmd: true },
+                    win_msg(win_id, .Action(.CommandPalette))
+                )
+                bind_plain(mut v, win_id, .Up)
+                bind_plain(mut v, win_id, .Down)
+                bind_plain(mut v, win_id, .Left)
+                bind_plain(mut v, win_id, .Right)
+                bind_plain(mut v, win_id, .Home)
+                bind_plain(mut v, win_id, .End)
+                bind_plain(mut v, win_id, .PageUp)
+                bind_plain(mut v, win_id, .PageDown)
+            }
+        }
+    }
+}
+
+pub fn draw(
+    win_id: u64,
+    s: app.state.State,
+    dark: bool,
+    mut v: ui.View<app.ui_msg.UiMsg>
+) needs { app.World } {
+    let .Some(wi) = win_index(s, win_id) else { return }
+    let t = theme_of(dark)
+    let win = s.windows[wi]
+    let vw: f32 = v.width()
+    let vh: f32 = v.height()
+    let _ = vh
+
+    bind_keys(mut v, win_id, s, wi)
+
+    let preview_side: bool = win.preview_shown
+        && !(win.overlay is .Settings | .QuickLook | .Batch(_))
+    let tab = win.tabs.active()
+    let split: bool = tab.is_split()
+    let body_w: f32 = vw - 16.0 - if preview_side { PREVIEW_W + 8.0 } else { 0.0 }
+    let pane_w: f32 = if split { (body_w - 8.0) * 0.5 } else { body_w }
+
+    let root_st = v.style(ui.Style { bg: .Some(t.bg) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        v.col("base", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            titlebar(mut v, win_id, s, wi, dark, t)
+            if win.tabs.len() > 1u64 {
+                tab_bar(mut v, win_id, s, wi, dark, t)
+            }
+            v.row("body", ui.Box {
+                w: .Fill
+                h: .Fill
+                min_h: 0.0
+                gap: 8.0
+                pad: ui.Insets.xy(8.0, 0.0)
+            }, |mut v| {
+                let active_id: app.pane.PaneId = win.tabs.focused().id
+                let tab_now = win.tabs.active()
+                let left = tab_now.left_pane()
+                pane_panel(
+                    mut v, win_id, s, wi, left, split && active_id == left.id,
+                    pane_w, dark, t
+                )
+                if tab_now.right_pane() is .Some(right) {
+                    pane_panel(
+                        mut v, win_id, s, wi, right, split && active_id == right.id,
+                        pane_w, dark, t
+                    )
+                }
+                if preview_side {
+                    preview_panel(mut v, win_id, s, wi, dark, t)
+                }
+            })
+            ops_strip(mut v, win_id, s, dark, t)
+        })
+        match win.overlay {
+            .Palette(p) => palette_modal(mut v, win_id, s, wi, p, dark, t),
+            .Batch(b) => batch_modal(mut v, win_id, s, b, dark, t),
+            .Settings => settings_page(mut v, win_id, s, wi, dark, t),
+            .QuickLook => quick_look(mut v, win_id, s, wi, dark, t),
+            .ConfirmDelete { items, dont_ask_again } => {
+                confirm_delete_modal(
+                    mut v, win_id, s, items, dont_ask_again, dark, t
+                )
+            }
+            .None | .PathBar { .. } => {
+                if s.queue.pending_clash() is .Some((job, clash)) {
+                    clash_prompt(mut v, win_id, job, clash, dark, t)
+                }
+            }
+        }
+    })
+
+    drop_handler(mut v, win_id, s, wi, vw)
+}
+
+/// Window-level file drop: picks the Pane under the pointer (left or right in a Split) and asks
+/// the state machine to copy the dropped paths there.
+fn drop_handler(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    wi: u64,
+    vw: f32
+) {
+    let win = s.windows[wi]
+    let tab = win.tabs.active()
+    let left_id: app.pane.PaneId = tab.left_pane().id
+    let right_opt: Option<app.pane.PaneId> = match tab.right_pane() {
+        .Some(p) => .Some(p.id),
+        .None => .None,
+    }
+    let preview_side: bool = win.preview_shown
+        && !(win.overlay is .Settings | .QuickLook | .Batch(_))
+    let body_w: f32 = vw - 16.0 - if preview_side { PREVIEW_W + 8.0 } else { 0.0 }
+    let split: bool = tab.is_split()
+    let pane_w: f32 = if split { (body_w - 8.0) * 0.5 } else { body_w }
+    v.on_drop_files(|ev: ui.DropEvent| -> Option<app.ui_msg.UiMsg> {
+        let on_right: bool = split && ev.x > 8.0 + pane_w + 8.0
+        let pane: app.pane.PaneId = if on_right {
+            right_opt ?? left_id
+        } else {
+            left_id
+        }
+        match ev.kind {
+            .Enter | .Move => {
+                .Some(win_msg(win_id, .HoverDrop { pane, into: .None, over: true }))
+            }
+            .Leave => {
+                .Some(win_msg(win_id, .HoverDrop { pane, into: .None, over: false }))
+            }
+            .Drop => {
+                .Some(win_msg(win_id, .DropFiles {
+                    pane, into: .None, paths: ev.paths.clone()
+                }))
+            }
+        }
+    })
+}
+
+fn titlebar(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    wi: u64,
+    dark: bool,
+    t: ui.Theme
+) needs { app.World } {
+    let _ = dark
+    let win = s.windows[wi]
+    let pane = win.tabs.focused()
+    let can_back: bool = pane.history.can_back()
+    let can_forward: bool = pane.history.can_forward()
+    let can_up: bool = pane.location() != "/"
+    let tab = win.tabs.active()
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("titlebar", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: TITLEBAR_H }
+        gap: 4.0
+        align: .Center
+        style: st
+    }, |mut v| {
+        toolbar_button(mut v, win_id, "back", "Back", .Back, false, can_back, t)
+        toolbar_button(mut v, win_id, "forward", "Forward", .Forward, false, can_forward, t)
+        toolbar_button(mut v, win_id, "up", "Up", .Up, false, can_up, t)
+        v.spacer("gap1", .Fixed { pt: 4.0 }, .Hug)
+        path_bar(mut v, win_id, s, wi, t)
+        v.text_box(
+            "count",
+            count_text(s, wi),
+            .Hug,
+            .Hug,
+            v.style(ui.Style {
+                font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                color: .Some(t.muted)
+                pad: ui.Insets.xy(4.0, 0.0)
+            })
+        )
+        if win.notice is .Some(note) {
+            let notice_style = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                color: .Some(t.muted)
+                pad: ui.Insets.xy(4.0, 0.0)
+                clip_children: true
+            })
+            v.col("notice-wrap", ui.Box { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 20.0 }, style: notice_style }, |mut v| {
+                v.text_box("notice", note, .Fill, .Fixed { pt: 18.0 }, notice_style)
+            })
+        }
+        v.space()
+        toolbar_button(mut v, win_id, "search", "Search", .OpenSearch(.Names), pane.search.is_some(), true, t)
+        toolbar_button(mut v, win_id, "split", "Split", .ToggleSplit, tab.is_split(), true, t)
+        toolbar_button(mut v, win_id, "preview", "Preview", .TogglePreview, win.preview_shown, true, t)
+        toolbar_button(mut v, win_id, "settings", "Settings", .Action(.Settings), win.overlay is .Settings, true, t)
+    })
+}
+
+fn count_text(s: app.state.State, wi: u64) -> str {
+    let win = s.windows[wi]
+    let pane = win.tabs.focused()
+    if pane.results_shown() { return "" }
+    if pane.listing.load_state() is .Loading { return "Loading…" }
+    let sel: u64 = pane.listing.selection_len()
+    let total: u64 = pane.listing.len()
+    if sel > 1u64 {
+        "${sel} of ${total}"
+    } else {
+        "${total}"
+    }
+}
+
+fn path_bar(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    wi: u64,
+    t: ui.Theme
+) {
+    let win = s.windows[wi]
+    let pane = win.tabs.focused()
+    match win.overlay {
+        .PathBar { text, error } => {
+            let style = field_style(mut v, t)
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style }
+            v.col("path-field-col", ui.Box {
+                w: .Fill
+                min_w: 0.0
+                h: .Fixed { pt: 40.0 }
+                gap: 1.0
+                justify: .Center
+            }, |mut v| {
+                v.row("path-field-row", ui.Box {
+                    w: .Fill
+                    min_w: 0.0
+                    h: .Fixed { pt: 28.0 }
+                    gap: 6.0
+                    align: .Center
+                }, |mut v| {
+                    v.field("path-field", "Go to Folder", text, spec, |move next| {
+                        win_msg(win_id, .PathInput(move next))
+                    })
+                    toolbar_button(mut v, win_id, "path-go", "Go", .PathSubmit, false, true, t)
+                    toolbar_button(mut v, win_id, "path-cancel", "Cancel", .PathCancel, false, true, t)
+                })
+                if error is .Some(why) {
+                    let err_style = v.style(ui.Style {
+                        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                        color: .Some(t.accent)
+                        pad: ui.Insets.xy(4.0, 0.0)
+                    })
+                    v.text_box("path-error", why, .Fill, .Fixed { pt: 12.0 }, err_style)
+                }
+            })
+        }
+        _ => {
+            let location: str = pane.location()
+            let crumbs: Vec<app.path_bar.Crumb> = app.path_bar.breadcrumbs(location)
+            let last: u64 = if crumbs.len() > 0u64 { crumbs.len() - 1u64 } else { 0u64 }
+            let bar_style = v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(2.0, 0.0) })
+            v.row("breadcrumbs", ui.Box { w: .Fill, min_w: 0.0, h: .Fixed { pt: 28.0 }, gap: 2.0, align: .Center, style: bar_style }, |mut v| {
+                v.on_click(win_msg(win_id, .OpenPathBar))
+                for i in 0..crumbs.len() {
+                    if i > 0u64 {
+                        let sep_style = v.style(ui.Style {
+                            font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                            color: .Some(t.subtle)
+                        })
+                        v.text("sep", "/", sep_style)
+                    }
+                    let crumb = crumbs[i]
+                    let is_last: bool = i == last
+                    let bg: ui.Color = if is_last { t.surface } else { ui.Color.clear() }
+                    let fg: ui.Color = if is_last { t.text } else { t.muted }
+                    let crumb_style = v.style(ui.Style {
+                        bg: .Some(bg)
+                        hover_bg: .Some(t.surface)
+                        pressed_bg: .Some(t.border)
+                        color: .Some(fg)
+                        radius: 5.0
+                        corners: .Rounded
+                        pad: ui.Insets.xy(6.0, 4.0)
+                        font: if is_last {
+                            ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                        } else {
+                            ui.Font.sized(12.5, ui.FACE_REGULAR)
+                        }
+                    })
+                    v.button_styled(
+                        "crumb-${i}",
+                        crumb.label,
+                        crumb_style,
+                        win_msg(win_id, .Navigate(crumb.path))
+                    )
+                }
+            })
+        }
+    }
+}
+
+fn tab_bar(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    wi: u64,
+    dark: bool,
+    t: ui.Theme
+) {
+    let _ = dark
+    let win = s.windows[wi]
+    let active: u64 = win.tabs.active_index()
+    let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("tabs", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: TAB_H }
+        gap: 4.0
+        align: .Center
+        style: st
+    }, |mut v| {
+        for i in 0..win.tabs.tabs.len() {
+            let tab = win.tabs.tabs[i]
+            let title: str = tab.display_title()
+            let selected: bool = i == active
+            let tab_style = v.style(ui.Style {
+                bg: .Some(if selected { t.surface } else { ui.Color.clear() })
+                hover_bg: .Some(t.surface)
+                pressed_bg: .Some(t.border)
+                border_w: if selected { 1.0 } else { 0.0 }
+                border: .Some(t.border)
+                radius: 6.0
+                corners: .Rounded
+                pad: ui.Insets.xy(10.0, 5.0)
+                color: .Some(if selected { t.text } else { t.muted })
+                font: if selected {
+                    ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                } else {
+                    ui.Font.sized(12.5, ui.FACE_REGULAR)
+                }
+            })
+            v.row_at("tab", i, ui.Box {
+                w: .Fill
+                h: .Fixed { pt: 26.0 }
+                gap: 6.0
+                align: .Center
+                style: tab_style
+            }, |mut v| {
+                v.on_click(win_msg(win_id, .SelectTab(i)))
+                v.text_box("title", title, .Fill, .Hug, tab_style)
+                let close_msg: app.state.Msg = if selected {
+                    .CloseTab
+                } else {
+                    .SelectTab(i)
+                }
+                let close_style = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(t.border)
+                    pressed_bg: .Some(t.accent.with_alpha(0.25))
+                    color: .Some(if selected { t.muted } else { t.subtle })
+                    radius: 4.0
+                    corners: .Rounded
+                    pad: ui.Insets.xy(5.0, 1.0)
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                })
+                v.button_styled("close", "×", close_style, win_msg(win_id, close_msg))
+            })
+        }
+        v.spacer("tab-space", .Fill, .Hug)
+        let plus_style = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(t.surface)
+            pressed_bg: .Some(t.border)
+            color: .Some(t.muted)
+            radius: 6.0
+            corners: .Rounded
+            pad: ui.Insets.xy(9.0, 4.0)
+            font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+        })
+        v.button_styled("new-tab", "+", plus_style, win_msg(win_id, .NewTab))
+    })
+}

@@ -1,0 +1,369 @@
+/// Pure naming rules: Finder's copy names, Keep Both names, `untitled folder`, the part of a
+/// name a rename selects, and which leaf names are valid. No I/O; `first_free` takes the
+/// existence check as an argument.
+namespace app.ops.names
+
+const PACKAGE_EXTS: [str; 14] = [
+    "app", "bundle", "framework", "plugin", "kext", "pkg", "mpkg", "appex",
+    "xcodeproj", "xcworkspace", "playground", "photoslibrary", "rtfd", "lproj",
+]
+
+/// `name` split into stem and extension (extension without the dot; "" when none).
+///
+/// A file's extension is what follows the last `.` when the stem before it is non-empty and
+/// the extension is 1–15 characters with no space (`a.txt` → (`a`, `txt`); `.zshrc` → (`.zshrc`,
+/// ""); `archive.tar.gz` → (`archive.tar`, `gz`); `notes.` → (`notes.`, "")). A folder has one
+/// only for package extensions (`app`, `bundle`, `framework`, `plugin`, `kext`, `pkg`, `mpkg`,
+/// `appex`, `xcodeproj`, `xcworkspace`, `playground`, `photoslibrary`, `rtfd`, `lproj`), compared
+/// case-insensitively: `Foo.app` → (`Foo`, `app`), folder `v1.2` → (`v1.2`, "").
+pub fn split_ext(name: str, is_dir: bool) -> (str, str) {
+    let n: u64 = name.len()
+    let dot: u64 = std.text.rfind(name, ".") catch { std.NotFound { .. } => n }
+    if dot == n || dot == 0u64 { return (name.clone(), "") }
+    let stem: str = name[0u64..dot].clone()
+    let ext: str = name[dot + 1u64..n].clone()
+    if is_dir {
+        let lower: str = std.text.ascii_lower_str(ext)
+        if is_package_ext(lower) { (stem, ext) } else { (name.clone(), "") }
+    } else if ext.len() > 0u64 && std.text.char_count(ext) <= 15u64 && !has_whitespace(ext) {
+        (stem, ext)
+    } else {
+        (name.clone(), "")
+    }
+}
+
+priv fn is_package_ext(lower: str) -> bool {
+    let i: u64 = 0u64
+    while i < PACKAGE_EXTS.len() {
+        if lower == PACKAGE_EXTS[i] { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_whitespace(s: str) -> bool {
+    for c: u32 in s.chars() {
+        if std.text.is_whitespace(std.text.Char(c)) { return true }
+    }
+    false
+}
+
+/// Joins a stem and an extension back (`ext` "" → just the stem).
+priv fn join_name(stem: str, ext: str) -> str {
+    if ext.len() == 0u64 { stem.clone() } else { "${stem}.${ext}" }
+}
+
+priv fn all_ascii_digits(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] < 48u8 || b[i] > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Strips a trailing ` copy` or ` copy N` from a stem.
+priv fn strip_copy_suffix(stem: str) -> str {
+    let unnumbered: str = stem.clone()
+    let n: u64 = stem.len()
+    let sp: u64 = std.text.rfind(stem, " ") catch { std.NotFound { .. } => n }
+    if sp < n {
+        let tail: str = stem[sp + 1u64..n].clone()
+        if tail.len() > 0u64 && all_ascii_digits(tail) { unnumbered = stem[0u64..sp].clone() }
+    }
+    if unnumbered.ends_with(" copy") && unnumbered.len() > 5u64 {
+        unnumbered[0u64..unnumbered.len() - 5u64].clone()
+    } else {
+        stem.clone()
+    }
+}
+
+/// Strips a trailing ` N` that reads as a counter: 2 to 999 with no leading zero, so the year in
+/// `Report 2024` and the track in `Track 01` stay.
+priv fn strip_number_suffix(stem: str) -> str {
+    let n: u64 = stem.len()
+    let sp: u64 = std.text.rfind(stem, " ") catch { std.NotFound { .. } => n }
+    if sp > 0u64 && sp < n {
+        let tail: str = stem[sp + 1u64..n].clone()
+        let len: u64 = tail.len()
+        if len <= 3u64 && all_ascii_digits(tail) {
+            let first: u8 = tail.byte(0u64)
+            if first != 48u8 && !(len == 1u64 && first == 49u8) {
+                return stem[0u64..sp].clone()
+            }
+        }
+    }
+    stem.clone()
+}
+
+/// Finder's name for the `n`th copy (n ≥ 1) of `name` in the same folder: n = 1 → `a copy.txt`,
+/// n = 2 → `a copy 2.txt`. A stem already ending in ` copy` or ` copy N` is stripped to its base
+/// first, so `copy_name("a copy.txt", _, 1)` and `copy_name("a copy 2.txt", _, 1)` are both
+/// `a copy.txt`; callers search n = 1, 2, … with `first_free`, which then lands on the next
+/// free one (`a copy 3.txt` when `a copy.txt` and `a copy 2.txt` exist), as Finder does.
+pub fn copy_name(name: str, is_dir: bool, n: u32) -> str {
+    let (stem, ext) = split_ext(name, is_dir)
+    let base: str = strip_copy_suffix(stem)
+    let new_stem: str = if n == 1u32 { "${base} copy" } else { "${base} copy ${n}" }
+    join_name(new_stem, ext)
+}
+
+/// The Keep Both name for the `n`th try (n ≥ 2) of an incoming `name`: n = 2 → `a 2.txt`,
+/// n = 3 → `a 3.txt`. A stem already ending in a counter (` 2` to ` 999`) is stripped to its base
+/// first, so `keep_both_name("a 2.txt", _, 2)` is `a 2.txt` and the `first_free` search from
+/// n = 2 lands on `a 3.txt` when that one is taken. `Report 2024.pdf` becomes
+/// `Report 2024 2.pdf`.
+pub fn keep_both_name(name: str, is_dir: bool, n: u32) -> str {
+    let (stem, ext) = split_ext(name, is_dir)
+    let base: str = strip_number_suffix(stem)
+    join_name("${base} ${n}", ext)
+}
+
+/// `untitled folder`, then `untitled folder 2`, `untitled folder 3`, … (n ≥ 1).
+pub fn untitled_folder(n: u32) -> str {
+    if n == 1u32 { "untitled folder" } else { "untitled folder ${n}" }
+}
+
+/// The first `dir.join(make(n))` for n = `start`, `start + 1`, … that `exists` says is free.
+/// Gives up after 10,000 tries with the last candidate (callers then fail on create).
+pub fn first_free(dir: str, start: u32, make: (u32) -> str, exists: (str) -> bool) -> str {
+    let last: str = app.join(dir, make(start))
+    let offset: u32 = 0u32
+    while offset < 10_000u32 {
+        let n: u32 = std.u32.saturating_add(start, offset)
+        let candidate: str = app.join(dir, make(n))
+        if !exists(candidate) { return candidate }
+        last = candidate
+        offset += 1u32
+    }
+    last
+}
+
+/// Why `name` can't be a leaf name, or success. Refused: empty or only spaces, `.` and `..`, any
+/// `/` or NUL, and more than 255 UTF-8 bytes. (`:` is allowed; Finder shows it as `/`.)
+pub fn check_leaf(name: str) fails { app.Fault } {
+    match leaf_error(name) {
+        .Some(message) => fail app.Fault.other(message),
+        .None => ()
+    }
+}
+
+priv fn leaf_error(name: str) -> Option<str> {
+    let n: u64 = name.len()
+    if n == 0u64 { return .Some("A name can’t be empty.") }
+    let bytes: [u8] = name
+    let only_spaces: bool = true
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] != 32u8 { only_spaces = false; break }
+        i += 1u64
+    }
+    if only_spaces { return .Some("A name can’t be empty.") }
+    if name == "." || name == ".." { return .Some("That name is reserved.") }
+    if std.text.contains(name, "/") { return .Some("A name can’t contain “/”.") }
+    let j: u64 = 0u64
+    while j < n {
+        if bytes[j] == 0u8 { return .Some("A name can’t contain a null character.") }
+        j += 1u64
+    }
+    if n > 255u64 { return .Some("That name is too long.") }
+    .None
+}
+
+/// The same string for every name a Mac volume takes for `name`: letter case and how accents are
+/// spelled don't count. By way of upper case, since `ß` is `ss` there and `ς` is `σ`.
+pub fn folded(name: str) -> str {
+    let decomposed: str = app.text.nfd(name)
+    let upper: str = app.text.upper(decomposed)
+    let lower: str = app.text.fold(upper)
+    app.text.nfd(lower)
+}
+
+/// What keeps each `(item, new leaf name)` of a batch from its new name: a name that can't be
+/// one, that two items would share, or that something outside the batch has (`exists`). Names are
+/// compared as a Mac volume does, without letter case or how accents are spelled.
+pub fn batch_problems(changes: Vec<(str, str)>, exists: (str) -> bool) -> Vec<Option<str>> {
+    let count: u64 = changes.len()
+    let targets: Vec<str> = Vec.with_capacity<str>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let from: str = changes[i].0.clone()
+        let to: str = changes[i].1.clone()
+        targets.push(app.join(app.parent(from), to))
+        i += 1u64
+    }
+    let wanted: Map<str, u32> = Map.new<str, u32>()
+    let j: u64 = 0u64
+    while j < count {
+        let key: str = folded(targets[j])
+        let seen: u32 = wanted.lookup(key) ?? 0u32
+        wanted.insert(key, seen + 1u32)
+        j += 1u64
+    }
+    let ours: Set<str> = Set.new<str>()
+    let k: u64 = 0u64
+    while k < count {
+        let key: str = folded(changes[k].0)
+        let _ = ours.insert(key)
+        k += 1u64
+    }
+    let out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(count)
+    let m: u64 = 0u64
+    while m < count {
+        let name: str = changes[m].1.clone()
+        let from: str = changes[m].0.clone()
+        let to: str = targets[m].clone()
+        let why: Option<str> = leaf_error(name)
+        if why is .Some(message) {
+            out.push(.Some(message))
+            m += 1u64
+            continue
+        }
+        let key: str = folded(to)
+        let shared: u32 = wanted.lookup(key) ?? 0u32
+        if shared > 1u32 {
+            out.push(.Some("Two items would share this name."))
+        } else if from != to && !ours.contains(key) && exists(to) {
+            out.push(.Some("This name is taken."))
+        } else {
+            out.push(.None)
+        }
+        m += 1u64
+    }
+    out
+}
+
+/// Byte range of `name` that a rename selects at first: the stem (`split_ext`), the whole name
+/// when there is no extension.
+pub fn rename_selection(name: str, is_dir: bool) -> (u64, u64) {
+    let (stem, _ext) = split_ext(name, is_dir)
+    (0u64, stem.len())
+}
+
+test "split_ext_files" {
+    assert split_ext("a.txt", false) == ("a", "txt")
+    assert split_ext(".zshrc", false) == (".zshrc", "")
+    assert split_ext("archive.tar.gz", false) == ("archive.tar", "gz")
+    assert split_ext("notes.", false) == ("notes.", "")
+    assert split_ext("my file.final version", false) == ("my file.final version", "")
+    assert split_ext("a.123456789012345", false) == ("a", "123456789012345")
+    assert split_ext("a.1234567890123456", false) == ("a.1234567890123456", "")
+    assert split_ext("README", false) == ("README", "")
+}
+
+test "split_ext_folders" {
+    assert split_ext("Foo.app", true) == ("Foo", "app")
+    assert split_ext("Foo.APP", true) == ("Foo", "APP")
+    assert split_ext("v1.2", true) == ("v1.2", "")
+    assert split_ext("Foo.Bundle", true) == ("Foo", "Bundle")
+    assert split_ext("Foo.txt", true) == ("Foo.txt", "")
+}
+
+test "copy_names" {
+    assert copy_name("a.txt", false, 1) == "a copy.txt"
+    assert copy_name("a.txt", false, 2) == "a copy 2.txt"
+    assert copy_name("a copy.txt", false, 1) == "a copy.txt"
+    assert copy_name("a copy 2.txt", false, 3) == "a copy 3.txt"
+    assert copy_name("folder", true, 1) == "folder copy"
+    assert copy_name(".zshrc", false, 2) == ".zshrc copy 2"
+    assert copy_name("Foo.app", true, 1) == "Foo copy.app"
+    assert copy_name("a copy 2.txt", false, 1) == "a copy.txt"
+}
+
+test "keep_both_names" {
+    assert keep_both_name("a.txt", false, 2) == "a 2.txt"
+    assert keep_both_name("a 2.txt", false, 3) == "a 3.txt"
+    assert keep_both_name("2024", false, 2) == "2024 2"
+    assert keep_both_name("Report 2024.pdf", false, 2) == "Report 2024 2.pdf"
+    assert keep_both_name("Track 01.mp3", false, 2) == "Track 01 2.mp3"
+    assert keep_both_name("folder", true, 2) == "folder 2"
+    assert keep_both_name("a 2.txt", false, 2) == "a 2.txt"
+}
+
+test "untitled_folders" {
+    assert untitled_folder(1) == "untitled folder"
+    assert untitled_folder(2) == "untitled folder 2"
+    assert untitled_folder(3) == "untitled folder 3"
+}
+
+test "first_free_finds_first_candidate" {
+    let dir: str = "/tmp/dir"
+    let taken: Set<str> = Set.new<str>()
+    let _ = taken.insert("/tmp/dir/untitled folder")
+    let _ = taken.insert("/tmp/dir/untitled folder 2")
+    let found: str = first_free(dir, 1, untitled_folder, { p => taken.contains(p) })
+    assert found == "/tmp/dir/untitled folder 3"
+    let none_taken: Set<str> = Set.new<str>()
+    let found2: str = first_free(dir, 2, { n => keep_both_name("a.txt", false, n) }, { p => none_taken.contains(p) })
+    assert found2 == "/tmp/dir/a 2.txt"
+}
+
+test "first_free_gives_up_after_ten_thousand_tries" {
+    let found: str = first_free("/tmp/dir", 1, { n => "${n}" }, { _ => true })
+    assert found == "/tmp/dir/10000"
+}
+
+priv fn leaf_refused(name: str) -> bool {
+    let ok: bool = try {
+        check_leaf(name)?
+        true
+    } catch { app.Fault { .. } => false }
+    !ok
+}
+
+test "check_leaf_refuses_bad_names" {
+    assert leaf_refused("")
+    assert leaf_refused("   ")
+    assert leaf_refused(".")
+    assert leaf_refused("..")
+    assert leaf_refused("a/b")
+    assert leaf_refused("a\u{0000}b")
+    assert leaf_refused(std.text.repeat("a", 256u64))
+}
+
+test "check_leaf_accepts_good_names" {
+    assert !leaf_refused("a:b")
+    assert !leaf_refused("é")
+    assert !leaf_refused(std.text.repeat("a", 255u64))
+    assert !leaf_refused("file.txt")
+}
+
+test "rename_selections" {
+    assert rename_selection("photo.jpeg", false) == (0u64, 5u64)
+    assert rename_selection("README", false) == (0u64, 6u64)
+    assert rename_selection(".zshrc", false) == (0u64, 6u64)
+    assert rename_selection("Foo.app", true) == (0u64, 3u64)
+}
+
+test "rename_selection_is_utf8_safe" {
+    assert rename_selection("été.txt", false) == (0u64, 5u64)
+    assert rename_selection("été", false) == (0u64, 5u64)
+}
+
+test "folded ignores case and canonical accents" {
+    assert folded("é") == folded("e\u{0301}")
+    assert folded("É") == folded("e\u{0301}")
+    assert folded("straße") == folded("STRASSE")
+    assert folded("İ") == "i\u{0307}"
+}
+
+test "batch_problems sees invalid, shared and taken names" {
+    let changes: Vec<(str, str)> = Vec.new<(str, str)>()
+    changes.push(("/d/a.txt", "b.txt"))
+    changes.push(("/d/b.txt", "e\u{0301}.txt"))
+    changes.push(("/d/c.txt", "é.txt"))
+    changes.push(("/d/d.txt", "bad/name"))
+    changes.push(("/d/e.txt", "occupied.txt"))
+    changes.push(("/d/taken.txt", "taken.txt"))
+    let existing: Set<str> = Set.new<str>()
+    let _ = existing.insert("/d/occupied.txt")
+    let got: Vec<Option<str>> = batch_problems(changes, { p => existing.contains(p) })
+    assert got.len() == 6u64
+    assert got[0] is .None
+    assert got[1] is .Some("Two items would share this name.")
+    assert got[2] is .Some("Two items would share this name.")
+    assert got[3] is .Some("A name can’t contain “/”.")
+    assert got[4] is .Some("This name is taken.")
+    assert got[5] is .None
+}

@@ -1,0 +1,1208 @@
+/// Lists folders on a worker thread, and the `Entry` every list row shows.
+namespace app.reader
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Dir
+    File
+    Symlink
+    /// A symlink to a folder: opens like one.
+    SymlinkDir
+    Other
+}
+
+/// Folders and symlinks to folders: listed with the folders, opened in place.
+pub fn Kind.is_folder(k: Kind) -> bool { k is .Dir | .SymlinkDir }
+
+@derive(Eq, Show)
+pub struct Entry {
+    /// Its name in the folder or, for a search result, its path below the searched folder
+    /// ("src/main.rs"). Unique in its listing.
+    pub name: str
+    pub kind: Kind
+    /// Icon and Kind text, looked up once on the worker thread: an index `app.file_types` gives out.
+    pub ty: app.file_types.FileType
+    pub size: u64 = 0
+    /// Unix seconds.
+    pub modified: i64 = 0
+    pub hidden: bool = false
+    /// The first matching line, for a result of searching contents.
+    pub found: Option<Found> = .None
+}
+
+/// The first line of a file that a contents search matched.
+@derive(Eq, Show)
+pub struct Found {
+    /// 1-based.
+    pub line: u64
+    /// Trimmed, and cut to what a row can show.
+    pub text: str
+}
+
+/// What reading or searching a folder sends.
+pub enum Update {
+    /// One batch, unsorted.
+    Entries(Vec<Entry>)
+    /// What a search left out; comes just before its `Done`.
+    Searched(app.search.Summary)
+    Done
+    Failed(str)
+}
+
+/// The last part of an entry's `name`.
+pub fn leaf(name: str) -> view str {
+    let n: u64 = name.len
+    let i: u64 = n
+    while i > 0u64 {
+        if name.byte(i - 1u64) == '/' {
+            let out: view str = name[i..n]
+            return out
+        }
+        i -= 1u64
+    }
+    let all: view str = name[0u64..n]
+    all
+}
+
+/// The last part of `e.name`: the item's own name, also for a search result. A folder's own
+/// entries have no `/` in their names.
+pub fn Entry.leaf(e: Entry) -> view str { app.reader.leaf(e.name) }
+
+/// The same item under another name.
+pub fn Entry.renamed(e: Entry, name: str) -> Entry {
+    let new_leaf: view str = app.reader.leaf(name)
+    let old_leaf: view str = app.reader.leaf(e.name)
+    let hidden: bool = new_leaf.starts_with(".") || (e.hidden && !old_leaf.starts_with("."))
+    let found: Option<Found> = match e.found {
+        .Some(f) => .Some(Found { line: f.line, text: f.text.clone() }),
+        .None => .None,
+    }
+    Entry {
+        ty: app.file_types.classify(new_leaf, e.kind),
+        name: name.clone(),
+        kind: e.kind,
+        size: e.size,
+        modified: e.modified,
+        hidden,
+        found,
+    }
+}
+
+/// The entry for `root/name`, from its own (lstat) metadata. `hidden` says only whether the
+/// item itself is: not whether a folder above it is.
+pub fn Entry.at(root: str, name: str, md: std.sys.Stat, move found: Option<Found>) -> Entry needs { std.os.Libc } {
+    let full: str = app.join(root, name)
+    let kind: Kind = kind_of(md.kind, full)
+    let lf: view str = app.reader.leaf(name)
+    let hidden: bool = lf.starts_with(".")
+        || (std.os.target() is .MacOs && flagged_hidden(full))
+    let size: u64 = if kind is .Dir { 0u64 } else { md.len }
+    Entry {
+        ty: app.file_types.classify(lf, kind),
+        name: name.clone(),
+        kind,
+        size,
+        modified: unix_seconds(md.modified.ns),
+        hidden,
+        found,
+    }
+}
+
+/// A zero-sized, unmodified, visible entry, classified as the reader would.
+pub fn Entry.named(name: str, kind: Kind) -> Entry {
+    Entry {
+        ty: app.file_types.classify(name, kind),
+        name: name.clone(),
+        kind,
+        size: 0u64,
+        modified: 0i64,
+        hidden: false,
+        found: .None,
+    }
+}
+
+/// An entry's kind from its own (lstat) type; a symlink is `SymlinkDir` when its target is a
+/// folder, asking the disk only then.
+pub fn kind_of(ft: std.sys.FileKind, path: str) -> Kind needs { std.os.Libc } {
+    match ft {
+        .Dir => .Dir,
+        .File => .File,
+        .Symlink => link_kind(path),
+        .Other => .Other,
+    }
+}
+
+/// A symlink lists with the folders when it points at one.
+priv fn link_kind(path: str) -> Kind needs { std.os.Libc } {
+    let target: Option<std.sys.CStat> = try {
+        .Some(std.os.stat_bytes(path)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    match target {
+        .Some(st) => if (std.sys.stat_mode(st) & 0xF000u16) == 0x4000u16 { .SymlinkDir } else { .Symlink },
+        .None => .Symlink,
+    }
+}
+
+priv fn flagged_hidden(path: str) -> bool needs { std.os.Libc } {
+    let st: Option<std.sys.CStat> = try {
+        .Some(std.os.lstat(path)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    match st {
+        .Some(s) => (std.sys.stat_flags(s) & DARWIN_UF_HIDDEN) != 0u32,
+        .None => false,
+    }
+}
+
+priv fn unix_seconds(ns: i64) -> i64 {
+    let sec: i64 = ns / 1_000_000_000i64
+    if ns < 0i64 && ns % 1_000_000_000i64 != 0i64 { sec - 1i64 } else { sec }
+}
+
+priv fn stat_size_u64(st: std.sys.CStat) -> u64 {
+    let size: i64 = std.sys.stat_size(st)
+    if size > 0i64 { size.to_u64() } else { 0u64 }
+}
+
+priv fn errno_text(code: i32) -> str {
+    let e: std.os.Errno = std.os.Errno { code }
+    "${e.message()} (os error $code)"
+}
+
+priv const PAR_THRESHOLD: u64 = 4096u64
+priv const READ_WORKERS: u64 = 8u64
+priv const BATCH_FIRST: u64 = 256u64
+priv const BATCH_MAX: u64 = 8192u64
+priv const LINUX_DENTS_BUF: u64 = 32768u64
+priv const DARWIN_BULK_BUF: u64 = 262144u64
+priv const DARWIN_UF_HIDDEN: u32 = 0x00008000u32
+priv const DARWIN_SF_FIRMLINK: u32 = 0x00800000u32
+
+priv const DARWIN_ATTR_BIT_MAP_COUNT: u16 = 5u16
+priv const DARWIN_ATTR_CMN_NAME: u32 = 0x00000001u32
+priv const DARWIN_ATTR_CMN_OBJTYPE: u32 = 0x00000008u32
+priv const DARWIN_ATTR_CMN_MODTIME: u32 = 0x00000400u32
+priv const DARWIN_ATTR_CMN_FLAGS: u32 = 0x00040000u32
+priv const DARWIN_ATTR_CMN_RETURNED_ATTRS: u32 = 0x80000000u32
+priv const DARWIN_ATTR_FILE_DATALENGTH: u32 = 0x00000200u32
+priv const DARWIN_FSOPT_PACK_INVAL_ATTRS: u64 = 0x00000008u64
+
+@derive(Copy)
+@repr(C)
+priv struct AttrList {
+    bitmapcount: u16,
+    reserved: u16,
+    commonattr: u32,
+    volattr: u32,
+    dirattr: u32,
+    fileattr: u32,
+    forkattr: u32,
+}
+
+/// Darwin's one-call directory listing, which returns names and lstat-level metadata together.
+pub shareable extern service ReaderSys {
+    @target(os: "macos")
+    priv fn getattrlistbulk(
+        dirfd: i32, mut attr_list: AttrList, mut buf: [u8], options: u64,
+    ) -> i32 fails { std.os.Errno } = "getattrlistbulk";
+}
+
+/// Lists folder `path` and sends `.Entries` batches that start small and grow, then `.Done`,
+/// or `.Failed`. Nothing is sent once `ctx` is cancelled.
+pub fn run(path: str, ctx: app.Ctx) needs { app.World } {
+    if ctx.cancelled() { return }
+    if std.os.target() is .MacOs {
+        run_macos(path, ctx)
+    } else {
+        run_linux(path, ctx)
+    }
+}
+
+@derive(Copy)
+priv enum BulkOutcome {
+    Done,
+    Fallback,
+}
+
+priv fn run_macos(path: str, ctx: app.Ctx) needs { std.os.Libc, std.sys.Fs, ReaderSys } {
+    match read_bulk(path, ctx) {
+        .Fallback => read_with_read_dir(path, ctx),
+        .Done => {}
+    }
+}
+
+priv fn run_linux(path: str, ctx: app.Ctx) needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let dir_res: Option<std.os.DirFd> = try {
+        .Some(std.os.DirFd.open_dir(path)?)
+    } catch {
+        std.os.Errno { code } => {
+            if !ctx.cancelled() { ctx.send(.Read(.Failed(errno_text(code)))) }
+            return
+        },
+    }
+    let dir: std.os.DirFd = match dir_res {
+        .Some(d) => d,
+        .None => return,
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let raw_fd: i32 = dir.raw_fd()
+    let bd: std.os.BorrowedDirFd = dir.borrow_dir()
+    let raw: (Vec<str>, Vec<u8>) = try {
+        provide { std.os.FdAtSys } { read_linux_dirents(raw_fd, ctx)? }
+    } catch {
+        std.os.Errno { code } => {
+            if !ctx.cancelled() { ctx.send(.Read(.Failed(errno_text(code)))) }
+            return
+        },
+    }
+    let (names, dtypes): (Vec<str>, Vec<u8>) = raw
+    if ctx.cancelled() { return }
+    let total: u64 = names.len()
+    let entries: Vec<Entry> = if total >= PAR_THRESHOLD {
+        let workers: u64 = READ_WORKERS
+        let parts: Vec<Vec<Entry>> = std.tasks.run_workers<Vec<Entry>>(workers, |wi: u64| -> Vec<Entry> {
+            let lo: u64 = total * wi / workers
+            let hi: u64 = total * (wi + 1u64) / workers
+            linux_stat_range(bd, names.view_of(), dtypes.view_of(), lo, hi, ctx)
+        })
+        let merged: Vec<Entry> = Vec.with_capacity(total)
+        for part in move parts {
+            for e in move part { merged.push(move e) }
+        }
+        merged
+    } else {
+        linux_stat_range(bd, names.view_of(), dtypes.view_of(), 0u64, total, ctx)
+    }
+    if ctx.cancelled() { return }
+    let hidden_names: Set<str> = hidden_file_names(path)
+    if hidden_names.len() > 0u64 {
+        for e in mut entries {
+            if hidden_names.contains(e.name) { e.hidden = true }
+        }
+    }
+    if ctx.cancelled() { return }
+    send_entries(move entries, ctx)
+}
+
+priv fn read_linux_dirents(raw_fd: i32, ctx: app.Ctx) -> (Vec<str>, Vec<u8>)
+    needs { std.os.FdAtSys }
+    fails { std.os.Errno }
+{
+    let names: Vec<str> = []
+    let dtypes: Vec<u8> = []
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(LINUX_DENTS_BUF)
+    let layout: std.sys.DirentLayout = std.sys.dirent_layout()
+    loop {
+        if ctx.cancelled() { break }
+        let n: i64 = loop {
+            let got: std.os.Attempt<i64> = try {
+                let slice: [u8] = buf.slice_mut(0u64, LINUX_DENTS_BUF)
+                let read_n: i64 = std.os.getdents64(raw_fd, mut slice)?
+                std.os.Attempt.Done { value: read_n }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted<i64>(code),
+            }
+            match got {
+                std.os.Attempt.Done { value } => break value,
+                std.os.Attempt.Again => continue,
+                std.os.Attempt.Err { code } => fail std.os.Errno { code },
+            }
+        }
+        if n == 0i64 { break }
+        if n < 0i64 { fail std.os.Errno { code: std.os.EINVAL } }
+        let count: u64 = n.to_u64()
+        let at: u64 = 0
+        while at < count {
+            if ctx.cancelled() { return (names, dtypes) }
+            if count - at < layout.name_at { fail std.os.Errno { code: std.os.EINVAL } }
+            let rec_at: u64 = at + layout.rec_at
+            if rec_at > count || count - rec_at < 2u64 { fail std.os.Errno { code: std.os.EINVAL } }
+            let reclen: u64 = std.bytes.load_u16_le(buf.view_of(), rec_at).to_u64()
+            if reclen < layout.name_at || reclen > count - at { fail std.os.Errno { code: std.os.EINVAL } }
+            let dtype: u8 = buf.byte(at + layout.type_at)
+            let name_at: u64 = at + layout.name_at
+            let rec_end: u64 = at + reclen
+            let stop: u64 = std.bytes.find_byte(buf.view_of(), name_at, rec_end, 0u8)
+            if stop == rec_end { fail std.os.Errno { code: std.os.EINVAL } }
+            let name_len: u64 = stop - name_at
+            if name_len > 0u64 {
+                let first: u8 = buf.byte(name_at)
+                let last: u8 = buf.byte(stop - 1u64)
+                let is_dot: bool = first == '.' && (name_len == 1u64 || (name_len == 2u64 && last == '.'))
+                if !is_dot {
+                    let slice: [u8] = buf.view_range(name_at, stop)
+                    let parsed: Option<str> = try {
+                        .Some(std.bytes.to_str(slice)?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    if parsed is .Some { value: name } {
+                        names.push(name)
+                        dtypes.push(dtype)
+                    }
+                }
+            }
+            at += reclen
+        }
+    }
+    (names, dtypes)
+}
+
+priv fn linux_stat_range(
+    dir: std.os.BorrowedDirFd, names: [str], dtypes: [u8], lo: u64, hi: u64, ctx: app.Ctx,
+) -> Vec<Entry> needs { std.os.Libc } {
+    let out: Vec<Entry> = Vec.with_capacity(hi - lo)
+    let i: u64 = lo
+    while i < hi {
+        if ctx.cancelled() { break }
+        let name: str = names[i].clone()
+        let st: Option<std.sys.CStat> = try {
+            .Some(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+        } catch {
+            std.os.Errno { .. } => .None,
+        }
+        let kind: Kind = match st {
+            .Some(s) => linux_kind_from_mode(std.sys.stat_mode(s), dir, name),
+            .None => linux_kind_from_dtype(dtypes[i], dir, name),
+        }
+        let size: u64 = match st {
+            .Some(s) => if kind is .Dir { 0u64 } else { stat_size_u64(s) },
+            .None => 0u64,
+        }
+        let modified: i64 = match st {
+            .Some(s) => std.sys.stat_mtime(s).sec,
+            .None => 0i64,
+        }
+        out.push(Entry {
+            ty: app.file_types.classify(name, kind),
+            name,
+            kind,
+            size,
+            modified,
+            hidden: name.starts_with("."),
+            found: .None,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn linux_kind_from_mode(mode: u16, dir: std.os.BorrowedDirFd, name: str) -> Kind needs { std.os.Libc } {
+    let ft: u16 = mode & 0xF000u16
+    if ft == 0x4000u16 { .Dir }
+    else if ft == 0x8000u16 { .File }
+    else if ft == 0xA000u16 { linux_link_kind(dir, name) }
+    else { .Other }
+}
+
+priv fn linux_kind_from_dtype(dtype: u8, dir: std.os.BorrowedDirFd, name: str) -> Kind needs { std.os.Libc } {
+    if dtype == 4u8 { .Dir }
+    else if dtype == 8u8 { .File }
+    else if dtype == 10u8 { linux_link_kind(dir, name) }
+    else { .Other }
+}
+
+priv fn linux_link_kind(dir: std.os.BorrowedDirFd, name: str) -> Kind needs { std.os.Libc } {
+    let target: Option<std.sys.CStat> = try {
+        .Some(dir.fstatat(name, 0i32)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    match target {
+        .Some(s) => if (std.sys.stat_mode(s) & 0xF000u16) == 0x4000u16 { .SymlinkDir } else { .Symlink },
+        .None => .Symlink,
+    }
+}
+
+priv struct Batch {
+    entries: Vec<Entry>,
+    limit: u64,
+    sent: bool,
+}
+
+priv fn Batch.new() -> Batch {
+    Batch { entries: Vec.with_capacity(BATCH_FIRST), limit: BATCH_FIRST, sent: false }
+}
+
+priv fn Batch.push(mut b: Batch, move entry: Entry, ctx: app.Ctx) -> bool needs { std.os.Libc } {
+    if ctx.cancelled() { return false }
+    b.entries.push(move entry)
+    if b.entries.len() >= b.limit {
+        b.sent = true
+        let taken: Vec<Entry> = std.mem.take<Vec<Entry>>(mut b.entries)
+        ctx.send(.Read(.Entries(move taken)))
+        let next: u64 = if b.limit >= BATCH_MAX / 2u64 { BATCH_MAX } else { b.limit * 2u64 }
+        b.limit = next
+        b.entries = Vec.with_capacity(next)
+    }
+    true
+}
+
+priv fn Batch.finish(mut b: Batch, ctx: app.Ctx) needs { std.os.Libc } {
+    if b.entries.len() > 0u64 {
+        b.sent = true
+        let taken: Vec<Entry> = std.mem.take<Vec<Entry>>(mut b.entries)
+        ctx.send(.Read(.Entries(move taken)))
+    }
+    ctx.send(.Read(.Done))
+}
+
+priv fn send_entries(move entries: Vec<Entry>, ctx: app.Ctx) needs { std.os.Libc } {
+    let b: Batch = Batch.new()
+    for e in move entries {
+        if !b.push(move e, ctx) { return }
+    }
+    if ctx.cancelled() { return }
+    b.finish(ctx)
+}
+
+priv fn hidden_file_names(path: str) -> Set<str> needs { std.sys.Fs } {
+    let set: Set<str> = Set.new<str>()
+    if !(std.os.target() is .Linux) { return set }
+    let content: Option<str> = try {
+        .Some(std.sys.Fs.read_text(app.join(path, ".hidden"))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match content {
+        .Some(text) => {
+            let lines: Vec<str> = std.text.lines(text)
+            for line in move lines {
+                if line.len > 0u64 { let _ = set.insert(line) }
+            }
+        },
+        .None => {}
+    }
+    set
+}
+
+priv fn read_with_read_dir(path: str, ctx: app.Ctx) needs { std.os.Libc, std.sys.Fs } {
+    if ctx.cancelled() { return }
+    let entries: Vec<Entry> = try {
+        read_dir_entries(path, ctx)?
+    } catch {
+        std.os.Errno { code } => {
+            if !ctx.cancelled() { ctx.send(.Read(.Failed(errno_text(code)))) }
+            return
+        },
+    }
+    if ctx.cancelled() { return }
+    send_entries(move entries, ctx)
+}
+
+priv fn read_dir_entries(path: str, ctx: app.Ctx) -> Vec<Entry>
+    needs { std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno }
+{
+    let items: Vec<std.sys.DirEntry> = std.os.list_dir(path)?
+    let hidden_names: Set<str> = hidden_file_names(path)
+    let out: Vec<Entry> = Vec.with_capacity(items.len())
+    for item in items {
+        if ctx.cancelled() { break }
+        let name: str = item.name
+        let full: str = app.join(path, name)
+        let kind: Kind = kind_of(item.kind, full)
+        let st: Option<std.sys.CStat> = try {
+            .Some(std.os.lstat(full)?)
+        } catch {
+            std.os.Errno { .. } => .None,
+        }
+        let size: u64 = match st {
+            .Some(s) => if kind is .Dir { 0u64 } else { stat_size_u64(s) },
+            .None => 0u64,
+        }
+        let modified: i64 = match st {
+            .Some(s) => std.sys.stat_mtime(s).sec,
+            .None => 0i64,
+        }
+        let mac_hidden: bool = if std.os.target() is .MacOs {
+            match st {
+                .Some(s) => (std.sys.stat_flags(s) & DARWIN_UF_HIDDEN) != 0u32,
+                .None => false,
+            }
+        } else {
+            false
+        }
+        let hidden: bool = name.starts_with(".") || hidden_names.contains(name) || mac_hidden
+        out.push(Entry {
+            ty: app.file_types.classify(name, kind),
+            name: name.clone(),
+            kind,
+            size,
+            modified,
+            hidden,
+            found: .None,
+        })
+    }
+    out
+}
+
+priv enum BulkStep {
+    Next { entry: Option<Entry>, at: u64 },
+    Bad,
+}
+
+priv fn read_u32_at(buf: [u8], at: u64) -> Option<u32> {
+    if at <= buf.len && buf.len - at >= 4u64 {
+        .Some(std.bytes.load_u32_le(buf, at))
+    } else {
+        .None
+    }
+}
+
+priv fn read_i32_at(buf: [u8], at: u64) -> Option<i32> {
+    if at <= buf.len && buf.len - at >= 4u64 {
+        .Some(std.bytes.load_i32_le(buf, at))
+    } else {
+        .None
+    }
+}
+
+priv fn read_i64_at(buf: [u8], at: u64) -> Option<i64> {
+    if at <= buf.len && buf.len - at >= 8u64 {
+        .Some(std.bytes.load_i64_le(buf, at))
+    } else {
+        .None
+    }
+}
+
+priv fn bulk_call(raw_fd: i32, mut attrs: AttrList, mut slice: [u8]) -> i32
+    needs { ReaderSys }
+    fails { std.os.Errno }
+{
+    if std.os.target() is .MacOs {
+        ReaderSys.getattrlistbulk(raw_fd, mut attrs, mut slice, DARWIN_FSOPT_PACK_INVAL_ATTRS)?
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Lists a directory with `getattrlistbulk(2)`: one syscall returns names and lstat-level
+/// metadata for many entries, avoiding a per-entry lstat. Falls back to `read_dir` when the
+/// call is unsupported or fails before emitting anything.
+priv fn read_bulk(dir_path: str, ctx: app.Ctx) -> BulkOutcome needs { std.os.Libc, ReaderSys } {
+    let dir_res: Option<std.os.DirFd> = try {
+        .Some(std.os.DirFd.open_dir(dir_path)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let dir: std.os.DirFd = match dir_res {
+        .Some(d) => d,
+        .None => return .Fallback,
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let raw_fd: i32 = dir.raw_fd()
+    let attrs: AttrList = AttrList {
+        bitmapcount: DARWIN_ATTR_BIT_MAP_COUNT,
+        reserved: 0u16,
+        commonattr: DARWIN_ATTR_CMN_RETURNED_ATTRS
+            | DARWIN_ATTR_CMN_NAME
+            | DARWIN_ATTR_CMN_OBJTYPE
+            | DARWIN_ATTR_CMN_MODTIME
+            | DARWIN_ATTR_CMN_FLAGS,
+        volattr: 0u32,
+        dirattr: 0u32,
+        fileattr: DARWIN_ATTR_FILE_DATALENGTH,
+        forkattr: 0u32,
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(DARWIN_BULK_BUF)
+    let batch: Batch = Batch.new()
+    let waiting: bool = true
+    while waiting {
+        if ctx.cancelled() { return .Done }
+        let slice: [u8] = buf.slice_mut(0u64, DARWIN_BULK_BUF)
+        let call: Result<i32, i32> = try {
+            if std.os.target() is .MacOs {
+                .Ok(bulk_call(raw_fd, mut attrs, mut slice)?)
+            } else {
+                fail std.os.Errno { code: std.os.ENOSYS }
+            }
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match call {
+            .Err(code) => {
+                if !batch.sent { return .Fallback }
+                ctx.send(.Read(.Failed(errno_text(code))))
+                return .Done
+            },
+            .Ok(count) => {
+                if count < 0i32 {
+                    if !batch.sent { return .Fallback }
+                    ctx.send(.Read(.Failed(errno_text(std.os.EIO))))
+                    return .Done
+                }
+                if count == 0i32 {
+                    if ctx.cancelled() { return .Done }
+                    batch.finish(ctx)
+                    return .Done
+                }
+                let offset: u64 = 0u64
+                let idx: i32 = 0i32
+                while idx < count {
+                    if ctx.cancelled() { return .Done }
+                    match parse_bulk_entry(dir_path, buf.view_of(), offset) {
+                        .Bad => {
+                            if !batch.sent { return .Fallback }
+                            ctx.send(.Read(.Failed("unexpected getattrlistbulk record")))
+                            return .Done
+                        },
+                        .Next { entry, at } => {
+                            offset = at
+                            match entry {
+                                .Some(e) => {
+                                    if !batch.push(move e, ctx) { return .Done }
+                                },
+                                .None => {}
+                            }
+                        },
+                    }
+                    idx += 1i32
+                }
+            },
+        }
+    }
+    .Done
+}
+
+priv fn lstat_fields(dir_path: str, name: str) -> Option<(Kind, u64, i64, u32)> needs { std.os.Libc } {
+    let full: str = app.join(dir_path, name)
+    let st_opt: Option<std.sys.CStat> = try {
+        .Some(std.os.lstat(full)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let st: std.sys.CStat = match st_opt {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let k: Kind = kind_of(std.sys.stat_meta(st).kind, full)
+    let sz: u64 = if k is .Dir { 0u64 } else { stat_size_u64(st) }
+    .Some((k, sz, std.sys.stat_mtime(st).sec, std.sys.stat_flags(st)))
+}
+
+/// Parses one `getattrlistbulk` record starting at `start`, returning the entry (if it is
+/// not "." or "..") and the offset of the next record. Every read is bounds-checked against
+/// the record's length in `buf`; a malformed record yields `Bad`.
+priv fn parse_bulk_entry(dir_path: str, buf: [u8], start: u64) -> BulkStep needs { std.os.Libc } {
+    let len_opt: Option<u32> = read_u32_at(buf, start)
+    let len: u64 = match len_opt {
+        .Some(v) => v.to_u64(),
+        .None => return .Bad,
+    }
+    if len < 24u64 || len % 4u64 != 0u64 { return .Bad }
+    if start > buf.len || len > buf.len - start { return .Bad }
+    let end: u64 = start + len
+    let record: [u8] = buf[start..end]
+    let returned_common: u32 = match read_u32_at(record, 4u64) {
+        .Some(v) => v,
+        .None => return .Bad,
+    }
+    let returned_file: u32 = match read_u32_at(record, 16u64) {
+        .Some(v) => v,
+        .None => return .Bad,
+    }
+    if (returned_common & DARWIN_ATTR_CMN_NAME) == 0u32 { return .Bad }
+    let name_off: i32 = match read_i32_at(record, 24u64) {
+        .Some(v) => v,
+        .None => return .Bad,
+    }
+    let name_len: u64 = match read_u32_at(record, 28u64) {
+        .Some(v) => v.to_u64(),
+        .None => return .Bad,
+    }
+    let name_start_i: i64 = 24i64 + name_off.to_i64()
+    if name_start_i < 0i64 { return .Bad }
+    let name_start: u64 = name_start_i.to_u64()
+    if name_start > record.len || name_len > record.len - name_start { return .Bad }
+    let name_end: u64 = name_start + name_len
+    let raw_end: u64 = if name_end > name_start && record[name_end - 1u64] == 0u8 { name_end - 1u64 } else { name_end }
+    if raw_end == name_start { return .Bad }
+    let name: str = try {
+        std.bytes.to_str(record[name_start..raw_end])?
+    } catch {
+        std.Malformed { .. } => return .Next { entry: .None, at: end },
+    }
+    if name == "." || name == ".." { return .Next { entry: .None, at: end } }
+
+    let bulk_flags: u32 = DARWIN_ATTR_CMN_OBJTYPE | DARWIN_ATTR_CMN_MODTIME | DARWIN_ATTR_CMN_FLAGS
+    let has_bulk: bool = (returned_common & bulk_flags) == bulk_flags
+    let (kind, size, modified, flags): (Kind, u64, i64, u32) = if has_bulk {
+        let objtype: u32 = match read_u32_at(record, 32u64) {
+            .Some(v) => v,
+            .None => return .Bad,
+        }
+        let k: Kind = match objtype {
+            1u32 => .File,
+            2u32 => .Dir,
+            5u32 => link_kind(app.join(dir_path, name)),
+            _ => .Other,
+        }
+        let sz: u64 = if (returned_file & DARWIN_ATTR_FILE_DATALENGTH) != 0u32 && !(k is .Dir) {
+            let raw: i64 = match read_i64_at(record, 56u64) {
+                .Some(v) => v,
+                .None => return .Bad,
+            }
+            if raw > 0i64 { raw.to_u64() } else { 0u64 }
+        } else {
+            0u64
+        }
+        let mt: i64 = match read_i64_at(record, 36u64) {
+            .Some(v) => v,
+            .None => return .Bad,
+        }
+        let fl: u32 = match read_u32_at(record, 52u64) {
+            .Some(v) => v,
+            .None => return .Bad,
+        }
+        if (fl & DARWIN_SF_FIRMLINK) != 0u32 {
+            match lstat_fields(dir_path, name) {
+                .Some(fields) => fields,
+                .None => return .Bad,
+            }
+        } else {
+            (k, sz, mt, fl)
+        }
+    } else {
+        match lstat_fields(dir_path, name) {
+            .Some(fields) => fields,
+            .None => return .Bad,
+        }
+    }
+    let hidden: bool = name.starts_with(".") || (flags & DARWIN_UF_HIDDEN) != 0u32
+    let entry: Entry = Entry {
+        ty: app.file_types.classify(name, kind),
+        name,
+        kind,
+        size,
+        modified,
+        hidden,
+        found: .None,
+    }
+    BulkStep.Next { entry: .Some(entry), at: end }
+}
+
+priv struct Updates {
+    entries: Vec<Entry>,
+    sizes: Vec<u64>,
+    done: bool = false,
+    failed: Option<str> = .None,
+}
+
+priv fn collect_path(path: str) -> Updates needs { app.World } {
+    let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>()
+    let ctx: app.Ctx = app.Ctx {
+        id: app.TaskId { n: 1u64 },
+        gauges: app.Gauges.new(),
+        out: events.sink(),
+        wake: app.Wake {},
+    }
+    run(path, ctx)
+    let updates: Updates = Updates { entries: [], sizes: [] }
+    while events.try_recv() is .Ok(event) {
+        match move event.news {
+            .Read(.Entries(batch)) => {
+                updates.sizes.push(batch.len())
+                for e in move batch { updates.entries.push(move e) }
+            },
+            .Read(.Done) => { updates.done = true },
+            .Read(.Failed(msg)) => { updates.failed = .Some(msg) },
+            _ => {}
+        }
+    }
+    app.Ctx.release(move ctx)
+    std.sync.Channel.release<app.Event>(move events)
+    updates
+}
+
+priv fn collect_entries(path: str) -> Vec<Entry> needs { app.World } {
+    let updates: Updates = collect_path(path)
+    let Updates { entries, .. } = move updates
+    entries
+}
+
+priv fn collect_read_dir(path: str) -> Vec<Entry> needs { app.World } {
+    let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>()
+    let ctx: app.Ctx = app.Ctx {
+        id: app.TaskId { n: 9u64 },
+        gauges: app.Gauges.new(),
+        out: events.sink(),
+        wake: app.Wake {},
+    }
+    let entries: Vec<Entry> = try {
+        read_dir_entries(path, ctx)?
+    } catch {
+        std.os.Errno { .. } => Vec.new(),
+    }
+    app.Ctx.release(move ctx)
+    std.sync.Channel.release<app.Event>(move events)
+    entries
+}
+
+priv fn find_entry(entries: [Entry], name: str) -> view Entry from { entries } fails { NotFound } {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == name {
+            let found: view Entry = entries[i]
+            return found
+        }
+        i += 1u64
+    }
+    fail NotFound {}
+}
+
+priv fn sorted_entries(move entries: Vec<Entry>) -> Vec<Entry> {
+    entries.sort_by(|a: Entry, b: Entry| -> std.Ordering { a.name.cmp(b.name) })
+    entries
+}
+
+priv fn assert_same_entries(left: [Entry], right: [Entry], label: str) {
+    assert left.len() == right.len()
+    let i: u64 = 0u64
+    while i < left.len() {
+        let a: view Entry = left[i]
+        let b: view Entry = right[i]
+        assert a.name == b.name
+        assert a.kind == b.kind
+        assert a.size == b.size
+        assert a.modified == b.modified
+        assert a.hidden == b.hidden
+        assert a.ty == b.ty
+        i += 1u64
+    }
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn chflags_hidden(path: str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/chflags")
+    std.sys.arg(mut cmd, "hidden")
+    std.sys.arg(mut cmd, path)
+    let ok: bool = try {
+        let _ = std.sys.Process.run(cmd)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    assert ok
+}
+
+test "reads files dirs dotfiles and symlinks" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("reader-basic")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        write_file(app.join(dir, "hello.txt"), "abc")?
+        std.sys.Fs.create_dir(app.join(dir, "sub"))?
+        write_file(app.join(dir, ".secret"), "")?
+        std.sys.Fs.symlink(app.join(dir, "hello.txt"), app.join(dir, "link"))?
+        if std.os.target() is .MacOs {
+            let flagged: str = app.join(dir, "flagged")
+            write_file(flagged, "")?
+            chflags_hidden(flagged)
+        }
+
+        let updates: Updates = collect_path(dir)
+        assert updates.done
+        assert updates.failed is .None
+        let entries: Vec<Entry> = move updates.entries
+        let items: [Entry] = entries.view_of()
+        let hello: view Entry = find_entry(items, "hello.txt")?
+        assert hello.kind is .File
+        assert !hello.hidden
+        assert hello.size == 3u64
+        assert hello.modified > 0i64
+
+        let sub: view Entry = find_entry(items, "sub")?
+        assert sub.kind is .Dir
+        assert !sub.hidden
+        assert sub.size == 0u64
+
+        let dot: view Entry = find_entry(items, ".secret")?
+        assert dot.kind is .File
+        assert dot.hidden
+
+        let link: view Entry = find_entry(items, "link")?
+        assert link.kind is .Symlink
+        assert !link.hidden
+
+        if std.os.target() is .MacOs {
+            let flagged: view Entry = find_entry(items, "flagged")?
+            assert flagged.kind is .File
+            assert flagged.hidden
+        }
+
+        for e in items {
+            assert e.name != "." && e.name != ".."
+        }
+        let expected: u64 = if std.os.target() is .MacOs { 5u64 } else { 4u64 }
+        assert entries.len() == expected
+    }
+}
+
+test "second read drops first reads updates" {
+    provide { app.World } {
+        let first_td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("reader-first")?
+        defer std.r#test.TempDir.close_quiet(move first_td)
+        let second_td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("reader-second")?
+        defer std.r#test.TempDir.close_quiet(move second_td)
+        let first: str = std.r#test.TempDir.path(first_td)
+        let second: str = std.r#test.TempDir.path(second_td)
+        for i in 0..50u64 {
+            write_file(app.join(first, "old-${i}.txt"), "")?
+        }
+        for i in 0..5u64 {
+            write_file(app.join(second, "new-${i}.txt"), "")?
+        }
+
+        let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>()
+        let first_ctx: app.Ctx = app.Ctx {
+            id: app.TaskId { n: 1u64 },
+            gauges: app.Gauges.new(),
+            out: events.sink(),
+            wake: app.Wake {},
+        }
+        run(first, first_ctx)
+        let second_ctx: app.Ctx = app.Ctx {
+            id: app.TaskId { n: 2u64 },
+            gauges: app.Gauges.new(),
+            out: events.sink(),
+            wake: app.Wake {},
+        }
+        run(second, second_ctx)
+
+        let active: app.TaskId = app.TaskId { n: 2u64 }
+        let kept: Vec<Entry> = []
+        let seen_other: bool = false
+        while events.try_recv() is .Ok(event) {
+            if event.task == active {
+                match move event.news {
+                    .Read(.Entries(batch)) => {
+                        for e in move batch { kept.push(move e) }
+                    },
+                    _ => {}
+                }
+            } else if event.task.n == 1u64 {
+                seen_other = true
+            }
+        }
+        app.Ctx.release(move first_ctx)
+        app.Ctx.release(move second_ctx)
+        std.sync.Channel.release<app.Event>(move events)
+        assert seen_other
+        assert kept.len() == 5u64
+        for e in kept.view_of() {
+            assert e.name.starts_with("new-")
+        }
+    }
+}
+
+test "nonexistent path reports failure" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("reader-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let missing: str = app.join(std.r#test.TempDir.path(td), "does-not-exist")
+        let updates: Updates = collect_path(missing)
+        assert updates.entries.len() == 0u64
+        let err: str = updates.failed ?? ""
+        assert err.len > 0u64
+    }
+}
+
+test "batches start small and grow" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("reader-batches")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        for i in 0..300u64 {
+            write_file(app.join(dir, "f-${i}.txt"), "")?
+        }
+        let updates: Updates = collect_path(dir)
+        assert updates.done && updates.failed is .None
+        assert updates.sizes.len() == 2u64
+        assert updates.sizes[0u64] == 256u64
+        assert updates.sizes[1u64] == 44u64
+    }
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "bulk reader matches read dir on edge cases" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("reader-edges")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        write_file(app.join(dir, "hello.txt"), "abc")?
+        write_file(app.join(dir, "empty"), "")?
+        std.sys.Fs.write(app.join(dir, "large.bin"), Vec.filled<u8>(2_097_152u64, 0u8))?
+        std.sys.Fs.create_dir(app.join(dir, "sub"))?
+        write_file(app.join(dir, ".dotfile"), "x")?
+        write_file(app.join(dir, "café-日本.txt"), "unicode")?
+        let long_name: str = std.text.repeat("l", 255u64)
+        write_file(app.join(dir, long_name), "long")?
+        std.sys.Fs.symlink(app.join(dir, "sub"), app.join(dir, "link-dir"))?
+        std.sys.Fs.symlink(app.join(dir, "hello.txt"), app.join(dir, "link-file"))?
+        std.sys.Fs.symlink(app.join(dir, "missing"), app.join(dir, "broken-link"))?
+        if std.os.target() is .MacOs {
+            let flagged: str = app.join(dir, "flagged")
+            write_file(flagged, "f")?
+            chflags_hidden(flagged)
+        }
+
+        let bulk: Vec<Entry> = sorted_entries(collect_entries(dir))
+        let old: Vec<Entry> = sorted_entries(collect_read_dir(dir))
+        assert_same_entries(bulk.view_of(), old.view_of(), "edge cases")
+
+        let items: [Entry] = bulk.view_of()
+        assert find_entry(items, "link-dir")?.kind is .SymlinkDir
+        assert find_entry(items, "link-file")?.kind is .Symlink
+        assert find_entry(items, "broken-link")?.kind is .Symlink
+        if std.os.target() is .MacOs {
+            assert find_entry(items, "flagged")?.hidden
+        }
+        assert find_entry(items, ".dotfile")?.hidden
+        assert find_entry(items, "sub")?.size == 0u64
+        assert find_entry(items, "empty")?.size == 0u64
+        assert find_entry(items, "large.bin")?.size == 2_097_152u64
+        assert find_entry(items, long_name)?.size == 4u64
+        assert find_entry(items, "café-日本.txt")?.size == 7u64
+    }
+}
+
+priv fn assert_readers_agree(path: str) needs { app.World } {
+    let bulk: Vec<Entry> = sorted_entries(collect_entries(path))
+    let old: Vec<Entry> = sorted_entries(collect_read_dir(path))
+    assert_same_entries(bulk.view_of(), old.view_of(), path)
+}
+
+test "bulk reader matches read dir on fixture and system dirs" {
+    provide { app.World } {
+        let checked: u64 = 0u64
+        let fixture: str = "/tmp/rune-explorer-fixture-100k"
+        if path_is_dir(fixture) {
+            assert_readers_agree(fixture)
+            checked += 1u64
+        }
+        let applications: str = "/Applications"
+        if path_is_dir(applications) {
+            assert_readers_agree(applications)
+            checked += 1u64
+        }
+        match std.sys.Env.var("HOME") {
+            .Some(home) => {
+                if path_is_dir(home) {
+                    assert_readers_agree(home)
+                    checked += 1u64
+                }
+            },
+            .None => {}
+        }
+        if path_is_dir("/usr") {
+            assert_readers_agree("/usr")
+            checked += 1u64
+        }
+        assert checked >= 1u64
+    }
+}
+
+test "hidden file hides listed names on Linux" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("reader-hidden")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        write_file(app.join(dir, "keep.txt"), "")?
+        write_file(app.join(dir, "listed.txt"), "")?
+        write_file(app.join(dir, ".hidden"), "listed.txt\n")?
+        let entries: Vec<Entry> = collect_entries(dir)
+        let items: [Entry] = entries.view_of()
+        assert !find_entry(items, "keep.txt")?.hidden
+        let listed: view Entry = find_entry(items, "listed.txt")?
+        if std.os.target() is .Linux {
+            assert listed.hidden
+        } else {
+            assert !listed.hidden
+        }
+    }
+}
+
+test "a cancelled read sends nothing" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("reader-cancel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        write_file(app.join(dir, "one.txt"), "")?
+        let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>()
+        let ctx: app.Ctx = app.Ctx {
+            id: app.TaskId { n: 3u64 },
+            gauges: app.Gauges.new(),
+            out: events.sink(),
+            wake: app.Wake {},
+        }
+        app.Ctx.cancel(ctx)
+        run(dir, ctx)
+        assert events.try_recv() is .Err(_)
+        app.Ctx.release(move ctx)
+        std.sync.Channel.release<app.Event>(move events)
+    }
+}
+
+priv fn min_u64(xs: [u64]) -> u64 {
+    let best: u64 = xs[0u64]
+    for x in xs {
+        if x < best { best = x }
+    }
+    best
+}
+
+priv fn median_u64(move xs: Vec<u64>) -> u64 {
+    xs.sort()
+    xs[xs.len() / 2u64]
+}
+
+test "bench read 100k" {
+    provide { app.World } {
+        let path: str = "/tmp/rune-explorer-fixture-100k"
+        if !path_is_dir(path) {
+            std.sys.Stdio.eprintln("skipping bench_read_100k: missing fixture ${path}")
+            assert !path_is_dir(path)
+            return
+        }
+        let dir_times: Vec<u64> = []
+        let bulk_times: Vec<u64> = []
+        for _ in 0..5u64 {
+            let t0: u64 = std.perf.now_ns()
+            let old: Vec<Entry> = collect_read_dir(path)
+            let dt: u64 = std.perf.now_ns() - t0
+            dir_times.push(dt)
+            assert old.len() >= 100_000u64
+
+            let t1: u64 = std.perf.now_ns()
+            let entries: Vec<Entry> = collect_entries(path)
+            let dt1: u64 = std.perf.now_ns() - t1
+            bulk_times.push(dt1)
+            assert entries.len() >= 100_000u64
+        }
+        let dir_min: u64 = min_u64(dir_times.view_of())
+        let bulk_min: u64 = min_u64(bulk_times.view_of())
+        let dir_med: u64 = median_u64(dir_times)
+        let bulk_med: u64 = median_u64(bulk_times)
+        let line: str = "bench_read_100k: read_dir min ${dir_min / 1_000_000u64} ms "
+        line.push("median ${dir_med / 1_000_000u64} ms; bulk min ${bulk_min / 1_000_000u64} ms ")
+        line.push("median ${bulk_med / 1_000_000u64} ms")
+        std.sys.Stdio.eprintln(line)
+        assert bulk_min < 150_000_000u64
+    }
+}

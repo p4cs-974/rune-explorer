@@ -1,0 +1,638 @@
+/// Saved window sessions: the Tabs, splits, focus, Preview Panel and Bounds that come back on
+/// launch, and the folder answers a `Job.FoldersThere` gives on a worker thread.
+///
+/// A session is `session.json` in the app's state folder: `$XDG_STATE_HOME/rune-explorer` (or
+/// `$XDG_CONFIG_HOME/rune-explorer`, else `~/.local/state/rune-explorer`) on Linux, and
+/// `~/Library/Application Support/Rune Explorer` on macOS. `RUNE_SESSION_DIR` moves it for
+/// tests. A corrupt file is moved to `session.json.bad` and the app starts with no session.
+namespace app.windows
+
+/// Size of a new window's content in points, matching `app::WINDOW_SIZE`.
+pub const DEFAULT_WIDTH: f64 = 960.0
+pub const DEFAULT_HEIGHT: f64 = 620.0
+/// The smallest a saved window may shrink when clamped.
+pub const MIN_WIDTH: f64 = 320.0
+pub const MIN_HEIGHT: f64 = 240.0
+/// The largest a saved window may grow when clamped.
+pub const MAX_WIDTH: f64 = 16_384.0
+pub const MAX_HEIGHT: f64 = 16_384.0
+
+/// A window's content rectangle in points.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Bounds {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 960.0
+    pub height: f64 = 620.0
+}
+
+/// These bounds with finite coordinates and a size clamped to `MIN_*..=MAX_*`. A missing or
+/// nonsensical size becomes the default window size.
+pub fn Bounds.sanitized(b: Bounds) -> Bounds {
+    let x: f64 = if std.f64.is_finite(b.x) { b.x } else { 0.0 }
+    let y: f64 = if std.f64.is_finite(b.y) { b.y } else { 0.0 }
+    let width: f64 = if !std.f64.is_finite(b.width) || b.width <= 0.0 {
+        DEFAULT_WIDTH
+    } else if b.width < MIN_WIDTH {
+        MIN_WIDTH
+    } else if b.width > MAX_WIDTH {
+        MAX_WIDTH
+    } else {
+        b.width
+    }
+    let height: f64 = if !std.f64.is_finite(b.height) || b.height <= 0.0 {
+        DEFAULT_HEIGHT
+    } else if b.height < MIN_HEIGHT {
+        MIN_HEIGHT
+    } else if b.height > MAX_HEIGHT {
+        MAX_HEIGHT
+    } else {
+        b.height
+    }
+    Bounds { x, y, width, height }
+}
+
+/// These bounds clamped inside `area`: size stays between the minimum and the work area, and
+/// the origin moves so the whole rectangle sits within it. An invalid area leaves only
+/// `sanitized` applied.
+pub fn Bounds.clamp(b: Bounds, area: Bounds) -> Bounds {
+    let clean: Bounds = b.sanitized()
+    if !std.f64.is_finite(area.x) || !std.f64.is_finite(area.y)
+        || !std.f64.is_finite(area.width) || !std.f64.is_finite(area.height)
+        || area.width <= 0.0 || area.height <= 0.0 {
+        return clean
+    }
+    let max_width: f64 = std.f64.min(area.width, MAX_WIDTH)
+    let min_width: f64 = std.f64.min(MIN_WIDTH, max_width)
+    let width: f64 = std.f64.clamp(clean.width, min_width, max_width)
+    let max_height: f64 = std.f64.min(area.height, MAX_HEIGHT)
+    let min_height: f64 = std.f64.min(MIN_HEIGHT, max_height)
+    let height: f64 = std.f64.clamp(clean.height, min_height, max_height)
+    let max_x: f64 = area.x + area.width - width
+    let max_y: f64 = area.y + area.height - height
+    let x: f64 = if clean.x < area.x {
+        area.x
+    } else if clean.x > max_x {
+        max_x
+    } else {
+        clean.x
+    }
+    let y: f64 = if clean.y < area.y {
+        area.y
+    } else if clean.y > max_y {
+        max_y
+    } else {
+        clean.y
+    }
+    Bounds { x, y, width, height }
+}
+
+/// One saved Tab: the left Pane's folder, the right Pane's folder when Split is on, and whether
+/// the right Pane had focus. An empty folder marks one that was not there on restore.
+@derive(Eq, Show, std.Json)
+pub struct SavedTab {
+    pub left: str = ""
+    pub right: Option<str> = .None
+    pub focus_right: bool = false
+}
+
+/// One saved Window: its Tabs, active Tab, Preview Panel and optional on-screen Bounds.
+@derive(Eq, Show, std.Json)
+pub struct SavedWindow {
+    pub tabs: Vec<SavedTab> = []
+    pub active: u64 = 0
+    pub preview: bool = false
+    pub bounds: Option<Bounds> = .None
+}
+
+/// Everything that comes back on launch. `front` is the index in `windows` of the window that
+/// was frontmost.
+@derive(Eq, Show, std.Json)
+pub struct Session {
+    pub windows: Vec<SavedWindow> = []
+    pub front: u64 = 0
+}
+
+pub fn Session.empty() -> Session { Session {} }
+
+/// Drops windows with no Tabs, clamps `active` and `front` to the kept windows, and sanitizes
+/// every saved Bounds.
+pub fn Session.sanitize(mut s: Session) {
+    let kept: Vec<SavedWindow> = []
+    let old_front: u64 = s.front
+    let front: u64 = 0
+    let i: u64 = 0
+    while i < s.windows.len() {
+        let source: SavedWindow = s.windows[i].clone()
+        if source.tabs.len() > 0u64 {
+            if i == old_front {
+                front = kept.len()
+            }
+            let window: SavedWindow = source
+            if window.active >= window.tabs.len() {
+                window.active = window.tabs.len() - 1u64
+            }
+            if window.bounds is .Some(b) {
+                window.bounds = .Some(b.sanitized())
+            }
+            kept.push(window)
+        }
+        i += 1u64
+    }
+    s.windows = move kept
+    if s.windows.len() == 0u64 {
+        s.front = 0
+    } else if front >= s.windows.len() {
+        s.front = s.windows.len() - 1u64
+    } else {
+        s.front = front
+    }
+}
+
+/// These windows with defaults repaired and bounds sanitized.
+pub fn Session.sanitized(s: Session) -> Session {
+    let copy: Session = s.clone()
+    copy.sanitize()
+    copy
+}
+
+/// The session file under the app's state folder, or `None` when no folder can be found.
+pub fn session_file() -> Option<str> needs { std.sys.Env } {
+    match session_dir() {
+        .Some(dir) => .Some(std.path.join(dir, "session.json")),
+        .None => .None,
+    }
+}
+
+/// The app's state folder for this environment.
+pub fn session_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("RUNE_SESSION_DIR") is .Some(dir) {
+        return .Some(dir)
+    }
+    if std.sys.Env.var_non_empty("RUNE_DIRS_ROOT") is .Some(root) {
+        return .Some(std.path.join(std.path.join(root, "state"), "rune-explorer"))
+    }
+    if std.os.target() is .MacOs {
+        let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+        let library: str = std.path.join(home, "Library")
+        return .Some(std.path.join(std.path.join(library, "Application Support"), "Rune Explorer"))
+    }
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(state) && state.starts_with("/") {
+        return .Some(std.path.join(state, "rune-explorer"))
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(config) && config.starts_with("/") {
+        return .Some(std.path.join(config, "rune-explorer"))
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+    let local: str = std.path.join(home, ".local")
+    .Some(std.path.join(std.path.join(local, "state"), "rune-explorer"))
+}
+
+/// The session file in the app's state folder, or nothing on disk in memory for tests.
+pub struct SessionStore {
+    priv path: Option<str>
+}
+
+/// The app's session in its state folder.
+pub fn SessionStore.open() -> SessionStore needs { std.sys.Env } {
+    SessionStore { path: session_file() }
+}
+
+/// Nothing on disk, for tests.
+pub fn SessionStore.memory() -> SessionStore { SessionStore { path: .None } }
+
+/// The session kept at `path`, which need not exist yet.
+pub fn SessionStore.at(path: str) -> SessionStore {
+    SessionStore { path: .Some(path.clone()) }
+}
+
+pub fn SessionStore.path(s: SessionStore) -> Option<str> { s.path.clone() }
+
+/// The saved session, or an empty one when the file is missing, unreadable or corrupt. A
+/// corrupt file is kept as `<path>.bad`.
+pub fn SessionStore.load(s: SessionStore) -> Session needs { app.World } {
+    match s.path {
+        .Some(path) => app.windows.load(path),
+        .None => Session {},
+    }
+}
+
+/// Saves `session` atomically at the store's path; a memory store does nothing.
+pub fn SessionStore.save(s: SessionStore, session: Session) needs { app.World } fails { app.Fault } {
+    match s.path {
+        .Some(path) => app.windows.save(path, session)?,
+        .None => {},
+    }
+}
+
+/// Loads the session at `path`, empty when missing, unreadable or corrupt. A corrupt file is
+/// moved to `<path>.bad` so it is kept and the next save starts clean.
+pub fn load(path: str) -> Session needs { app.World } {
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return Session {},
+    }
+    if !present { return Session {} }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return Session {},
+        std.Malformed { .. } => {
+            if !quarantine(path) {
+                std.sys.Stdio.eprintln("Could not keep corrupt session file: ${path}")
+            }
+            return Session {}
+        },
+    }
+    let decoded: Session = try {
+        std.json.decode<Session>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            if !quarantine(path) {
+                std.sys.Stdio.eprintln("Could not keep corrupt session file: ${path}")
+            }
+            return Session {}
+        },
+    }
+    decoded.sanitized()
+}
+
+/// Saves `session` at `path` atomically, creating its folder first.
+pub fn save(path: str, session: Session) needs { app.World } fails { app.Fault } {
+    let clean: Session = session.sanitized()
+    let json: str = std.json.encode_pretty_with(clean, std.json.PrettyOptions { indent: 2 })
+    let bytes: Vec<u8> = std.bytes.of_str(json)
+    try {
+        std.sys.Fs.make_dir_all(app.parent(path))?
+    } catch {
+        e => fail app.Fault.of(e)
+    }
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        e => fail app.Fault.of(e)
+    }
+}
+
+/// Answers `Job.FoldersThere`: sends `FolderThere` for each absolute path that is a folder this
+/// process can list, in order without repeats, then `Ended`, and releases `ctx`.
+pub fn check_folders(paths: Vec<str>, move ctx: app.Ctx) needs { app.World } {
+    let seen: std.Set<str> = std.Set.new<str>()
+    for path in paths {
+        if !path.starts_with("/") { continue }
+        if !readable_dir(path) { continue }
+        if !seen.insert(path.clone()) { continue }
+        ctx.send(.FolderThere { path: path.clone() })
+    }
+    ctx.send(.Ended)
+    app.Ctx.release(move ctx)
+}
+
+priv fn readable_dir(path: str) -> bool needs { app.World } {
+    try {
+        let _: Vec<std.sys.DirEntry> = std.sys.Fs.list(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn quarantine(path: str) -> bool needs { app.World } {
+    let bad: str = "${path}.bad"
+    try {
+        std.sys.Fs.rename(path, bad)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "session JSON round trips windows, tabs, bounds and focus" {
+    let session: Session = Session {
+        front: 1,
+        windows: [
+            SavedWindow {
+                tabs: [
+                    SavedTab { left: "/work/a", right: .Some("/work/b"), focus_right: true },
+                    SavedTab { left: "/work/c" },
+                ],
+                active: 1,
+                preview: true,
+                bounds: .Some(Bounds { x: 40.0, y: 50.0, width: 1200.0, height: 800.0 }),
+            },
+            SavedWindow {
+                tabs: [SavedTab { left: "/work/d" }],
+                active: 0,
+                preview: false,
+                bounds: .None,
+            },
+        ],
+    }
+    let text: str = std.json.encode(session)
+    assert text.contains("\"windows\"")
+    assert text.contains("\"focus_right\":true")
+    assert text.contains("\"bounds\"")
+    let back: Session = std.json.decode<Session>(text)?
+    assert back == session
+    assert back.windows[0].tabs[0].right == .Some("/work/b")
+    assert !back.windows[1].bounds.is_some()
+
+    let pretty: str = std.json.encode_pretty_with(session, std.json.PrettyOptions { indent: 2 })
+    let again: Session = std.json.decode<Session>(pretty)?
+    assert again == session
+}
+
+test "minimal JSON falls back to field defaults and sanitizes bounds" {
+    let raw: Session = std.json.decode<Session>("{\"windows\":[{\"tabs\":[{\"left\":\"/a\"}],\"active\":9,\"bounds\":{\"width\":-5,\"height\":999999}}],\"front\":7}")?
+    let session: Session = raw.sanitized()
+    assert session.windows.len() == 1
+    let tab: SavedTab = session.windows[0].tabs[0].clone()
+    assert tab.left == "/a"
+    assert tab.right == .None
+    assert !tab.focus_right
+    assert session.windows[0].active == 0
+    assert session.windows[0].preview == false
+    assert session.front == 0
+    let bounds: Bounds = session.windows[0].bounds ?? Bounds {}
+    assert bounds.x == 0.0
+    assert bounds.y == 0.0
+    assert bounds.width == DEFAULT_WIDTH
+    assert bounds.height == MAX_HEIGHT
+
+    let empty: Session = std.json.decode<Session>("{}")?
+    assert empty == Session {}
+}
+
+test "bounds clamp size and placement inside a work area" {
+    let area: Bounds = Bounds { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+    let oversized: Bounds = Bounds { x: -200.0, y: -100.0, width: 3000.0, height: 1800.0 }.clamp(area)
+    assert oversized == Bounds { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+
+    let tiny: Bounds = Bounds { x: 20.0, y: 30.0, width: 10.0, height: 10.0 }.clamp(area)
+    assert tiny.width == MIN_WIDTH
+    assert tiny.height == MIN_HEIGHT
+    assert tiny.x == 20.0 && tiny.y == 30.0
+
+    let offscreen: Bounds = Bounds { x: 1300.0, y: 800.0, width: 400.0, height: 300.0 }.clamp(area)
+    assert offscreen.x == 1040.0
+    assert offscreen.y == 600.0
+    assert offscreen.width == 400.0 && offscreen.height == 300.0
+
+    let offset_area: Bounds = Bounds { x: 100.0, y: 50.0, width: 800.0, height: 600.0 }
+    let inside: Bounds = Bounds { x: 0.0, y: 0.0, width: 400.0, height: 300.0 }.clamp(offset_area)
+    assert inside == Bounds { x: 100.0, y: 50.0, width: 400.0, height: 300.0 }
+    let far: Bounds = Bounds { x: 1200.0, y: 900.0, width: 400.0, height: 300.0 }.clamp(offset_area)
+    assert far.x == 500.0
+    assert far.y == 350.0
+
+    let small_area: Bounds = Bounds { x: 10.0, y: 20.0, width: 200.0, height: 100.0 }
+    let filled: Bounds = Bounds { x: -20.0, y: -20.0, width: 400.0, height: 400.0 }.clamp(small_area)
+    assert filled == Bounds { x: 10.0, y: 20.0, width: 200.0, height: 100.0 }
+
+    let invalid: Bounds = Bounds { x: 5.0, y: 6.0, width: 100.0, height: 0.0 }.clamp(Bounds { width: 0.0 })
+    assert invalid == Bounds { x: 5.0, y: 6.0, width: MIN_WIDTH, height: DEFAULT_HEIGHT }
+}
+
+test "bounds sanitize non-finite and out-of-range values" {
+    let clean: Bounds = Bounds {
+        x: std.f64.NAN,
+        y: std.f64.INFINITY,
+        width: -1.0,
+        height: std.f64.NAN,
+    }.sanitized()
+    assert clean == Bounds {}
+
+    let big: Bounds = Bounds { x: -50.0, y: 10.0, width: 1_000_000.0, height: 5.0 }.sanitized()
+    assert big == Bounds { x: -50.0, y: 10.0, width: MAX_WIDTH, height: MIN_HEIGHT }
+}
+
+test "session sanitize drops empty windows and clamps indices" {
+    let empty_tab_window: SavedWindow = SavedWindow { tabs: [] }
+    let kept_window: SavedWindow = SavedWindow {
+        tabs: [SavedTab { left: "/a" }, SavedTab { left: "/b" }],
+        active: 99,
+        bounds: .Some(Bounds { width: -10.0, height: 0.0 }),
+    }
+    let session: Session = Session { windows: [empty_tab_window, kept_window], front: 1 }
+    let clean: Session = session.sanitized()
+    assert clean.windows.len() == 1
+    assert clean.front == 0
+    assert clean.windows[0].active == 1
+    let bounds: Bounds = clean.windows[0].bounds ?? Bounds {}
+    assert bounds.width == DEFAULT_WIDTH
+    assert bounds.height == DEFAULT_HEIGHT
+
+    let out_of_range: Session = Session {
+        windows: [SavedWindow { tabs: [SavedTab { left: "/x" }], active: 5 }],
+        front: 12,
+    }.sanitized()
+    assert out_of_range.front == 0
+    assert out_of_range.windows[0].active == 0
+}
+
+test "session store round trips through an atomic file and creates its folder" {
+    provide { app.World } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("rune_explorer_session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let path: str = std.path.join(std.path.join(root, "state"), "session.json")
+        let store = SessionStore.at(path)
+        assert store.path() == .Some(path.clone())
+        assert store.load() == Session {}
+
+        let session: Session = Session {
+            front: 0,
+            windows: [SavedWindow {
+                tabs: [SavedTab { left: root.clone(), right: .Some(root.clone()), focus_right: false }],
+                active: 0,
+                preview: true,
+                bounds: .Some(Bounds { x: 10.0, y: 20.0, width: 800.0, height: 600.0 }),
+            }],
+        }
+        store.save(session)?
+        assert std.sys.Fs.exists(path)?
+        let reopened = SessionStore.at(path)
+        assert reopened.load() == session
+        let names: Vec<str> = []
+        for entry in std.sys.Fs.list(std.path.join(root, "state"))? {
+            names.push(entry.name.clone())
+        }
+        assert names == ["session.json"]
+    }
+}
+
+test "missing and corrupt session files fall back to empty and quarantine the bad file" {
+    provide { app.World } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("rune_explorer_session_bad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.r#test.TempDir.join(dir, "session.json")?
+        let bad_path: str = std.r#test.TempDir.join(dir, "session.json.bad")?
+        let store = SessionStore.at(path)
+        assert store.load() == Session {}
+
+        std.sys.write_text(path, "{ not json")?
+        assert store.load() == Session {}
+        assert std.sys.Fs.read_text(bad_path)? == "{ not json"
+        assert !std.sys.Fs.exists(path)?
+
+        std.sys.write_text(path, "{\"windows\":[{\"tabs\":[{\"left\":\"/x\"}]}]}")?
+        store.save(Session { windows: [], front: 0 })?
+        let saved: Session = store.load()
+        assert saved == Session {}
+        assert std.sys.Fs.exists(path)?
+
+        std.sys.write_text(path, "[1, 2]")?
+        assert store.load() == Session {}
+        assert std.sys.Fs.read_text(bad_path)? == "[1, 2]"
+
+        std.sys.write_text(path, "{\"windows\": \"broken\"}")?
+        assert store.load() == Session {}
+        assert std.sys.Fs.read_text(bad_path)? == "{\"windows\": \"broken\"}"
+    }
+}
+
+test "memory session store never touches disk" {
+    provide { app.World } {
+        let store = SessionStore.memory()
+        assert store.path() is .None
+        assert store.load() == Session {}
+        let session: Session = Session {
+            front: 0,
+            windows: [SavedWindow { tabs: [SavedTab { left: "/work" }] }],
+        }
+        store.save(session)?
+        assert store.load() == Session {}
+    }
+}
+
+test "session paths follow overrides, XDG and platform defaults" {
+    assert std.os.linux() || std.os.macos()
+    let override_env = std.sys.EnvMap.from([
+        ("RUNE_SESSION_DIR", "/scratch/session"),
+        ("XDG_STATE_HOME", "/state"),
+        ("HOME", "/home/x"),
+    ])?
+    provide { std.sys.Env.Fixed(move override_env) } {
+        assert session_file() == .Some("/scratch/session/session.json")
+    }
+    let rooted = std.sys.EnvMap.from([
+        ("RUNE_DIRS_ROOT", "/root"),
+        ("XDG_STATE_HOME", "/state"),
+    ])?
+    provide { std.sys.Env.Fixed(move rooted) } {
+        assert session_file() == .Some("/root/state/rune-explorer/session.json")
+    }
+    if std.os.linux() {
+        let state = std.sys.EnvMap.from([
+            ("XDG_STATE_HOME", "/state"),
+            ("XDG_CONFIG_HOME", "/config"),
+            ("HOME", "/home/x"),
+        ])?
+        provide { std.sys.Env.Fixed(move state) } {
+            assert session_file() == .Some("/state/rune-explorer/session.json")
+        }
+        let config = std.sys.EnvMap.from([
+            ("XDG_STATE_HOME", "relative"),
+            ("XDG_CONFIG_HOME", "/config"),
+            ("HOME", "/home/x"),
+        ])?
+        provide { std.sys.Env.Fixed(move config) } {
+            assert session_file() == .Some("/config/rune-explorer/session.json")
+        }
+        let home = std.sys.EnvMap.from([
+            ("XDG_STATE_HOME", "relative"),
+            ("XDG_CONFIG_HOME", "relative"),
+            ("HOME", "/home/x"),
+        ])?
+        provide { std.sys.Env.Fixed(move home) } {
+            assert session_file() == .Some("/home/x/.local/state/rune-explorer/session.json")
+        }
+        let none = std.sys.EnvMap.from([("XDG_STATE_HOME", "relative")])?
+        provide { std.sys.Env.Fixed(move none) } {
+            assert session_file() == .None
+        }
+    }
+}
+
+test "check_folders reports readable folders in order without repeats" {
+    provide { app.World } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("rune_explorer_folders")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let a: str = std.path.join(root, "a")
+        let b: str = std.path.join(root, "b")
+        let file: str = std.path.join(root, "file.txt")
+        let missing: str = std.path.join(root, "missing")
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        std.sys.write_text(file, "x")?
+
+        let events = std.sync.Channel.unbounded<app.Event>()
+        let ctx = app.Ctx {
+            id: app.TaskId { n: 1 },
+            gauges: app.Gauges.new(),
+            out: events.sink(),
+            wake: app.Wake {},
+        }
+        check_folders([a.clone(), file, missing, a.clone(), "relative", b.clone()], move ctx)
+
+        let found: Vec<str> = []
+        let ended: bool = false
+        while events.try_recv() is .Ok(event) {
+            assert event.task.n == 1
+            match event.news {
+                .FolderThere { path } => found.push(path.clone()),
+                .Ended => ended = true,
+                _ => assert false,
+            }
+        }
+        assert found == [a, b]
+        assert ended
+        std.sync.Channel.release<app.Event>(move events)
+    }
+}
+
+test "check_folders skips unreadable folders and releases its context" {
+    provide { app.World } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("rune_explorer_folders_locked")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let open: str = std.path.join(root, "open")
+        let locked: str = std.path.join(root, "locked")
+        std.sys.Fs.make_dir_all(open)?
+        std.sys.Fs.make_dir_all(locked)?
+        chmod_path(locked, "000")?
+
+        let events = std.sync.Channel.unbounded<app.Event>()
+        let ctx = app.Ctx {
+            id: app.TaskId { n: 2 },
+            gauges: app.Gauges.new(),
+            out: events.sink(),
+            wake: app.Wake {},
+        }
+        check_folders([locked.clone(), open.clone()], move ctx)
+
+        let found: Vec<str> = []
+        let ended: bool = false
+        while events.try_recv() is .Ok(event) {
+            assert event.task.n == 2
+            match event.news {
+                .FolderThere { path } => found.push(path.clone()),
+                .Ended => ended = true,
+                _ => assert false,
+            }
+        }
+        assert found == [open]
+        assert ended
+        std.sync.Channel.release<app.Event>(move events)
+        chmod_path(locked, "755")?
+    }
+}
+
+priv fn chmod_path(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    let _: std.sys.Output = std.sys.Process.run_status(cmd)?
+}

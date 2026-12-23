@@ -1,0 +1,333 @@
+/// The path bar: breadcrumbs for a location, the rule that turns typed text into a place to go,
+/// and the folder checks behind Go to Folder and Tab completion.
+namespace app.path_bar
+
+/// A breadcrumb: its label and the path clicking it goes to.
+@derive(Eq, Show)
+pub struct Crumb {
+    pub label: str
+    pub path: str
+}
+
+/// What a resolved path is on disk.
+@derive(Eq, Show)
+pub enum Target {
+    /// A folder, or a symlink to one: go there.
+    Folder(str)
+    /// Anything else that exists: go to its folder and select it.
+    Item { folder: str, name: str }
+    /// Nothing there.
+    Missing(str)
+}
+
+/// Typed text as a path: trims whitespace and one pair of surrounding quotes, accepts
+/// `file://` URLs (percent-decoded), expands `~` and `~/…` with `home`, joins a relative path
+/// onto `location`, and folds `.` and `..` lexically (no symlink resolution, so the result is
+/// spelled the way the user typed it). Empty input is `location`.
+pub fn resolve(input: str, location: str, home: str) -> str {
+    let trimmed: str = input.trim()
+    let stripped: str = strip_quotes(trimmed)
+    if stripped.is_empty() { return location.clone() }
+    let path: str = if stripped == "~" {
+        home.clone()
+    } else if stripped.starts_with("~/") {
+        "${home}/${stripped[2u64..stripped.len()]}"
+    } else if stripped.starts_with("file://") {
+        file_url_path(stripped[7u64..stripped.len()])
+    } else if stripped.starts_with("/") {
+        stripped.clone()
+    } else {
+        join_raw(location, stripped)
+    }
+    fold(path)
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let n: u64 = s.len()
+    if n >= 2u64 {
+        let first: u8 = s.byte(0u64)
+        let last: u8 = s.byte(n - 1u64)
+        if (first == '\'' || first == '"') && first == last {
+            return s[1u64..n - 1u64].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn join_raw(dir: str, child: str) -> str {
+    if dir.ends_with("/") { "${dir}${child}" } else { "${dir}/${child}" }
+}
+
+priv fn file_url_path(rest: str) -> str {
+    // `file:///a` leaves `/a`; `file://localhost/a` and `file://host/a` drop the authority.
+    let path: str = if rest.starts_with("/") {
+        rest.clone()
+    } else {
+        let n: u64 = rest.len()
+        let slash: u64 = std.text.find(rest, "/") catch { std.NotFound { .. } => n }
+        if slash < n { rest[slash..n].clone() } else { "/" }
+    }
+    percent_decode(path)
+}
+
+/// `s` with `%XX` escapes decoded as UTF-8; malformed escapes stay as written.
+pub fn percent_decode(s: str) -> str {
+    let n: u64 = s.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '%' && i + 2u64 < n {
+            let hi: Option<u8> = hex_val(s.byte(i + 1u64))
+            let lo: Option<u8> = hex_val(s.byte(i + 2u64))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push(h * 16u8 + l)
+                i += 3u64
+                continue
+            }
+        }
+        out.push(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_val(byte: u8) -> Option<u8> {
+    if byte >= '0' && byte <= '9' {
+        .Some(byte - '0')
+    } else if byte >= 'a' && byte <= 'f' {
+        .Some(byte - 'a' + 10u8)
+    } else if byte >= 'A' && byte <= 'F' {
+        .Some(byte - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// Folds `.` and `..` without touching the filesystem; `..` at the root stays at the root.
+/// `path` is absolute (Locations, $HOME and reveal requests are).
+pub fn fold(path: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    let n: u64 = path.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1u64 }
+        let start: u64 = i
+        while i < n && path.byte(i) != '/' { i += 1u64 }
+        if i > start {
+            let part: str = path[start..i].clone()
+            if part == "." {
+                // skip
+            } else if part == ".." {
+                let _ = parts.pop() ?? ""
+            } else {
+                parts.push(move part)
+            }
+        }
+    }
+    if parts.len() == 0u64 { return "/" }
+    "/${std.text.join(parts, "/")}"
+}
+
+/// What a resolved path is on disk (one `metadata` call, only when the user submits).
+pub fn classify(path: str) -> Target needs { std.sys.Fs } {
+    let op: std.path.OsPath = std.path.OsPath.from_str(path)
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(op)?
+    } catch {
+        std.sys.IoError { .. } => return .Missing(path.clone()),
+    }
+    if st.kind is std.sys.FileKind.Dir {
+        return .Folder(path.clone())
+    }
+    let folder: str = std.path.parent(path) catch { std.NotFound { .. } => "/" }
+    let name: str = std.path.file_name(path) catch { std.NotFound { .. } => "" }
+    .Item { folder, name }
+}
+
+/// Completes the last component of `text` when exactly one folder in its parent starts with it,
+/// appending `/`. Reads the parent directory only when called (on Tab), never per frame.
+pub fn complete(text: str, location: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    let n: u64 = text.len()
+    let slash: u64 = std.text.rfind(text, "/") catch { std.NotFound { .. } => n }
+    let dir_part: str = if slash < n { text[0u64..slash + 1u64].clone() } else { "" }
+    let partial: str = if slash < n { text[slash + 1u64..n].clone() } else { text.clone() }
+    if partial.len() == 0u64 { return .None }
+    let parent: str = resolve(dir_part, location, home)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(parent)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let found: Option<str> = .None
+    for entry in entries {
+        if !entry.name.starts_with(partial) { continue }
+        let child: str = std.path.join(parent, entry.name)
+        let op: std.path.OsPath = std.path.OsPath.from_str(child)
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat_follow_os(op)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if !(st.kind is std.sys.FileKind.Dir) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(entry.name.clone())
+    }
+    if found is .Some(name) {
+        return .Some("${dir_part}${name}/")
+    }
+    .None
+}
+
+/// $HOME, or `/` without one.
+pub fn home() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/"
+}
+
+priv fn root_label() -> str {
+    if std.os.target() is .MacOs { "Macintosh HD" } else { "/" }
+}
+
+/// Each prefix of `path` with its label; the root is "Macintosh HD" on macOS and "/" elsewhere.
+pub fn breadcrumbs(path: str) -> Vec<Crumb> {
+    let out: Vec<Crumb> = Vec.new()
+    let n: u64 = path.len()
+    let prefix: str = ""
+    if n > 0u64 && path.byte(0u64) == '/' {
+        out.push(Crumb { label: root_label(), path: "/" })
+        prefix = "/"
+    }
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1u64 }
+        let start: u64 = i
+        while i < n && path.byte(i) != '/' { i += 1u64 }
+        if i > start {
+            let part: str = path[start..i].clone()
+            if part == "." {
+                // skip
+            } else if part == ".." {
+                // ignore
+            } else {
+                if prefix == "" {
+                    prefix = part.clone()
+                } else if prefix == "/" {
+                    prefix = "/${part}"
+                } else {
+                    prefix = "${prefix}/${part}"
+                }
+                out.push(Crumb { label: part, path: prefix.clone() })
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        out.push(Crumb { label: root_label(), path: "/" })
+    }
+    out
+}
+
+test "resolve handles quotes urls tilde relative and dot dots" {
+    let location: str = "/a/b"
+    let home: str = "/Users/x"
+    assert resolve("~", location, home) == "/Users/x"
+    assert resolve("~/Downloads", location, home) == "/Users/x/Downloads"
+    assert resolve("  '/tmp/a b'  ", location, home) == "/tmp/a b"
+    assert resolve("\"/tmp/a b\"", location, home) == "/tmp/a b"
+    assert resolve("file:///Users/x/My%20Docs", location, home) == "/Users/x/My Docs"
+    assert resolve("file://localhost/Users/x/My%20Docs", location, home) == "/Users/x/My Docs"
+    assert resolve("../sibling", location, home) == "/a/sibling"
+    assert resolve("./c/../d", location, home) == "/a/b/d"
+    assert resolve("/", location, home) == "/"
+    assert resolve("", location, home) == "/a/b"
+    assert resolve("   ", location, home) == "/a/b"
+    assert resolve("foo/", location, home) == "/a/b/foo"
+    assert resolve("/a/b/../../..", location, home) == "/"
+    assert resolve("~bob/x", location, home) == "/a/b/~bob/x"
+}
+
+test "percent_decode decodes utf8 and leaves malformed escapes" {
+    assert percent_decode("/tmp/a%20b") == "/tmp/a b"
+    assert percent_decode("caf%C3%A9") == "café"
+    assert percent_decode("bad%2") == "bad%2"
+    assert percent_decode("bad%zz") == "bad%zz"
+    assert percent_decode("%") == "%"
+    assert percent_decode("%FF") == "\u{FFFD}"
+}
+
+test "fold collapses dots and parent steps" {
+    assert fold("/a/b/../c") == "/a/c"
+    assert fold("/a/./b//c/") == "/a/b/c"
+    assert fold("/../../a") == "/a"
+    assert fold("/") == "/"
+    assert fold("/a/b/../../..") == "/"
+    assert fold("") == "/"
+}
+
+test "breadcrumbs label each prefix and the root" {
+    let crumbs: Vec<Crumb> = breadcrumbs("/Users/x/Docs")
+    assert crumbs.len() == 4u64
+    assert crumbs[0].label == root_label() && crumbs[0].path == "/"
+    assert crumbs[1].label == "Users" && crumbs[1].path == "/Users"
+    assert crumbs[2].label == "x" && crumbs[2].path == "/Users/x"
+    assert crumbs[3].label == "Docs" && crumbs[3].path == "/Users/x/Docs"
+    let root: Vec<Crumb> = breadcrumbs("/")
+    assert root.len() == 1u64 && root[0].label == root_label() && root[0].path == "/"
+    let empty: Vec<Crumb> = breadcrumbs("")
+    assert empty.len() == 1u64 && empty[0].path == "/"
+    let trailing: Vec<Crumb> = breadcrumbs("/a//b/")
+    assert trailing.len() == 3u64 && trailing[2].path == "/a/b"
+}
+
+test "home uses HOME and falls back to the root" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/Users/x")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert home() == "/Users/x"
+    }
+    let none: std.sys.EnvMap = std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move none) } {
+        assert home() == "/"
+    }
+}
+
+test "classify follows symlinks but keeps the given spelling" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("path-bar-classify")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = std.r#test.TempDir.path(td)
+        let dir: str = std.path.join(base, "dir")
+        std.sys.Fs.create_dir(dir)?
+        let file: str = std.path.join(base, "note.txt")
+        std.sys.Fs.write(file, std.bytes.of_str("x"))?
+        let link: str = std.path.join(base, "link")
+        std.sys.Fs.symlink(dir, link)?
+
+        assert classify(dir) == .Folder(dir.clone())
+        assert classify(link) == .Folder(link.clone())
+        assert classify(file) == .Item { folder: base.clone(), name: "note.txt" }
+        let missing: str = std.path.join(base, "nope")
+        assert classify(missing) == .Missing(missing.clone())
+    }
+}
+
+test "completion matches a unique folder in the parent" {
+    provide { app.World } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("path-bar-complete")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = std.r#test.TempDir.path(td)
+        let location: str = std.path.join(base, "elsewhere")
+        std.sys.Fs.create_dir(location)?
+        std.sys.Fs.create_dir(std.path.join(base, "Documents"))?
+        std.sys.Fs.create_dir(std.path.join(base, "Downloads"))?
+        std.sys.Fs.write(std.path.join(base, "Doc.txt"), std.bytes.of_str("x"))?
+        let home: str = base.clone()
+
+        let documents: str = std.path.join(base, "Documents")
+        assert complete(std.path.join(base, "Doc"), location, home) == .Some("${documents}/")
+        assert complete("Doc", base, home) == .Some("Documents/")
+        assert complete("Down", base, home) == .Some("Downloads/")
+        assert complete("~/Doc", location, home) == .Some("~/Documents/")
+        assert complete("Do", base, home) == .None
+        assert complete("Zzz", base, home) == .None
+        assert complete("${base}/", base, home) == .None
+    }
+}

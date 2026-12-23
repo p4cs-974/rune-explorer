@@ -1,0 +1,1175 @@
+/// The Preview Panel, operations strip, clash and delete prompts, and the modal overlays:
+/// command palette, batch rename, Settings and Quick Look.
+namespace app.view
+
+fn scrim_style(mut v: ui.View<app.ui_msg.UiMsg>, dark: bool) -> ui.StyleId {
+    let alpha: f32 = if dark { 0.5 } else { 0.3 }
+    v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, alpha))
+    })
+}
+
+fn panel_style(mut v: ui.View<app.ui_msg.UiMsg>, t: ui.Theme, pad: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 12.0
+        corners: .Rounded
+        pad: ui.Insets.all(pad)
+        shadow_blur: 18.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.25
+    })
+}
+
+@inline
+fn modal_scrim(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    key: str,
+    dark: bool,
+    body: |mut ui.View<app.ui_msg.UiMsg>| -> ()
+) {
+    let scrim = scrim_style(mut v, dark)
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }, |mut v| {
+        bind_plain(mut v, win_id, .Escape)
+        v.col("center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+        }, |mut v| {
+            body(mut v)
+        })
+    })
+}
+
+fn kit_button(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    key: str,
+    label: str,
+    move msg: app.ui_msg.UiMsg,
+    kind: ui.kit.ButtonKind,
+    fill: bool,
+    disabled: bool,
+    tokens: ui.tokens.Theme
+) {
+    ui.kit.button(
+        mut v, key, label,
+        ui.kit.ButtonStyle {
+            kind
+            size: .Sm
+            radius: 6.0
+            disabled
+            fill
+        },
+        tokens, move msg
+    )
+}
+
+fn choice_button(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: app.ui_msg.UiMsg,
+    t: ui.Theme
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { t.accent.with_alpha(0.18) } else { t.bg })
+        hover_bg: .Some(if active { t.accent.with_alpha(0.24) } else { t.surface })
+        pressed_bg: .Some(t.accent.with_alpha(0.28))
+        border_w: 1.0
+        border: .Some(if active { t.accent } else { t.border })
+        color: .Some(if active { t.accent } else { t.text })
+        radius: 6.0
+        corners: .Rounded
+        pad: ui.Insets.xy(10.0, 5.0)
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+// ---------------------------------------------------------------------------
+// Preview Panel and Quick Look
+
+pub fn preview_panel(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    wi: u64,
+    dark: bool,
+    t: ui.Theme
+) needs { app.World } {
+    let _ = win_id
+    let win = s.windows[wi]
+    let pane = win.tabs.focused()
+    let panel_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 12.0
+        corners: .Rounded
+        clip_children: true
+    })
+    v.col("preview", ui.Box {
+        w: .Fixed { pt: PREVIEW_W }
+        h: .Fill
+        min_h: 0.0
+        style: panel_st
+    }, |mut v| {
+        preview_body(mut v, win_id, win, pane.today, dark, t, "preview", 220u64)
+    })
+}
+
+fn preview_body(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    win: app.state.WindowState,
+    today: app.format.Today,
+    dark: bool,
+    t: ui.Theme,
+    prefix: str,
+    max_lines: u64
+) needs { app.World } {
+    let target: Option<str> = win.preview.path
+    let .Some(path) = target else {
+        let empty_st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            color: .Some(t.muted)
+        })
+        v.col(prefix, ui.Box {
+            w: .Fill
+            h: .Fill
+            min_h: 0.0
+            align: .Center
+            justify: .Center
+        }, |mut v| {
+            v.text("preview-empty", "No selection", empty_st)
+        })
+        return
+    }
+    let name: str = app.leaf(path)
+    v.col(prefix, ui.Box { w: .Fill, h: .Fill, min_h: 0.0, gap: 0.0 }, |mut v| {
+        match win.preview.loaded {
+            .Some(loaded) => {
+                preview_meta(mut v, prefix, name, loaded.meta, today, t)
+                preview_content(mut v, win_id, prefix, loaded, dark, t, max_lines)
+            }
+            .None => {
+                preview_meta_placeholder(mut v, prefix, name, t)
+                if win.preview.loading {
+                    let load_st = v.style(ui.Style {
+                        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                        color: .Some(t.muted)
+                    })
+                    v.row("${prefix}-loading", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        min_h: 0.0
+                        align: .Center
+                        justify: .Center
+                        gap: 8.0
+                    }, |mut v| {
+                        ui.kit.spinner(mut v, "spinner", 16.0, t.muted)
+                        v.text("loading-text", "Loading…", load_st)
+                    })
+                } else {
+                    let empty_st = v.style(ui.Style {
+                        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                        color: .Some(t.muted)
+                    })
+                    v.col("${prefix}-empty", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        min_h: 0.0
+                        align: .Center
+                        justify: .Center
+                    }, |mut v| {
+                        v.text("empty-text", "No preview", empty_st)
+                    })
+                }
+            }
+        }
+    })
+}
+
+fn preview_meta(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    prefix: str,
+    name: str,
+    meta: app.preview.load.Meta,
+    today: app.format.Today,
+    t: ui.Theme
+) needs { app.World } {
+    let meta_st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets.xy(14.0, 12.0)
+    })
+    let name_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        color: .Some(t.text)
+    })
+    v.col("${prefix}-meta", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 3.0
+        style: meta_st
+    }, |mut v| {
+        v.text_box("${prefix}-name", name, .Fill, .Hug, name_st)
+        meta_row(mut v, "kind", "Kind", meta.kind_text, t)
+        meta_row(mut v, "size", "Size", app.format.size(meta.size), t)
+        meta_row(mut v, "created", "Created", app.format.date(meta.created, today), t)
+        meta_row(mut v, "modified", "Modified", app.format.date(meta.modified, today), t)
+        if meta.dimensions is .Some(dims) {
+            meta_row(mut v, "dimensions", "Dimensions", "${dims.0} × ${dims.1}", t)
+        }
+    })
+}
+
+fn preview_meta_placeholder(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    prefix: str,
+    name: str,
+    t: ui.Theme
+) {
+    let meta_st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets.xy(14.0, 12.0)
+    })
+    let name_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        color: .Some(t.text)
+    })
+    v.col("${prefix}-meta", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 3.0
+        style: meta_st
+    }, |mut v| {
+        v.text_box("${prefix}-name", name, .Fill, .Hug, name_st)
+        meta_row(mut v, "kind", "Kind", "—", t)
+        meta_row(mut v, "size", "Size", "—", t)
+        meta_row(mut v, "created", "Created", "—", t)
+        meta_row(mut v, "modified", "Modified", "—", t)
+    })
+}
+
+fn meta_row(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    key: str,
+    label: str,
+    value: str,
+    t: ui.Theme
+) {
+    let label_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(t.muted)
+    })
+    let value_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(t.text)
+    })
+    v.row(key, ui.Box { w: .Fill, gap: 8.0, align: .Center }, |mut v| {
+        v.text_box("label", label, .Fixed { pt: 66.0 }, .Hug, label_st)
+        v.text_box("value", value, .Fill, .Hug, value_st)
+    })
+}
+
+fn preview_content(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    prefix: str,
+    loaded: app.preview.load.Loaded,
+    dark: bool,
+    t: ui.Theme,
+    max_lines: u64
+) {
+    let _ = dark
+    let meta = loaded.meta
+    match loaded.body {
+        .Empty => {
+            let st = v.style(ui.Style {
+                font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                color: .Some(t.muted)
+                pad: ui.Insets.xy(14.0, 12.0)
+            })
+            v.col("${prefix}-content", ui.Box {
+                w: .Fill
+                h: .Fill
+                min_h: 0.0
+                pad: ui.Insets.all(14.0)
+            }, |mut v| {
+                v.text("folder-summary", "Folder", st)
+                v.text("folder-note", "This item is a folder.", st)
+            })
+        }
+        .Text { text, truncated } => {
+            preview_lines(mut v, "${prefix}-text", text, false, truncated, max_lines, t)
+        }
+        .Markdown { text, truncated } => {
+            preview_lines(mut v, "${prefix}-markdown", text, true, truncated, max_lines, t)
+        }
+        .Picture(pixels) => {
+            let title_st = v.style(ui.Style {
+                font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+                color: .Some(t.text)
+            })
+            let note_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                color: .Some(t.muted)
+            })
+            v.col("${prefix}-picture", ui.Box {
+                w: .Fill
+                h: .Fill
+                min_h: 0.0
+                align: .Center
+                justify: .Center
+                gap: 6.0
+                pad: ui.Insets.all(14.0)
+            }, |mut v| {
+                v.text("picture-kind", meta.kind_text, title_st)
+                v.text("picture-size", "${pixels.width} × ${pixels.height}", note_st)
+                v.text("picture-note", "Image preview", note_st)
+            })
+        }
+        .Native => {
+            preview_open_placeholder(mut v, win_id, prefix, "This file opens in its default app.", t)
+        }
+        .Media { audio } => {
+            let label: str = if audio { "Audio" } else { "Video" }
+            preview_open_placeholder(mut v, win_id, prefix, "${label} plays in its default app.", t)
+        }
+        .Failed(msg) => {
+            let err_st = v.style(ui.Style {
+                font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                color: .Some(t.accent)
+                pad: ui.Insets.all(14.0)
+            })
+            v.col("${prefix}-error", ui.Box {
+                w: .Fill
+                h: .Fill
+                min_h: 0.0
+                pad: ui.Insets.all(14.0)
+            }, |mut v| {
+                v.text("error-text", msg, err_st)
+            })
+        }
+    }
+}
+
+fn preview_open_placeholder(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    prefix: str,
+    message: str,
+    t: ui.Theme
+) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    v.col("${prefix}-native", ui.Box {
+        w: .Fill
+        h: .Fill
+        min_h: 0.0
+        align: .Center
+        justify: .Center
+        gap: 10.0
+        pad: ui.Insets.all(14.0)
+    }, |mut v| {
+        v.text("native-text", message, st)
+        let open_st = v.style(ui.Style {
+            bg: .Some(t.bg)
+            hover_bg: .Some(t.surface)
+            border_w: 1.0
+            border: .Some(t.border)
+            color: .Some(t.text)
+            radius: 6.0
+            corners: .Rounded
+            pad: ui.Insets.xy(10.0, 5.0)
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        })
+        v.button_styled("open", "Open", open_st, win_msg(win_id, .Action(.Open)))
+    })
+}
+
+fn preview_lines(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    key: str,
+    text: str,
+    markdown: bool,
+    truncated: bool,
+    max_lines: u64,
+    t: ui.Theme
+) {
+    let lines: Vec<str> = text.lines()
+    let total: u64 = lines.len()
+    let shown: u64 = if total > max_lines { max_lines } else { total }
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(t.text)
+    })
+    let heading_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        color: .Some(t.text)
+    })
+    let note_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+        pad: ui.Insets.xy(14.0, 4.0)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Fill, min_h: 0.0, gap: 0.0 }, |mut v| {
+        v.scroll("${key}-scroll", ui.Box {
+            w: .Fill
+            h: .Fill
+            min_h: 0.0
+            pad: ui.Insets.xy(14.0, 8.0)
+        }, |mut v| {
+            if shown == 0u64 {
+                v.text("empty", "", body_st)
+            }
+            for i in 0..shown {
+                let line: str = lines[i].clone()
+                if markdown && line.starts_with("#") {
+                    v.label_styled(line, heading_st)
+                } else {
+                    v.label_styled(line, body_st)
+                }
+            }
+        })
+        if truncated {
+            v.text("truncated", "Showing the first 128 KB", note_st)
+        } else if total > shown {
+            v.text("more", "… and ${total - shown} more lines", note_st)
+        }
+    })
+}
+
+pub fn quick_look(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    wi: u64,
+    dark: bool,
+    t: ui.Theme
+) needs { app.World } {
+    let win = s.windows[wi]
+    let pane = win.tabs.focused()
+    let name: str = match win.preview.path {
+        .Some(path) => app.leaf(path),
+        .None => match pane.selected_item() {
+            .Some(path) => app.leaf(path),
+            .None => "No selection",
+        },
+    }
+    let scrim = scrim_style(mut v, dark)
+    v.stack("quick-look-scrim", ui.Box { w: .Fill, h: .Fill, style: scrim }, |mut v| {
+        bind_plain(mut v, win_id, .Escape)
+        bind_plain(mut v, win_id, .Up)
+        bind_plain(mut v, win_id, .Down)
+        bind_shortcuts(mut v, win_id, s, true)
+        let card_st = v.style(ui.Style {
+            bg: .Some(t.surface)
+            border_w: 1.0
+            border: .Some(t.border)
+            radius: 12.0
+            corners: .Rounded
+            pad: ui.Insets.all(12.0)
+            clip_children: true
+        })
+        v.col("quick-look", ui.Box {
+            w: .Fill
+            h: .Fill
+            min_h: 0.0
+            gap: 8.0
+            style: card_st
+        }, |mut v| {
+            let title_st = v.style(ui.Style {
+                font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+                color: .Some(t.text)
+            })
+            let hint_st = v.style(ui.Style {
+                font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                color: .Some(t.muted)
+            })
+            v.row("quick-head", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: 32.0 }
+                gap: 10.0
+                align: .Center
+            }, |mut v| {
+                v.text_box("quick-name", name, .Fill, .Hug, title_st)
+                v.text("quick-hint", "↑ ↓ to browse  ·  Esc to close", hint_st)
+                toolbar_button(mut v, win_id, "quick-close", "Close", .CloseOverlay, false, true, t)
+            })
+            preview_body(mut v, win_id, win, pane.today, dark, t, "quick", 600u64)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Operations strip, Name Clash and Delete confirmation
+
+pub fn ops_strip(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    dark: bool,
+    t: ui.Theme
+) {
+    let jobs = s.queue.jobs()
+    if jobs.len() == 0u64 { return }
+    let tokens = tokens_of(dark)
+    let wrap_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) })
+    v.col("operations", ui.Box { w: .Fill, gap: 4.0, style: wrap_st }, |mut v| {
+        for i in 0..jobs.len() {
+            let job = jobs[i]
+            let job_id: app.TaskId = job.id
+            let progress = job.progress
+            let ratio: f32 = if progress.bytes_total > 0u64 {
+                progress.bytes_done.to_f32() / progress.bytes_total.to_f32()
+            } else if progress.items_total > 0u64 {
+                progress.items_done.to_f32() / progress.items_total.to_f32()
+            } else {
+                0.0
+            }
+            let detail: str = if job.clash is .Some(_) {
+                "Waiting for your answer"
+            } else if progress.bytes_total > 0u64 {
+                "${app.format.size(min_u64(progress.bytes_done, progress.bytes_total))} of ${app.format.size(progress.bytes_total)}"
+            } else if progress.items_total > 1u64 {
+                "${min_u64(progress.items_done, progress.items_total)} of ${progress.items_total}"
+            } else if progress.bytes_done > 0u64 {
+                app.format.size(progress.bytes_done)
+            } else {
+                ""
+            }
+            let row_st = v.style(ui.Style {
+                bg: .Some(t.surface)
+                border_w: 1.0
+                border: .Some(t.border)
+                radius: 6.0
+                corners: .Rounded
+                pad: ui.Insets.xy(12.0, 0.0)
+            })
+            let title_st = v.style(ui.Style {
+                font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                color: .Some(t.text)
+            })
+            let detail_st = v.style(ui.Style {
+                font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                color: .Some(t.muted)
+            })
+            let stop_st = v.style(ui.Style {
+                bg: .Some(t.bg)
+                hover_bg: .Some(t.border)
+                pressed_bg: .Some(t.accent.with_alpha(0.2))
+                border_w: 1.0
+                border: .Some(t.border)
+                color: .Some(t.text)
+                radius: 5.0
+                corners: .Rounded
+                pad: ui.Insets.xy(9.0, 4.0)
+                font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+            })
+            v.row("operation-${job_id.n}", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: 34.0 }
+                gap: 12.0
+                align: .Center
+                style: row_st
+            }, |mut v| {
+                v.text_box("title", job.title, .Fill, .Hug, title_st)
+                ui.kit.progress_bar(mut v, "progress", ratio, 160.0, tokens)
+                v.text_box("detail", detail, .Fixed { pt: 150.0 }, .Hug, detail_st)
+                v.button_styled("stop", "Cancel", stop_st, win_msg(win_id, .CancelJob(job_id)))
+            })
+        }
+    })
+}
+
+fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+pub fn clash_prompt(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    job: app.TaskId,
+    clash: app.ops.Clash,
+    dark: bool,
+    t: ui.Theme
+) {
+    let tokens = tokens_of(dark)
+    let title: str = "“${app.leaf(clash.into)}” already has an item named “${clash.name}”"
+    let body: str = if clash.can_merge() {
+        "Keep both folders, replace the one there (it goes to the Trash), or merge their contents?"
+    } else {
+        "Keep both, or replace the one there? It goes to the Trash."
+    }
+    modal_scrim(mut v, win_id, "clash-scrim", dark, |mut v| {
+        let panel_st = panel_style(mut v, t, 20.0)
+        v.col("name-clash", ui.Box {
+            w: .Fixed { pt: 460.0 }
+            h: .Hug
+            gap: 14.0
+            style: panel_st
+        }, |mut v| {
+            let title_st = v.style(ui.Style {
+                font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+                color: .Some(t.text)
+            })
+            let body_st = v.style(ui.Style {
+                font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                color: .Some(t.muted)
+            })
+            v.text("clash-title", title, title_st)
+            v.text("clash-body", body, body_st)
+            v.row("clash-buttons", ui.Box { w: .Fill, gap: 8.0, align: .Center }, |mut v| {
+                kit_button(mut v, "clash-stop", "Stop", win_msg(win_id, .CancelJob(job)), .Ghost, false, false, tokens)
+                v.space()
+                kit_button(mut v, "clash-skip", "Skip", win_msg(win_id, .AnswerClash { job, choice: .Skip, apply_to_all: false }), .Secondary, false, false, tokens)
+                if clash.can_merge() {
+                    kit_button(mut v, "clash-merge", "Merge", win_msg(win_id, .AnswerClash { job, choice: .Merge, apply_to_all: false }), .Secondary, false, false, tokens)
+                }
+                kit_button(mut v, "clash-replace", "Replace", win_msg(win_id, .AnswerClash { job, choice: .Replace, apply_to_all: false }), .Secondary, false, false, tokens)
+                kit_button(mut v, "clash-keep-both", "Keep Both", win_msg(win_id, .AnswerClash { job, choice: .KeepBoth, apply_to_all: false }), .Primary, false, false, tokens)
+            })
+        })
+    })
+}
+
+pub fn confirm_delete_modal(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    items: Vec<str>,
+    dont_ask_again: bool,
+    dark: bool,
+    t: ui.Theme
+) {
+    let _ = s
+    let tokens = tokens_of(dark)
+    let title: str = if items.len() == 1u64 {
+        "Delete “${app.leaf(items[0])}” immediately?"
+    } else {
+        "Delete ${items.len()} items immediately?"
+    }
+    let check_state: ui.kit.CheckState = if dont_ask_again { .Checked } else { .Unchecked }
+    modal_scrim(mut v, win_id, "confirm-delete-scrim", dark, |mut v| {
+        let panel_st = panel_style(mut v, t, 20.0)
+        v.col("confirm-delete", ui.Box {
+            w: .Fixed { pt: 460.0 }
+            h: .Hug
+            gap: 14.0
+            style: panel_st
+        }, |mut v| {
+            let title_st = v.style(ui.Style {
+                font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+                color: .Some(t.text)
+            })
+            let body_st = v.style(ui.Style {
+                font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                color: .Some(t.muted)
+            })
+            v.text("delete-title", title, title_st)
+            v.text("delete-body", "This skips the Trash and can’t be undone.", body_st)
+            ui.kit.checkbox(
+                mut v, "dont-ask-again",
+                "Don’t ask again (Settings can change this)",
+                check_state,
+                win_msg(win_id, .ToggleConfirmDontAsk),
+                tokens
+            )
+            v.row("delete-buttons", ui.Box { w: .Fill, gap: 8.0, align: .Center }, |mut v| {
+                v.space()
+                kit_button(mut v, "delete-cancel", "Cancel", win_msg(win_id, .CancelDelete), .Secondary, false, false, tokens)
+                kit_button(mut v, "delete-confirm", "Delete", win_msg(win_id, .ConfirmDelete { dont_ask: false }), .Danger, false, false, tokens)
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Command palette
+
+pub fn palette_modal(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    wi: u64,
+    p: app.palette.Palette,
+    dark: bool,
+    t: ui.Theme
+) {
+    let matches: Vec<app.actions.Action> = app.palette.matches(p.query)
+    let count: u64 = matches.len()
+    let picked: u64 = if count == 0u64 {
+        0u64
+    } else if p.picked >= count {
+        count - 1u64
+    } else {
+        p.picked
+    }
+    let scrim = scrim_style(mut v, dark)
+    v.stack("palette-scrim", ui.Box { w: .Fill, h: .Fill, style: scrim }, |mut v| {
+        bind_plain(mut v, win_id, .Escape)
+        bind_plain(mut v, win_id, .Up)
+        bind_plain(mut v, win_id, .Down)
+        bind_plain(mut v, win_id, .Enter)
+        bind_shortcuts(mut v, win_id, s, true)
+        v.col("palette-center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+        let panel_st = panel_style(mut v, t, 0.0)
+        v.col("palette", ui.Box {
+            w: .Fixed { pt: 560.0 }
+            h: .Hug
+            gap: 0.0
+            style: panel_st
+        }, |mut v| {
+            let field_st = field_style(mut v, t)
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st }
+            let head_st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 9.0) })
+            v.row("palette-head", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: 48.0 }
+                gap: 8.0
+                align: .Center
+                style: head_st
+            }, |mut v| {
+                v.field("palette-field", "Search commands", p.query, spec, |move next| {
+                    win_msg(win_id, .PaletteInput(move next))
+                })
+            })
+            let div_st = v.style(ui.Style { bg: .Some(t.border) })
+            v.rect("palette-divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            let list_h: f32 = if count == 0u64 { 52.0 } else {
+                let raw: f32 = 30.0 * count.to_f32() + 12.0
+                if raw > 320.0 { 320.0 } else { raw }
+            }
+            let list_st = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+            v.scroll("palette-list", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: list_h }
+                style: list_st
+            }, |mut v| {
+                if count == 0u64 {
+                    let empty_st = v.style(ui.Style {
+                        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                        color: .Some(t.muted)
+                        pad: ui.Insets.all(10.0)
+                    })
+                    v.text("palette-empty", "No matching commands.", empty_st)
+                }
+                for i in 0..count {
+                    let action: app.actions.Action = matches[i]
+                    let is_picked: bool = i == picked
+                    let enabled: bool = app.state.State.action_enabled(s, wi, action)
+                    let title: str = app.actions.title(action)
+                    let chords: Vec<app.keys.Chord> = s.shortcuts.keys(action)
+                    let hint: str = if chords.len() > 0u64 {
+                        app.keys.Chord.label(chords[0])
+                    } else {
+                        ""
+                    }
+                    let bg: ui.Color = if is_picked { t.accent } else { ui.Color.clear() }
+                    let fg: ui.Color = if is_picked { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else if enabled { t.text } else { t.subtle }
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(bg)
+                        hover_bg: .Some(if is_picked { t.accent } else { t.bg })
+                        pressed_bg: .Some(t.accent.with_alpha(0.3))
+                        color: .Some(fg)
+                        radius: 6.0
+                        corners: .Rounded
+                        pad: ui.Insets.xy(10.0, 0.0)
+                        opacity: if enabled { 1.0 } else { 0.5 }
+                    })
+                    let title_st = v.style(ui.Style {
+                        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                        color: .Some(fg)
+                    })
+                    let hint_st = v.style(ui.Style {
+                        font: ui.Font.sized(11.5, ui.FACE_MONO)
+                        color: .Some(if is_picked { ui.Color.srgb(255u8, 255u8, 255u8, 0.8) } else { t.muted })
+                    })
+                    v.row_at("palette-row", i, ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: 30.0 }
+                        gap: 10.0
+                        align: .Center
+                        style: row_st
+                    }, |mut v| {
+                        v.on_click(win_msg(win_id, .PalettePick(i)))
+                        v.text_box("title", title, .Fill, .Hug, title_st)
+                        if hint.len() > 0u64 {
+                            v.text("hint", hint, hint_st)
+                        }
+                    })
+                }
+            })
+        })
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Batch rename
+
+fn batch_field_row(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    key: str,
+    label: str,
+    value: str,
+    which: app.batch.Field,
+    t: ui.Theme
+) {
+    let label_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(t.muted)
+    })
+    let style = field_style(mut v, t)
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style }
+    v.row("${key}-row", ui.Box { w: .Fill, gap: 10.0, align: .Center }, |mut v| {
+        v.text_box("label", label, .Fixed { pt: 90.0 }, .Hug, label_st)
+        v.field(key, label, value, spec, |move next| {
+            match which {
+                .Find => win_msg(win_id, .BatchFind(move next)),
+                .Replace => win_msg(win_id, .BatchReplace(move next)),
+                .Add => win_msg(win_id, .BatchAdd(move next)),
+                .Pattern => win_msg(win_id, .BatchPrefix(move next)),
+            }
+        })
+    })
+}
+
+pub fn batch_modal(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    b: app.batch.Batch,
+    dark: bool,
+    t: ui.Theme
+) {
+    let tokens = tokens_of(dark)
+    let clashes: u64 = b.clashes()
+    let valid: bool = b.is_valid()
+    let scrim = scrim_style(mut v, dark)
+    v.stack("batch-scrim", ui.Box { w: .Fill, h: .Fill, style: scrim }, |mut v| {
+        bind_plain(mut v, win_id, .Escape)
+        bind_plain(mut v, win_id, .Enter)
+        bind_shortcuts(mut v, win_id, s, true)
+        v.col("batch-center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+        let panel_st = panel_style(mut v, t, 18.0)
+        v.col("batch", ui.Box {
+            w: .Fixed { pt: 620.0 }
+            h: .Hug
+            gap: 10.0
+            style: panel_st
+        }, |mut v| {
+            let title_st = v.style(ui.Style {
+                font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+                color: .Some(t.text)
+            })
+            let hint_st = v.style(ui.Style {
+                font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                color: .Some(t.muted)
+            })
+            v.text("batch-title", "Rename ${b.items.len()} Items", title_st)
+            v.row("batch-modes", ui.Box { w: .Fill, gap: 6.0, align: .Center }, |mut v| {
+                choice_button(mut v, "mode-replace", "Replace", b.mode is .ReplaceText, win_msg(win_id, .BatchMode(.ReplaceText)), t)
+                choice_button(mut v, "mode-add", "Add", b.mode is .AddText, win_msg(win_id, .BatchMode(.AddText)), t)
+                choice_button(mut v, "mode-format", "Format", b.mode is .Format, win_msg(win_id, .BatchMode(.Format)), t)
+            })
+            batch_field_row(mut v, win_id, "batch-find", "Find", b.find, .Find, t)
+            batch_field_row(mut v, win_id, "batch-replace", "Replace with", b.replace, .Replace, t)
+            if b.mode is .AddText {
+                batch_field_row(mut v, win_id, "batch-add", "Add text", b.add, .Add, t)
+                v.row("add-position", ui.Box { w: .Fill, gap: 6.0, align: .Center }, |mut v| {
+                    let before_st = v.style(ui.Style {
+                        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                        color: .Some(t.muted)
+                    })
+                    v.text_box("position-label", "Position", .Fixed { pt: 90.0 }, .Hug, before_st)
+                    let after: bool = b.add_at is .After
+                    choice_button(mut v, "add-before", "Before", !after, win_msg(win_id, if after { .BatchToggleAfter } else { .Noop }), t)
+                    choice_button(mut v, "add-after", "After", after, win_msg(win_id, if after { .Noop } else { .BatchToggleAfter }), t)
+                })
+            }
+            batch_field_row(mut v, win_id, "batch-pattern", "Name pattern", b.pattern, .Pattern, t)
+            if b.mode is .Format {
+                let start_st = v.style(ui.Style {
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                    color: .Some(t.muted)
+                })
+                let fstyle = field_style(mut v, t)
+                let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: fstyle }
+                v.row("batch-start-row", ui.Box { w: .Fill, gap: 10.0, align: .Center }, |mut v| {
+                    v.text_box("label", "Start at", .Fixed { pt: 90.0 }, .Hug, start_st)
+                    v.field("batch-start", "Start at", "${b.start}", spec, |move next| {
+                        win_msg(win_id, .BatchStart(move next))
+                    })
+                })
+            }
+            v.row("batch-toggles", ui.Box { w: .Fill, gap: 8.0, align: .Center }, |mut v| {
+                let regex_state: ui.kit.CheckState = if b.regex { .Checked } else { .Unchecked }
+                let case_state: ui.kit.CheckState = if b.case_sensitive { .Checked } else { .Unchecked }
+                ui.kit.checkbox(mut v, "batch-regex", "Regular expression", regex_state, win_msg(win_id, .BatchToggleRegex), tokens)
+                ui.kit.checkbox(mut v, "batch-case", "Match case", case_state, win_msg(win_id, .BatchToggleCase), tokens)
+            })
+            v.text("batch-hint", "{name} is the name so far and {n} counts from the start. Extensions stay.", hint_st)
+            let list_st = v.style(ui.Style {
+                bg: .Some(t.bg)
+                border_w: 1.0
+                border: .Some(t.border)
+                radius: 6.0
+                corners: .Rounded
+                pad: ui.Insets.all(8.0)
+            })
+            let normal_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_MONO)
+                color: .Some(t.text)
+            })
+            let problem_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_MONO)
+                color: .Some(t.accent)
+            })
+            let more_st = v.style(ui.Style {
+                font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                color: .Some(t.muted)
+            })
+            let names_n: u64 = b.names.len()
+            let total: u64 = if b.items.len() < names_n { b.items.len() } else { names_n }
+            let shown: u64 = if total > app.batch.SHOWN { app.batch.SHOWN } else { total }
+            v.scroll("rename-preview", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: 180.0 }
+                style: list_st
+            }, |mut v| {
+                for i in 0..shown {
+                    let old_name: str = app.leaf(b.items[i].path)
+                    let new_name: str = b.names[i].clone()
+                    let line: str = "${old_name}  →  ${new_name}"
+                    let problem: Option<str> = if i < b.problems.len() {
+                        match b.problems[i] {
+                            .Some(why) => .Some(why.clone()),
+                            .None => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                    match problem {
+                        .Some(why) => v.label_styled("${line}  ·  ${why}", problem_st),
+                        .None => v.label_styled(line, normal_st),
+                    }
+                }
+                if b.items.len() > shown {
+                    v.label_styled("… and ${b.items.len() - shown} more", more_st)
+                }
+            })
+            let foot: str = if clashes == 0u64 {
+                "Return renames them all, Undo brings them all back, Esc cancels."
+            } else if clashes == 1u64 {
+                "1 name can’t be used yet. Nothing is renamed until it can."
+            } else {
+                "${clashes} names can’t be used yet. Nothing is renamed until they can."
+            }
+            v.row("batch-foot", ui.Box { w: .Fill, gap: 10.0, align: .Center }, |mut v| {
+                v.text_box("foot-text", foot, .Fill, .Hug, hint_st)
+                kit_button(mut v, "batch-cancel", "Cancel", win_msg(win_id, .CloseOverlay), .Secondary, false, false, tokens)
+                kit_button(mut v, "batch-apply", "Apply", win_msg(win_id, .BatchApply), .Primary, false, !valid, tokens)
+            })
+        })
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+
+@inline
+fn settings_group(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    key: str,
+    title: str,
+    t: ui.Theme,
+    body: |mut ui.View<app.ui_msg.UiMsg>| -> ()
+) {
+    let heading_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(t.muted)
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 12.0
+        corners: .Rounded
+        clip_children: true
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        v.text("heading", title, heading_st)
+        v.col("card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+            body(mut v)
+        })
+    })
+}
+
+pub fn settings_page(
+    mut v: ui.View<app.ui_msg.UiMsg>,
+    win_id: u64,
+    s: app.state.State,
+    wi: u64,
+    dark: bool,
+    t: ui.Theme
+) {
+    let _ = wi
+    let tokens = tokens_of(dark)
+    let page_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.bg)
+    })
+    v.col("settings", ui.Box { w: .Fill, h: .Fill, style: page_st }, |mut v| {
+        bind_plain(mut v, win_id, .Escape)
+        bind_shortcuts(mut v, win_id, s, true)
+        let head_st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+        v.row("settings-head", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: TITLEBAR_H }
+            gap: 8.0
+            align: .Center
+            style: head_st
+        }, |mut v| {
+            v.spacer("side-l", .Fixed { pt: 80.0 }, .Hug)
+            let title_st = v.style(ui.Style {
+                font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+                color: .Some(t.text)
+            })
+            v.row("settings-title", ui.Box { w: .Fill, align: .Center, h: .Hug }, |mut v| {
+                v.text("settings-title-text", "Settings", title_st)
+            })
+            v.row("settings-done-wrap", ui.Box { w: .Fixed { pt: 80.0 }, align: .End, h: .Hug }, |mut v| {
+                toolbar_button(mut v, win_id, "settings-done", "Done", .CloseOverlay, false, true, t)
+            })
+        })
+        v.col("settings-body", ui.Box { w: .Fill, h: .Fill, min_h: 0.0, align: .Center }, |mut v| {
+            v.scroll("settings-list", ui.Box {
+                w: .Fill
+                h: .Fill
+                min_h: 0.0
+                align: .Center
+                pad: ui.Insets.xy(20.0, 8.0)
+            }, |mut v| {
+                v.col("settings-page", ui.Box {
+                    w: .Fill
+                    max_w: 560.0
+                    h: .Hug
+                    gap: 18.0
+                    pad: ui.Insets.xy(0.0, 0.0)
+                }, |mut v| {
+                    settings_group(mut v, "group-general", "General", t, |mut v| {
+                        let ours: Option<bool> = s.viewer.is_ours()
+                        let is_ours: bool = match ours {
+                            .Some(v) => v,
+                            .None => false,
+                        }
+                        let is_finder: bool = ours is .Some(false)
+                        let row_st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 10.0) })
+                        v.row("viewer-row", ui.Box {
+                            w: .Fill
+                            min_h: 44.0
+                            gap: 16.0
+                            align: .Center
+                            style: row_st
+                        }, |mut v| {
+                            let title_st = v.style(ui.Style {
+                                font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+                                color: .Some(t.text)
+                            })
+                            let help_st = v.style(ui.Style {
+                                font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                                color: .Some(t.muted)
+                            })
+                            let help: str = match s.viewer.problem {
+                                .Some(why) => "This couldn’t be read or changed. ${why}",
+                                .None => "Opens for “Show in Finder” in other apps, once they restart.",
+                            }
+                            v.col("viewer-text", ui.Box { w: .Fill, gap: 2.0 }, |mut v| {
+                                v.text("viewer-title", "Default File Viewer", title_st)
+                                v.text("viewer-help", help, help_st)
+                            })
+                            choice_button(mut v, "viewer-finder", "Finder", is_finder, win_msg(win_id, if is_finder { .Noop } else { .SettingsToggleViewer }), t)
+                            choice_button(mut v, "viewer-rune", "Rune Explorer", is_ours, win_msg(win_id, if is_ours { .Noop } else { .SettingsToggleViewer }), t)
+                        })
+                    })
+                    settings_group(mut v, "group-files", "Files", t, |mut v| {
+                        ui.kit.switch(mut v, "setting-hidden", "Show hidden files", s.prefs.show_hidden, win_msg(win_id, .SettingsToggleHidden), tokens)
+                        ui.kit.divider_h(mut v, "div-files-1", tokens)
+                        ui.kit.switch(mut v, "setting-preview", "Show Preview Panel", s.prefs.preview, win_msg(win_id, .SettingsTogglePreview), tokens)
+                        ui.kit.divider_h(mut v, "div-files-2", tokens)
+                        ui.kit.switch(mut v, "setting-confirm", "Ask before deleting immediately", s.prefs.confirm_delete, win_msg(win_id, .SettingsToggleConfirmDelete), tokens)
+                    })
+                    settings_group(mut v, "group-search", "Search", t, |mut v| {
+                        ui.kit.switch(mut v, "setting-blood", "Use the Blood Tools", s.prefs.blood, win_msg(win_id, .SettingsToggleBlood), tokens)
+                        if s.prefs.blood {
+                            ui.kit.divider_h(mut v, "div-blood", tokens)
+                            let installed: bool = s.blood.version is .Some(_)
+                            let title: str = if s.blood.busy {
+                                if installed { "Updating the Blood Tools…" } else { "Installing the Blood Tools…" }
+                            } else {
+                                match s.blood.version {
+                                    .Some(version) => version,
+                                    .None => "Not installed",
+                                }
+                            }
+                            let status: str = match s.blood.problem {
+                                .Some(why) => if installed {
+                                    "They couldn’t be updated. ${why}"
+                                } else {
+                                    "They couldn’t be installed, so search stays built in. ${why}"
+                                },
+                                .None => match s.blood.newer {
+                                    .Some(true) => "An update is available.",
+                                    .Some(false) => "Up to date.",
+                                    .None => "",
+                                },
+                            }
+                            let row_st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 10.0) })
+                            v.row("blood-row", ui.Box {
+                                w: .Fill
+                                min_h: 44.0
+                                gap: 16.0
+                                align: .Center
+                                style: row_st
+                            }, |mut v| {
+                                let title_st = v.style(ui.Style {
+                                    font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+                                    color: .Some(t.text)
+                                })
+                                let status_st = v.style(ui.Style {
+                                    font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                                    color: .Some(t.muted)
+                                })
+                                v.col("blood-text", ui.Box { w: .Fill, gap: 2.0 }, |mut v| {
+                                    v.text("blood-title", title, title_st)
+                                    if status.len() > 0u64 {
+                                        v.text("blood-status", status, status_st)
+                                    }
+                                })
+                                if !s.blood.busy {
+                                    let label: str = if installed { "Update" } else { "Install" }
+                                    kit_button(mut v, "setting-blood-update", label, win_msg(win_id, .SettingsBloodUpdate), .Secondary, false, false, tokens)
+                                }
+                            })
+                        }
+                    })
+                })
+            })
+        })
+    })
+}

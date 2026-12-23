@@ -51,19 +51,22 @@ restore_search_list() {
 }
 trap restore_search_list EXIT
 
-SHA1="$(scripts/signing-identity.sh --print-sha1 2>/dev/null || true)"
-if [ -z "$SHA1" ]; then
-  echo "bundle.sh: no signing identity; run scripts/signing-identity.sh first" >&2
-  exit 1
-fi
-if [ ! -f "$PASSWORD_FILE" ]; then
-  echo "bundle.sh: missing $PASSWORD_FILE; run scripts/signing-identity.sh first" >&2
-  exit 1
+ADHOC=0
+if [ "${RUNE_ADHOC_SIGN:-0}" = 1 ] || [ ! -f "$PASSWORD_FILE" ]; then
+  ADHOC=1
 fi
 
-VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+SHA1=""
+if [ "$ADHOC" = 0 ]; then
+  SHA1="$(scripts/signing-identity.sh --print-sha1 2>/dev/null || true)"
+  if [ -z "$SHA1" ]; then
+    ADHOC=1
+  fi
+fi
+
+VERSION="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)"/\1/p' app/package.blood | head -n 1)"
 if [ -z "$VERSION" ]; then
-  echo "bundle.sh: could not read the package version from Cargo.toml" >&2
+  echo "bundle.sh: could not read the package version from app/package.blood" >&2
   exit 1
 fi
 
@@ -73,7 +76,12 @@ if [ -z "$swiftc_path" ]; then
   exit 1
 fi
 
-cargo build --release
+export PATH="$HOME/.blood/bin:$PATH"
+mkdir -p "$(dirname "$BIN")"
+blood build app -o "$BIN"
+if [ "${RUNE_RELEASE_STRIP:-0}" = 1 ]; then
+  strip -x "$BIN" || true
+fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -101,59 +109,64 @@ chmod 755 "$APPEX/Contents/MacOS/FinderExtension"
 sed "s/@VERSION@/$VERSION/g" packaging/finder-extension/Info.plist > "$APPEX/Contents/Info.plist"
 plutil -lint "$APPEX/Contents/Info.plist" >/dev/null
 
-PW="$(tr -d '\r\n' < "$PASSWORD_FILE")"
-security unlock-keychain -p "$PW" "$KEYCHAIN"
-
-REQUIREMENT="=designated => identifier \"$BUNDLE_ID\" and certificate leaf = H\"$SHA1\""
 APPEX_BUNDLE_ID="$BUNDLE_ID.FinderExtension"
-APPEX_REQUIREMENT="=designated => identifier \"$APPEX_BUNDLE_ID\" and certificate leaf = H\"$SHA1\""
+if [ "$ADHOC" = 1 ]; then
+  codesign --force --sign - --identifier "$APPEX_BUNDLE_ID" \
+    --entitlements packaging/finder-extension/FinderExtension.entitlements "$APPEX"
+  codesign --force --sign - --identifier "$BUNDLE_ID" "$APP"
+  codesign --verify --strict --deep "$APP"
+else
+  PW="$(tr -d '\r\n' < "$PASSWORD_FILE")"
+  security unlock-keychain -p "$PW" "$KEYCHAIN"
 
-# Signs by the certificate's SHA-1, so no other certificate with the same name can be picked.
-sign_bundle() {
-  local path="$1" identifier="$2" requirement="$3" entitlements="${4:-}"
-  local args=(--force --sign "$SHA1" --keychain "$KEYCHAIN"
-              --identifier "$identifier" --requirements "$requirement" --timestamp=none)
-  if [ -n "$entitlements" ]; then
-    args+=(--entitlements "$entitlements")
-  fi
+  REQUIREMENT="=designated => identifier \"$BUNDLE_ID\" and certificate leaf = H\"$SHA1\""
+  APPEX_REQUIREMENT="=designated => identifier \"$APPEX_BUNDLE_ID\" and certificate leaf = H\"$SHA1\""
 
-  local err
-  err="$(codesign "${args[@]}" "$path" 2>&1)" && return 0
-
-  # Some hosts cannot find the identity with --keychain alone: add the dedicated keychain to
-  # the user search list just for this codesign call, then restore the previous list.
-  local line
-  SAVED_SEARCH=()
-  while IFS= read -r line; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line#\"}"
-    line="${line%\"}"
-    if [ -n "$line" ]; then
-      SAVED_SEARCH+=("$line")
+  # Signs by the certificate's SHA-1, so no other certificate with the same name can be picked.
+  sign_bundle() {
+    local path="$1" identifier="$2" requirement="$3" entitlements="${4:-}"
+    local args=(--force --sign "$SHA1" --keychain "$KEYCHAIN"
+                --identifier "$identifier" --requirements "$requirement" --timestamp=none)
+    if [ -n "$entitlements" ]; then
+      args+=(--entitlements "$entitlements")
     fi
-  done < <(security list-keychains -d user)
-  SEARCH_CHANGED=1
-  if [ "${#SAVED_SEARCH[@]}" -gt 0 ]; then
-    security list-keychains -d user -s "${SAVED_SEARCH[@]}" "$KEYCHAIN" >/dev/null
-  else
-    security list-keychains -d user -s "$KEYCHAIN" >/dev/null
-  fi
-  if ! codesign "${args[@]}" "$path"; then
-    printf '%s\n' "$err" >&2
-    return 1
-  fi
-  restore_search_list
-  return 0
-}
 
-# The nested extension is signed first, then the app (no --deep for signing).
-sign_bundle "$APPEX" "$APPEX_BUNDLE_ID" "$APPEX_REQUIREMENT" \
-  packaging/finder-extension/FinderExtension.entitlements
-sign_bundle "$APP" "$BUNDLE_ID" "$REQUIREMENT"
+    local err
+    err="$(codesign "${args[@]}" "$path" 2>&1)" && return 0
 
-codesign --verify --strict --deep "$APP"
-codesign -d --entitlements - "$APPEX" 2>&1
-codesign -d -r- "$APP" 2>&1
+    local line
+    SAVED_SEARCH=()
+    while IFS= read -r line; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line#\"}"
+      line="${line%\"}"
+      if [ -n "$line" ]; then
+        SAVED_SEARCH+=("$line")
+      fi
+    done < <(security list-keychains -d user)
+    SEARCH_CHANGED=1
+    if [ "${#SAVED_SEARCH[@]}" -gt 0 ]; then
+      security list-keychains -d user -s "${SAVED_SEARCH[@]}" "$KEYCHAIN" >/dev/null
+    else
+      security list-keychains -d user -s "$KEYCHAIN" >/dev/null
+    fi
+    if ! codesign "${args[@]}" "$path"; then
+      printf '%s\n' "$err" >&2
+      return 1
+    fi
+    restore_search_list
+    return 0
+  }
+
+  # The nested extension is signed first, then the app (no --deep for signing).
+  sign_bundle "$APPEX" "$APPEX_BUNDLE_ID" "$APPEX_REQUIREMENT" \
+    packaging/finder-extension/FinderExtension.entitlements
+  sign_bundle "$APP" "$BUNDLE_ID" "$REQUIREMENT"
+
+  codesign --verify --strict --deep "$APP"
+  codesign -d --entitlements - "$APPEX" 2>&1
+  codesign -d -r- "$APP" 2>&1
+fi
 
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 

@@ -1,0 +1,882 @@
+/// The built-in backend: a parallel walk of the folder, matching names or reading regular
+/// files for their contents, streaming results as they land.
+namespace app.search.built_in
+
+@derive(Copy)
+priv struct Counts {
+    priv unreadable: u64 = 0
+    priv not_downloaded: u64 = 0
+}
+
+priv struct DirJob {
+    priv path: str
+    priv rel: str
+}
+
+priv struct DirPool {
+    priv sink: std.sync.Sink<DirJob>
+}
+
+priv struct ResultPool {
+    priv sink: std.sync.Sink<app.reader.Entry>
+}
+
+/// Streams `query`'s results and returns what was left out. After a cancel it returns soon, and
+/// what it returns isn't used.
+pub fn run(query: app.search.Query, move ctx: app.Ctx) -> app.search.Summary needs { app.World } {
+    let compiled: Option<regex.Matcher> = compile_matcher(query.text)
+    let matcher: regex.Matcher = match compiled {
+        .Some(m) => m,
+        .None => {
+            app.Ctx.release(move ctx)
+            return app.search.Summary {}
+        },
+    }
+    let dirs: std.sync.Channel<DirJob> = std.sync.Channel.unbounded<DirJob>()
+    let results: std.sync.Channel<app.reader.Entry> = std.sync.Channel.unbounded<app.reader.Entry>()
+    let pending: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1u64)
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let outcome: (bool, Counts) = dirs.with_receiver(|dir_rx: std.sync.Receiver<DirJob>| -> (bool, Counts) {
+        let dir_pool: DirPool = DirPool { sink: dirs.sink() }
+        let _ = dir_pool.sink.send(DirJob { path: query.root.clone(), rel: "" })
+        let got: (bool, Counts) = results.with_receiver(|res_rx: std.sync.Receiver<app.reader.Entry>| -> (bool, Counts) {
+            let result_pool: ResultPool = ResultPool { sink: results.sink() }
+            let pair: (bool, Counts) = scope {
+                let consumer = fork {
+                    let r: std.sync.Receiver<app.reader.Entry> = res_rx.share()
+                    defer std.sync.Receiver.release<app.reader.Entry>(move r)
+                    let c: app.Ctx = ctx.share()
+                    let was_capped: bool = app.search.stream(r, move c)
+                    if was_capped {
+                        stop.with(|a: Atomic<bool>| a.store(true, std.sync.Ordering.Relaxed))
+                    }
+                    was_capped
+                }
+                let workers: u64 = worker_count()
+                let counts_list: Vec<Counts> = std.tasks.run_workers<Counts>(workers, |wi: u64| -> Counts {
+                    let _ = wi
+                    worker_loop(query, matcher, dir_rx, dir_pool, result_pool, pending, stop, ctx)
+                })
+                let DirPool { sink: ds } = move dir_pool
+                std.sync.Sink.release<DirJob>(move ds)
+                let ResultPool { sink: rs } = move result_pool
+                std.sync.Sink.release<app.reader.Entry>(move rs)
+                let capped_local: bool = std.tasks.Task.join_ok(move consumer)
+                let total: Counts = Counts {}
+                for c in counts_list {
+                    total.unreadable += c.unreadable
+                    total.not_downloaded += c.not_downloaded
+                }
+                (capped_local, total)
+            }
+            pair
+        })
+        got
+    })
+    std.sync.Channel.release<DirJob>(move dirs)
+    std.sync.Channel.release<app.reader.Entry>(move results)
+    std.sync.Shared.release_atomic<u64>(move pending)
+    std.sync.Shared.release_atomic<bool>(move stop)
+    app.Ctx.release(move ctx)
+    let (capped, counts) = outcome
+    app.search.Summary {
+        unreadable: counts.unreadable
+        not_downloaded: counts.not_downloaded
+        capped
+        stopped_early: false
+        blood_failed: .None
+    }
+}
+
+priv fn compile_matcher(text: str) -> Option<regex.Matcher> {
+    let pat: str = "(?i)${app.search.pattern(text)}"
+    try {
+        .Some(regex.Matcher.compile(pat, regex.CompileOptions {})?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+}
+
+priv fn worker_count() -> u64 needs { app.World } {
+    let n: u64 = std.os.cpu_count()
+    if n < 1u64 { 1u64 } else if n > 8u64 { 8u64 } else { n }
+}
+
+priv fn stopped(ctx: app.Ctx, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    if ctx.cancelled() { return true }
+    stop.with(|a: Atomic<bool>| a.load(std.sync.Ordering.Relaxed))
+}
+
+priv fn worker_loop(
+    query: app.search.Query,
+    matcher: regex.Matcher,
+    dir_rx: std.sync.Receiver<DirJob>,
+    dir_pool: DirPool,
+    result_pool: ResultPool,
+    pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    ctx: app.Ctx,
+) -> Counts needs { std.sys.Fs, std.os.Libc, app.search.SearchMacSys } {
+    let counts: Counts = Counts {}
+    let _ = try { app.search.download_nothing(app.search.THREAD)?; true } catch { app.Fault { .. } => false }
+    let r: std.sync.Receiver<DirJob> = dir_rx.share()
+    defer std.sync.Receiver.release<DirJob>(move r)
+    let go: bool = true
+    while go {
+        if stopped(ctx, stop) { break }
+        let next: Result<DirJob, std.sync.RecvTimeoutError> = r.recv_timeout(5_000_000u64)
+        match next {
+            .Ok(job) => {
+                scan_dir(query, matcher, job.path, job.rel, mut counts, dir_pool, result_pool, pending, stop, ctx)
+                let prev: u64 = pending.with(|a: Atomic<u64>| a.fetch_sub(1u64, std.sync.Ordering.SeqCst))
+                if prev == 1u64 {
+                    std.sync.Sink.close<DirJob>(dir_pool.sink)
+                }
+            },
+            .Err(err) => match err {
+                std.sync.RecvTimeoutError.Timeout => {
+                    let left: u64 = pending.with(|a: Atomic<u64>| a.load(std.sync.Ordering.SeqCst))
+                    if left == 0u64 { break }
+                },
+                std.sync.RecvTimeoutError.Closed => break,
+            },
+        }
+    }
+    counts
+}
+
+priv fn scan_dir(
+    query: app.search.Query,
+    matcher: regex.Matcher,
+    dir_path: str,
+    rel_dir: str,
+    mut counts: Counts,
+    dir_pool: DirPool,
+    result_pool: ResultPool,
+    pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    ctx: app.Ctx,
+) needs { std.sys.Fs, std.os.Libc, app.search.SearchMacSys } {
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoKind> = try {
+        .Ok(std.sys.Fs.list(dir_path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    let list: Vec<std.sys.DirEntry> = match listed {
+        .Ok(list) => list,
+        .Err(kind) => {
+            if !(kind is std.sys.IoKind.NotFound) { counts.unreadable += 1u64 }
+            return
+        },
+    }
+    for entry in list {
+        if stopped(ctx, stop) { return }
+        let name: str = entry.name.clone()
+        if !query.hidden && name.starts_with(".") { continue }
+        let path: str = app.join(dir_path, name)
+        let rel: str = if rel_dir.len == 0u64 { name.clone() } else { "${rel_dir}/${name}" }
+        if query.root == "/" && is_skipped_at_root(rel) { continue }
+        if entry.kind is std.sys.FileKind.Dir {
+            let meta: Result<(std.sys.Stat, u32), std.sys.IoKind> = metadata_of(path)
+            let md: Option<(std.sys.Stat, u32)> = match meta {
+                .Ok(pair) => .Some(pair),
+                .Err(_) => .None,
+            }
+            if md is .Some(pair) {
+                let (stat, flags) = pair
+                if !query.hidden && app.search.is_flagged_hidden(flags) { continue }
+                if (flags & app.search.SF_DATALESS) != 0u32 {
+                    counts.not_downloaded += 1u64
+                    if query.what is .Names && regex.is_match(matcher, name) {
+                        let e: app.reader.Entry = make_entry(rel, name, path, stat, flags, .None)
+                        let _ = result_pool.sink.send(e)
+                    }
+                    continue
+                }
+                if query.what is .Names && regex.is_match(matcher, name) {
+                    let e: app.reader.Entry = make_entry(rel, name, path, stat, flags, .None)
+                    let _ = result_pool.sink.send(e)
+                }
+            } else if query.what is .Names && regex.is_match(matcher, name) {
+                match meta {
+                    .Ok(_) => (),
+                    .Err(kind) => if !(kind is std.sys.IoKind.NotFound) { counts.unreadable += 1u64 },
+                }
+            }
+            if stopped(ctx, stop) { return }
+            let _ = pending.with(|a: Atomic<u64>| a.fetch_add(1u64, std.sync.Ordering.SeqCst))
+            let _ = dir_pool.sink.send(DirJob { path, rel })
+        } else if query.what is .Names {
+            if regex.is_match(matcher, name) {
+                match metadata_of(path) {
+                    .Ok((stat, flags)) => {
+                        if !query.hidden && app.search.is_flagged_hidden(flags) { continue }
+                        let e: app.reader.Entry = make_entry(rel, name, path, stat, flags, .None)
+                        let _ = result_pool.sink.send(e)
+                    },
+                    .Err(kind) => if !(kind is std.sys.IoKind.NotFound) { counts.unreadable += 1u64 },
+                }
+            }
+        } else if entry.kind is std.sys.FileKind.File {
+            let pre: Option<(std.sys.Stat, u32)> = if std.os.target() is .MacOs {
+                match metadata_of(path) {
+                    .Ok((stat, flags)) => {
+                        if !query.hidden && app.search.is_flagged_hidden(flags) { continue }
+                        if (flags & app.search.SF_DATALESS) != 0u32 {
+                            counts.not_downloaded += 1u64
+                            continue
+                        }
+                        .Some((stat, flags))
+                    },
+                    .Err(kind) => {
+                        if !(kind is std.sys.IoKind.NotFound) { counts.unreadable += 1u64 }
+                        continue
+                    },
+                }
+            } else {
+                .None
+            }
+            if stopped(ctx, stop) { return }
+            let read: Result<Vec<u8>, std.sys.IoKind> = try {
+                .Ok(std.sys.Fs.read(path)?)
+            } catch {
+                std.sys.IoError { kind, .. } => .Err(kind),
+            }
+            let data: Vec<u8> = match read {
+                .Ok(data) => data,
+                .Err(kind) => {
+                    if !(kind is std.sys.IoKind.NotFound) { counts.unreadable += 1u64 }
+                    continue
+                },
+            }
+            if stopped(ctx, stop) { return }
+            let found: Option<app.reader.Found> = search_data(data.view_of(), matcher)
+            if found is .None { continue }
+            let meta_now: Result<(std.sys.Stat, u32), std.sys.IoKind> = match pre {
+                .Some(pair) => .Ok(pair),
+                .None => metadata_of(path),
+            }
+            match meta_now {
+                .Ok((stat, flags)) => {
+                    let e: app.reader.Entry = make_entry(rel, name, path, stat, flags, found)
+                    let _ = result_pool.sink.send(e)
+                },
+                .Err(kind) => if !(kind is std.sys.IoKind.NotFound) { counts.unreadable += 1u64 },
+            }
+        }
+    }
+}
+
+priv fn is_skipped_at_root(rel: str) -> bool {
+    for skipped in app.search.SKIPPED_AT_ROOT {
+        if rel == skipped { return true }
+    }
+    false
+}
+
+priv fn metadata_of(path: str) -> Result<(std.sys.Stat, u32), std.sys.IoKind> needs { std.sys.Fs, std.os.Libc } {
+    match std.os.target() {
+        .MacOs => {
+            let got: Result<std.sys.CStat, std.sys.IoKind> = try {
+                .Ok(std.os.lstat(path)?)
+            } catch {
+                std.os.Errno { code } => .Err(std.sys.io_of(code, "").kind),
+            }
+            match got {
+                .Ok(cstat) => .Ok((std.sys.stat_meta(cstat), std.sys.stat_flags(cstat))),
+                .Err(kind) => .Err(kind),
+            }
+        },
+        _ => {
+            let got: Result<std.sys.Stat, std.sys.IoKind> = try {
+                .Ok(std.sys.Fs.lstat(path)?)
+            } catch {
+                std.sys.IoError { kind, .. } => .Err(kind),
+            }
+            match got {
+                .Ok(stat) => .Ok((stat, 0u32)),
+                .Err(kind) => .Err(kind),
+            }
+        },
+    }
+}
+
+priv fn reader_kind(md: std.sys.Stat, path: str) -> app.reader.Kind needs { std.sys.Fs, std.os.Libc } {
+    match md.kind {
+        std.sys.FileKind.Dir => app.reader.Kind.Dir,
+        std.sys.FileKind.File => app.reader.Kind.File,
+        std.sys.FileKind.Symlink => if link_points_to_dir(path) {
+            app.reader.Kind.SymlinkDir
+        } else {
+            app.reader.Kind.Symlink
+        },
+        std.sys.FileKind.Other => app.reader.Kind.Other,
+    }
+}
+
+priv fn link_points_to_dir(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let got: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match got {
+        .Some(stat) => stat.kind is std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+priv fn epoch_seconds(ns: i64) -> i64 {
+    let q: i64 = ns / 1_000_000_000i64
+    let r: i64 = ns % 1_000_000_000i64
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+priv fn make_entry(
+    rel: str,
+    name: str,
+    path: str,
+    md: std.sys.Stat,
+    flags: u32,
+    move found: Option<app.reader.Found>,
+) -> app.reader.Entry needs { std.sys.Fs, std.os.Libc } {
+    let kind: app.reader.Kind = reader_kind(md, path)
+    let size: u64 = if kind is app.reader.Kind.Dir { 0u64 } else { md.len }
+    app.reader.Entry {
+        name: rel.clone()
+        kind
+        ty: app.file_types.classify(name, kind)
+        size
+        modified: epoch_seconds(md.modified.ns)
+        hidden: name.starts_with(".") || app.search.is_flagged_hidden(flags)
+        found
+    }
+}
+
+priv fn search_data(data: [u8], matcher: regex.Matcher) -> Option<app.reader.Found> {
+    if data.len >= 2u64 && data[0] == 255u8 && data[1] == 254u8 {
+        return search_utf16(data, true, matcher)
+    }
+    if data.len >= 2u64 && data[0] == 254u8 && data[1] == 255u8 {
+        return search_utf16(data, false, matcher)
+    }
+    if data.len >= 3u64 && data[0] == 239u8 && data[1] == 187u8 && data[2] == 191u8 {
+        let body: [u8] = data[3u64..]
+        return search_plain(body, matcher)
+    }
+    search_plain(data, matcher)
+}
+
+priv fn search_utf16(data: [u8], little: bool, matcher: regex.Matcher) -> Option<app.reader.Found> {
+    let payload: [u8] = data[2u64..]
+    let n: u64 = payload.len / 2u64
+    let units: Vec<u16> = Vec.with_capacity(n + 1u64)
+    let i: u64 = 0
+    while i < n {
+        let b0: u8 = payload[i * 2u64]
+        let b1: u8 = payload[i * 2u64 + 1u64]
+        let unit: u16 = if little {
+            (b1.to_u16() << 8u16) | b0.to_u16()
+        } else {
+            (b0.to_u16() << 8u16) | b1.to_u16()
+        }
+        units.push(unit)
+        i += 1u64
+    }
+    if payload.len % 2u64 != 0u64 { units.push(65533u16) }
+    let text: str = std.utf16.utf16_to_utf8_lossy(units.view_of())
+    let bytes: [u8] = text
+    search_plain(bytes, matcher)
+}
+
+priv fn search_plain(data: [u8], matcher: regex.Matcher) -> Option<app.reader.Found> {
+    let limit: u64 = binary_limit(data)
+    if limit == 0u64 { return .None }
+    let span: Option<regex.Span> = matcher.find_bytes_at(data, 0)
+    match span {
+        .Some(sp) => {
+            if sp.lo >= limit { return .None }
+            let (line, text) = app.search.line_at(data, sp.lo)
+            .Some(app.reader.Found { line, text })
+        },
+        .None => .None,
+    }
+}
+
+priv const BINARY_BLOCK: u64 = 65_536
+
+priv fn binary_limit(data: [u8]) -> u64 {
+    let nul: u64 = std.bytes.find_byte(data, 0u64, data.len, 0u8)
+    if nul >= data.len { data.len } else { (nul / BINARY_BLOCK) * BINARY_BLOCK }
+}
+
+priv struct Outcome {
+    priv entries: Vec<app.reader.Entry>
+    priv summary: app.search.Summary
+    priv failed: Option<str>
+    priv done: bool
+}
+
+priv fn run_outcome(query: app.search.Query) -> Outcome needs { app.World } {
+    let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>()
+    let gauges: std.sync.Shared<app.Gauges> = app.Gauges.new()
+    let ctx: app.Ctx = app.Ctx {
+        id: app.TaskId { n: 1u64 }
+        gauges: gauges.share()
+        out: events.sink()
+        wake: app.Wake {}
+    }
+    app.search.run(query, .None, ctx)
+    let entries: Vec<app.reader.Entry> = Vec.new()
+    let summary: Option<app.search.Summary> = .None
+    let failed: Option<str> = .None
+    let done: bool = false
+    while events.try_recv() is .Ok(event) {
+        match move event.news {
+            app.News.Read(update) => match move update {
+                app.reader.Update.Entries(batch) => for e in move batch { entries.push(e) },
+                app.reader.Update.Searched(s) => summary = .Some(s),
+                app.reader.Update.Done => done = true,
+                app.reader.Update.Failed(msg) => failed = .Some(msg),
+            },
+            _ => (),
+        }
+    }
+    std.sync.Channel.release<app.Event>(move events)
+    std.sync.Shared.release<app.Gauges>(move gauges)
+    Outcome { entries, summary: summary ?? app.search.Summary {}, failed, done }
+}
+
+priv fn sorted_names(outcome: Outcome) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(outcome.entries.len())
+    for e in outcome.entries { names.push(e.name.clone()) }
+    names.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    names
+}
+
+priv fn same(got: Vec<str>, want: [str]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+priv fn assert_ok(outcome: Outcome) {
+    assert outcome.failed is .None
+    assert outcome.done
+}
+
+priv fn write_bytes_to(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v: Vec<u8> = Vec.with_capacity(bytes.len)
+    for b in bytes { v.push(b) }
+    std.sys.Fs.write(path, v)?
+}
+
+priv fn write_str_to(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+priv fn hide_path(path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target() is .MacOs {
+        let cmd: std.sys.Command = std.sys.command("/usr/bin/chflags")
+        std.sys.arg(mut cmd, "hidden")
+        std.sys.arg(mut cmd, path)
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        assert out.status is std.sys.Exit.Code { code: 0u8 }
+    }
+}
+
+priv fn chmod_path(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    assert out.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn first_segment(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len && s.byte(i) != '/' { i += 1u64 }
+    s[0..i].clone()
+}
+
+priv fn entry_kind(outcome: Outcome, name: str) -> app.reader.Kind {
+    for e in outcome.entries {
+        if e.name == name { return e.kind }
+    }
+    app.reader.Kind.Other
+}
+
+priv fn found_text(outcome: Outcome, name: str) -> str {
+    for e in outcome.entries {
+        if e.name == name {
+            match e.found {
+                .Some(f) => return f.text.clone(),
+                .None => return "",
+            }
+        }
+    }
+    ""
+}
+
+priv fn found_line(outcome: Outcome, name: str) -> u64 {
+    for e in outcome.entries {
+        if e.name == name {
+            match e.found {
+                .Some(f) => return f.line,
+                .None => return 0u64,
+            }
+        }
+    }
+    0u64
+}
+
+priv fn utf16le_with_bom(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len * 2u64 + 2u64)
+    out.push(255u8)
+    out.push(254u8)
+    for c: u32 in text.chars() {
+        if c <= 0xFFFFu32 {
+            let u: u16 = c.to_u16()
+            out.push((u & 255u16).to_u8())
+            out.push((u >> 8u16).to_u8())
+        } else {
+            let v: u32 = c - 0x10000u32
+            let hi: u16 = (0xD800u16) + (v >> 10u32).to_u16()
+            let lo: u16 = (0xDC00u16) + (v & 0x3FFu32).to_u16()
+            out.push((hi & 255u16).to_u8())
+            out.push((hi >> 8u16).to_u8())
+            out.push((lo & 255u16).to_u8())
+            out.push((lo >> 8u16).to_u8())
+        }
+    }
+    out
+}
+
+test "finds git ignored files" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-gitignore")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all(app.join(root, ".git"))?
+        write_str_to(app.join(root, ".gitignore"), "ignored.txt\n")?
+        write_str_to(app.join(root, ".ignore"), "ignored.txt\n")?
+        write_str_to(app.join(root, "ignored.txt"), "needle\n")?
+
+        let names: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "ignored", what: .Names })
+        assert_ok(names)
+        assert same(sorted_names(names), ["ignored.txt"])
+
+        let contents: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "needle", what: .Contents })
+        assert_ok(contents)
+        assert same(sorted_names(contents), ["ignored.txt"])
+    }
+}
+
+test "hidden items and folders follow the hidden option" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-hidden")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        write_str_to(app.join(root, "target-visible.txt"), "needle visible\n")?
+        write_str_to(app.join(root, ".target-dot.txt"), "needle dot\n")?
+        std.sys.Fs.make_dir_all(app.join(root, ".dot"))?
+        write_str_to(app.join(root, ".dot/target-in-dot.txt"), "needle in dot\n")?
+        std.sys.Fs.make_dir_all(app.join(root, "Library"))?
+        write_str_to(app.join(root, "Library/target-in-library.txt"), "needle in library\n")?
+        write_str_to(app.join(root, "target-flagged.txt"), "needle flagged\n")?
+        hide_path(app.join(root, "Library"))?
+        hide_path(app.join(root, "target-flagged.txt"))?
+        let mac: bool = std.os.target() is .MacOs
+
+        let off: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "target", what: .Names, hidden: false })
+        assert_ok(off)
+        if mac {
+            assert same(sorted_names(off), ["target-visible.txt"])
+        } else {
+            assert same(sorted_names(off), ["Library/target-in-library.txt", "target-flagged.txt", "target-visible.txt"])
+        }
+
+        let on: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "target", what: .Names, hidden: true })
+        assert_ok(on)
+        assert same(sorted_names(on), [
+            ".dot/target-in-dot.txt", ".target-dot.txt", "Library/target-in-library.txt",
+            "target-flagged.txt", "target-visible.txt",
+        ])
+
+        let contents_off: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "needle", what: .Contents, hidden: false })
+        assert_ok(contents_off)
+        if mac {
+            assert same(sorted_names(contents_off), ["target-visible.txt"])
+        } else {
+            assert same(sorted_names(contents_off), ["Library/target-in-library.txt", "target-flagged.txt", "target-visible.txt"])
+        }
+
+        let contents_on: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "needle", what: .Contents, hidden: true })
+        assert_ok(contents_on)
+        assert same(sorted_names(contents_on), [
+            ".dot/target-in-dot.txt", ".target-dot.txt", "Library/target-in-library.txt",
+            "target-flagged.txt", "target-visible.txt",
+        ])
+    }
+}
+
+test "hidden root is still searched" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-hiddenroot")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        write_str_to(app.join(root, "target.txt"), "needle\n")?
+        hide_path(root)?
+
+        let names: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "target", what: .Names })
+        assert_ok(names)
+        assert same(sorted_names(names), ["target.txt"])
+
+        let contents: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "needle", what: .Contents })
+        assert_ok(contents)
+        assert same(sorted_names(contents), ["target.txt"])
+    }
+}
+
+test "finds both normal forms of accented names" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-accents")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all(app.join(root, "one"))?
+        std.sys.Fs.make_dir_all(app.join(root, "two"))?
+        write_str_to(app.join(root, "one/café.txt"), "")?
+        write_str_to(app.join(root, "two/cafe\u{301}.txt"), "")?
+
+        for text in ["café", "cafe\u{301}", "CAFÉ"] {
+            let outcome: Outcome = run_outcome(app.search.Query { root: root.clone(), text: text.clone(), what: .Names })
+            assert_ok(outcome)
+            assert outcome.entries.len() == 2u64
+            let parents: Vec<str> = Vec.new()
+            for e in outcome.entries { parents.push(first_segment(e.name)) }
+            parents.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+            assert same(parents, ["one", "two"])
+        }
+    }
+}
+
+test "treats regex characters literally" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-literal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        write_str_to(app.join(root, "a(b)*.rs"), "nothing\n")?
+        write_str_to(app.join(root, "ab.rs"), "value = a(b)*.rs here\n")?
+
+        let names: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "a(b)*.rs", what: .Names })
+        assert_ok(names)
+        assert same(sorted_names(names), ["a(b)*.rs"])
+
+        let contents: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "a(b)*.rs", what: .Contents })
+        assert_ok(contents)
+        assert same(sorted_names(contents), ["ab.rs"])
+        assert found_text(contents, "ab.rs") == "value = a(b)*.rs here"
+    }
+}
+
+test "finds folders and symlinks by name" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-kinds")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all(app.join(root, "needle-dir"))?
+        write_str_to(app.join(root, "needle-file.txt"), "")?
+        std.sys.Fs.symlink(app.join(root, "needle-dir"), app.join(root, "needle-dir-link"))?
+        std.sys.Fs.symlink(app.join(root, "needle-file.txt"), app.join(root, "needle-file-link"))?
+        std.sys.Fs.symlink("missing", app.join(root, "needle-broken"))?
+
+        let outcome: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "needle", what: .Names })
+        assert_ok(outcome)
+        assert same(sorted_names(outcome), [
+            "needle-broken", "needle-dir", "needle-dir-link", "needle-file-link", "needle-file.txt",
+        ])
+        assert entry_kind(outcome, "needle-dir") is app.reader.Kind.Dir
+        assert entry_kind(outcome, "needle-file.txt") is app.reader.Kind.File
+        assert entry_kind(outcome, "needle-dir-link") is app.reader.Kind.SymlinkDir
+        assert entry_kind(outcome, "needle-file-link") is app.reader.Kind.Symlink
+        assert entry_kind(outcome, "needle-broken") is app.reader.Kind.Symlink
+    }
+}
+
+test "does not follow symlinks" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all(app.join(root, "target"))?
+        write_str_to(app.join(root, "target/needle.txt"), "needle\n")?
+        std.sys.Fs.make_dir_all(app.join(root, "search"))?
+        std.sys.Fs.symlink("../target", app.join(root, "search/escape"))?
+        std.sys.Fs.symlink("../target/needle.txt", app.join(root, "search/link-to-file"))?
+        let search_root: str = app.join(root, "search")
+
+        let contents: Outcome = run_outcome(app.search.Query { root: search_root.clone(), text: "needle", what: .Contents })
+        assert_ok(contents)
+        assert contents.entries.len() == 0u64
+
+        let names: Outcome = run_outcome(app.search.Query { root: search_root.clone(), text: "needle", what: .Names })
+        assert_ok(names)
+        assert names.entries.len() == 0u64
+
+        let escape: Outcome = run_outcome(app.search.Query { root: search_root, text: "escape", what: .Names })
+        assert_ok(escape)
+        assert same(sorted_names(escape), ["escape"])
+        assert entry_kind(escape, "escape") is app.reader.Kind.SymlinkDir
+    }
+}
+
+test "names results are relative to the root" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-relative")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all(app.join(root, "a/b"))?
+        write_str_to(app.join(root, "a/b/needle.txt"), "first\nneedle here\n")?
+
+        let names: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "needle", what: .Names })
+        assert_ok(names)
+        assert same(sorted_names(names), ["a/b/needle.txt"])
+        assert app.leaf(names.entries[0].name) == "needle.txt"
+
+        let contents: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "needle", what: .Contents })
+        assert_ok(contents)
+        assert same(sorted_names(contents), ["a/b/needle.txt"])
+        assert found_line(contents, "a/b/needle.txt") == 2u64
+        assert found_text(contents, "a/b/needle.txt") == "needle here"
+    }
+}
+
+test "contents found has first line and number" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-firstline")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        write_str_to(app.join(root, "lines.txt"), "alpha\nbeta\n  needle first  \nneedle second\n")?
+        write_str_to(app.join(root, "none.txt"), "alpha\nbeta\n")?
+
+        let outcome: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "needle", what: .Contents })
+        assert_ok(outcome)
+        assert same(sorted_names(outcome), ["lines.txt"])
+        assert found_line(outcome, "lines.txt") == 3u64
+        assert found_text(outcome, "lines.txt") == "needle first"
+    }
+}
+
+test "contents skips binary files" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-binary")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        write_bytes_to(app.join(root, "bin.dat"), b"needle\x00rest\n")?
+        write_bytes_to(app.join(root, "nul.dat"), b"\x00needle\n")?
+        write_str_to(app.join(root, "text.txt"), "needle\n")?
+
+        let contents: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "needle", what: .Contents })
+        assert_ok(contents)
+        assert same(sorted_names(contents), ["text.txt"])
+
+        let names: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "bin", what: .Names })
+        assert_ok(names)
+        assert same(sorted_names(names), ["bin.dat"])
+    }
+}
+
+test "contents reads utf16 and hides bom" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-utf16")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let utf16: Vec<u8> = utf16le_with_bom("needle utf16\nsecond line\n")
+        std.sys.Fs.write(app.join(root, "utf16.txt"), utf16)?
+        write_bytes_to(app.join(root, "utf8bom.txt"), b"\xEF\xBB\xBFneedle after bom\n")?
+
+        let outcome: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "needle", what: .Contents })
+        assert_ok(outcome)
+        assert same(sorted_names(outcome), ["utf16.txt", "utf8bom.txt"])
+        assert found_line(outcome, "utf16.txt") == 1u64
+        assert found_text(outcome, "utf16.txt") == "needle utf16"
+        assert found_line(outcome, "utf8bom.txt") == 1u64
+        assert found_text(outcome, "utf8bom.txt") == "needle after bom"
+    }
+}
+
+test "counts unreadable folders and files" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-unreadable")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        write_str_to(app.join(root, "visible.txt"), "needle\n")?
+        std.sys.Fs.make_dir_all(app.join(root, "locked"))?
+        write_str_to(app.join(root, "locked/needle.txt"), "needle\n")?
+        write_str_to(app.join(root, "locked-file.txt"), "needle\n")?
+        chmod_path(app.join(root, "locked"), "000")?
+        chmod_path(app.join(root, "locked-file.txt"), "000")?
+
+        let outcome: Outcome = run_outcome(app.search.Query { root: root.clone(), text: "needle", what: .Contents })
+        chmod_path(app.join(root, "locked"), "755")?
+        chmod_path(app.join(root, "locked-file.txt"), "644")?
+        assert_ok(outcome)
+        assert same(sorted_names(outcome), ["visible.txt"])
+        assert outcome.summary.unreadable == 2u64
+        assert !outcome.summary.capped
+    }
+}
+
+test "cancel stops a big tree quickly" {
+    provide { app.World } {
+        let td = std.r#test.TempDir.with_prefix("rex-search-cancel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let small: str = std.text.repeat("line 000 of 00/00 has nothing\n", 128u64)
+        for dir in 0..40u64 {
+            let sub_path: str = app.join(root, "dir-${dir}")
+            std.sys.Fs.make_dir_all(sub_path)?
+            for file in 0..50u64 {
+                let p: str = app.join(sub_path, "file-${file}.txt")
+                write_str_to(p, small)?
+            }
+        }
+        let big: str = std.text.repeat("big filler line 000000 with no match\n", 250_000u64)
+        write_str_to(app.join(root, "big.txt"), big)?
+
+        let events: std.sync.Channel<app.Event> = std.sync.Channel.unbounded<app.Event>()
+        let gauges: std.sync.Shared<app.Gauges> = app.Gauges.new()
+        let cancel_at: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let elapsed_ns: u64 = 0u64
+        scope {
+            let canceller = fork {
+                let g = gauges.share()
+                defer std.sync.Shared.release<app.Gauges>(move g)
+                let _woke: bool = try { std.tasks.sleep(std.time.millis(10i64))?; true } catch { std.tasks.Cancelled { .. } => false }
+                let at: u64 = std.sys.Clock.now()
+                cancel_at.with(|a: Atomic<u64>| a.store(at, std.sync.Ordering.Relaxed))
+                g.with(|gs: app.Gauges| gs.stop.store(true, std.sync.Ordering.Relaxed))
+            }
+            let c: app.Ctx = app.Ctx {
+                id: app.TaskId { n: 1u64 }
+                gauges: gauges.share()
+                out: events.sink()
+                wake: app.Wake {}
+            }
+            app.search.run(
+                app.search.Query { root: root.clone(), text: "absent-needle-xyz", what: .Contents },
+                .None,
+                c,
+            )
+            std.tasks.Task.join_ok(move canceller)
+            let at: u64 = cancel_at.with(|a: Atomic<u64>| a.load(std.sync.Ordering.Relaxed))
+            elapsed_ns = std.sys.Clock.now() - at
+        }
+        std.sync.Channel.release<app.Event>(move events)
+        std.sync.Shared.release<app.Gauges>(move gauges)
+        std.sync.Shared.release_atomic<u64>(move cancel_at)
+        assert elapsed_ns < 250_000_000u64
+    }
+}
