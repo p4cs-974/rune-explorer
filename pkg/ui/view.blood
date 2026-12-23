@@ -23,6 +23,7 @@ pub struct View<Msg> {
     request: Option<ui.engine.FieldRequest> = .None
     drag_request: Option<ui.engine.DragRequest> = .None
     input_request: Option<ui.engine.InputRequest> = .None
+    window_request: Option<ui.engine.WindowRequest> = .None
     input_reply: u8 = 0u8
     is_probe: bool = false
     request_consumed: bool = false
@@ -140,7 +141,7 @@ pub fn View.new<Msg>(cap: u64, vw: f32, vh: f32) -> ui.View<Msg> {
 @budget(max_heap_allocs: 0)
 pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.memo.advance()
-    if v.request is .Some(_) || v.drag_request is .Some(_) || v.input_request is .Some(_) || v.request_consumed || v.reply is .Some(_) || v.is_probe {
+    if v.request is .Some(_) || v.drag_request is .Some(_) || v.input_request is .Some(_) || v.window_request is .Some(_) || v.request_consumed || v.reply is .Some(_) || v.is_probe {
         v.simple_fields.armed = false
     }
     v.simple_fields.begin_frame()
@@ -152,6 +153,7 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.request = .None
     v.drag_request = .None
     v.input_request = .None
+    v.window_request = .None
     v.input_reply = 0u8
     v.is_probe = false
     v.last_closed = ui.NO_NODE
@@ -1024,12 +1026,24 @@ priv fn clone_input_request(req: Option<ui.engine.InputRequest>) -> Option<ui.en
     }
 }
 
+priv fn clone_window_request(req: Option<ui.engine.WindowRequest>) -> Option<ui.engine.WindowRequest> {
+    match req {
+        .Some(.Drop { event }) => .Some(ui.engine.WindowRequest.Drop { event: ui.DropEvent {
+            kind: event.kind, x: event.x, y: event.y, paths: event.paths.clone()
+        } })
+        .Some(.Appearance { dark }) => .Some(ui.engine.WindowRequest.Appearance { dark })
+        .Some(.DragOutEnd { outcome }) => .Some(ui.engine.WindowRequest.DragOutEnd { outcome })
+        .None => .None
+    }
+}
+
 priv fn scope_enter<Msg, Child>(mut v: ui.View<Msg>, key: str, start_open: u64, had_reply: bool) -> ui.View<Child> {
     let child_scope_id = scope_id(v).child(key)
     let req: Option<ui.engine.FieldRequest> = if had_reply { .None } else { std.mem.replace(mut v.request, .None) }
     let dreq: Option<ui.engine.DragRequest> = if had_reply { .None } else { v.drag_request }
     if !had_reply { v.drag_request = .None }
     let ireq: Option<ui.engine.InputRequest> = if had_reply { .None } else { std.mem.replace(mut v.input_request, .None) }
+    let wreq: Option<ui.engine.WindowRequest> = if had_reply { .None } else { std.mem.replace(mut v.window_request, .None) }
     v.next_ord[start_open] = 0u32
     let msg_floor = v.decl.len()
     v.scopes.push(ui.engine.KeyScope { depth: start_open, id: child_scope_id })
@@ -1044,6 +1058,7 @@ priv fn scope_enter<Msg, Child>(mut v: ui.View<Msg>, key: str, start_open: u64, 
         request: move req
         drag_request: dreq
         input_request: move ireq
+        window_request: move wreq
         input_reply: 0u8
         is_probe: v.is_probe
         request_consumed: false
@@ -1101,6 +1116,7 @@ priv fn scope_restore_buffers<Msg, Child>(
         v.drag_request = child.drag_request
         child.drag_request = .None
         v.input_request = std.mem.replace(mut child.input_request, .None)
+        v.window_request = std.mem.replace(mut child.window_request, .None)
     }
     v.hover_trail = std.mem.replace(mut child.hover_trail, [])
     v.measure = std.mem.replace(mut child.measure, ui.engine.TextMeasureCache.empty())
@@ -1138,6 +1154,7 @@ priv fn scope_rollback<Msg>(
     move saved_request: Option<ui.engine.FieldRequest>,
     saved_drag_request: Option<ui.engine.DragRequest>,
     move saved_input_request: Option<ui.engine.InputRequest>,
+    move saved_window_request: Option<ui.engine.WindowRequest>,
     saved_input_reply: u8,
     saved_last_closed: u32,
 ) {
@@ -1150,6 +1167,7 @@ priv fn scope_rollback<Msg>(
         v.request = move saved_request
         v.drag_request = saved_drag_request
         v.input_request = move saved_input_request
+        v.window_request = move saved_window_request
         v.input_reply = saved_input_reply
     }
     v.request_consumed = saved_consumed
@@ -1180,14 +1198,16 @@ priv fn scope_restore_abort<Msg, Child>(
     move saved_request: Option<ui.engine.FieldRequest>,
     saved_drag_request: Option<ui.engine.DragRequest>,
     move saved_input_request: Option<ui.engine.InputRequest>,
+    move saved_window_request: Option<ui.engine.WindowRequest>,
     saved_input_reply: u8,
     saved_last_closed: u32,
 ) {
     let was_probe = entry_probe || child.request_consumed || child.request is .Some(_) || v.request is .Some(_)
         || child.drag_request is .Some(_) || v.drag_request is .Some(_)
         || child.input_request is .Some(_) || v.input_request is .Some(_)
+        || child.window_request is .Some(_) || v.window_request is .Some(_)
     scope_restore_buffers<Msg, Child>(mut v, mut child, start_nodes, start_open, start_scopes, saved_ord, had_reply, true)
-    scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, msg_base, sf_snap, had_reply, was_probe, saved_consumed, move saved_request, saved_drag_request, move saved_input_request, saved_input_reply, saved_last_closed)
+    scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, msg_base, sf_snap, had_reply, was_probe, saved_consumed, move saved_request, saved_drag_request, move saved_input_request, move saved_window_request, saved_input_reply, saved_last_closed)
 }
 
 /// Runs `body` against a child `View<Child>` backed by `v`'s own declaration and field buffers
@@ -1223,11 +1243,12 @@ pub fn View.scope<Msg, Child>(
     let start_scopes = v.scopes.len()
     let saved_ord = v.next_ord[start_open]
     let had_reply = v.reply is .Some(_) || v.request_consumed
-    let entry_probe = had_reply || v.request is .Some(_) || v.drag_request is .Some(_) || v.input_request is .Some(_) || v.is_probe
+    let entry_probe = had_reply || v.request is .Some(_) || v.drag_request is .Some(_) || v.input_request is .Some(_) || v.window_request is .Some(_) || v.is_probe
     let saved_consumed = v.request_consumed
     let saved_request: Option<ui.engine.FieldRequest> = if had_reply { .None } else { clone_field_request(v.request) }
     let saved_drag_request: Option<ui.engine.DragRequest> = if had_reply { .None } else { v.drag_request }
     let saved_input_request: Option<ui.engine.InputRequest> = if had_reply { .None } else { clone_input_request(v.input_request) }
+    let saved_window_request: Option<ui.engine.WindowRequest> = if had_reply { .None } else { clone_window_request(v.window_request) }
     let saved_input_reply = v.input_reply
     let saved_last_closed = v.last_closed
     let sf_snap = scope_sf_enter(mut v)
@@ -1240,10 +1261,11 @@ pub fn View.scope<Msg, Child>(
         if !committed {
             let restore_request = std.mem.replace(mut saved_request, .None)
             let restore_input = std.mem.replace(mut saved_input_request, .None)
+            let restore_window = std.mem.replace(mut saved_window_request, .None)
             if !restored {
-                scope_restore_abort<Msg, Child>(mut v, mut child, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, start_open, start_scopes, saved_ord, msg_base, sf_snap, had_reply, entry_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
+                scope_restore_abort<Msg, Child>(mut v, mut child, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, start_open, start_scopes, saved_ord, msg_base, sf_snap, had_reply, entry_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, move restore_window, saved_input_reply, saved_last_closed)
             } else {
-                scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, msg_base, sf_snap, had_reply, was_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
+                scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, msg_base, sf_snap, had_reply, was_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, move restore_window, saved_input_reply, saved_last_closed)
             }
         }
     }
@@ -1258,6 +1280,7 @@ pub fn View.scope<Msg, Child>(
     let child_last_closed = child.last_closed
     was_probe = entry_probe || child_consumed || child.request is .Some(_) || v.request is .Some(_) || child.drag_request is .Some(_) || v.drag_request is .Some(_)
         || child.input_request is .Some(_) || v.input_request is .Some(_)
+        || child.window_request is .Some(_) || v.window_request is .Some(_)
     scope_restore_buffers<Msg, Child>(mut v, mut child, start_nodes, start_open, start_scopes, saved_ord, had_reply, false)
     restored = true
     let has_reply = false
@@ -1557,6 +1580,53 @@ pub enum InputKind {
     Focus
     /// This node lost keyboard focus.
     Blur
+}
+
+/// Window-level file-drag handler: `send` receives every drop event (`Enter`, `Move`, `Leave`,
+/// `Drop`) with the pointer's window position and, on `Enter`/`Drop`, the dropped paths. The
+/// first handler with a reply wins; call it anywhere in the draw tree. Return `.None` to ignore.
+@inline
+pub fn View.on_drop_files<Msg>(mut v: ui.View<Msg>, send: |ui.DropEvent| -> Option<Msg>) {
+    let req = std.mem.replace(mut v.window_request, .None)
+    match move req {
+        .Some(.Drop { event }) => {
+            if v.reply is .None {
+                if send(event) is .Some(msg) { v.reply = .Some(move msg) }
+            }
+        }
+        .Some(other) => { v.window_request = .Some(move other) }
+        .None => ()
+    }
+}
+
+/// Window-level desktop appearance handler: `send` gets `true` for dark, `false` for light.
+@inline
+pub fn View.on_appearance<Msg>(mut v: ui.View<Msg>, send: |bool| -> Option<Msg>) {
+    let req = std.mem.replace(mut v.window_request, .None)
+    match move req {
+        .Some(.Appearance { dark }) => {
+            if v.reply is .None {
+                if send(dark) is .Some(msg) { v.reply = .Some(move msg) }
+            }
+        }
+        .Some(other) => { v.window_request = .Some(move other) }
+        .None => ()
+    }
+}
+
+/// Window-level outgoing-drag outcome handler: `send` gets the finished drag's outcome.
+@inline
+pub fn View.on_drag_end<Msg>(mut v: ui.View<Msg>, send: |ui.DragOutcome| -> Option<Msg>) {
+    let req = std.mem.replace(mut v.window_request, .None)
+    match move req {
+        .Some(.DragOutEnd { outcome }) => {
+            if v.reply is .None {
+                if send(outcome) is .Some(msg) { v.reply = .Some(move msg) }
+            }
+        }
+        .Some(other) => { v.window_request = .Some(move other) }
+        .None => ()
+    }
 }
 
 /// Snapshot of one input event delivered to `View.on_input`.
@@ -2209,7 +2279,7 @@ priv fn text_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.Te
     if v.request is .Some(_) {
         return take_field_change(mut v, f)
     }
-    if v.drag_request is .Some(_) || v.request_consumed || v.reply is .Some(_) || v.input_request is .Some(_) || v.is_probe { return .None }
+    if v.drag_request is .Some(_) || v.request_consumed || v.reply is .Some(_) || v.input_request is .Some(_) || v.window_request is .Some(_) || v.is_probe { return .None }
     let count = f.append_stops(mut v.field_stops)
     v.fields[v.fields.len() - 1].stop_count = count
     .None
@@ -2248,7 +2318,7 @@ priv fn simple_field_declare_in<Msg>(
     value: str,
 ) -> Option<str> {
     let id = scope_id(v).child(key)
-    let is_probe = v.request is .Some(_) || v.drag_request is .Some(_) || v.request_consumed || v.reply is .Some(_) || v.input_request is .Some(_) || v.is_probe
+    let is_probe = v.request is .Some(_) || v.drag_request is .Some(_) || v.request_consumed || v.reply is .Some(_) || v.input_request is .Some(_) || v.window_request is .Some(_) || v.is_probe
     if is_probe {
         book.armed = false
     }

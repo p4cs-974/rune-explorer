@@ -127,7 +127,7 @@ pub fn KeyChord.from_key_in(key: ui.KeyIn, mods: ui.Mods) -> Option<ui.KeyChord>
             ui.tokens.KEY_F1 + (n - 1u8).to_u32()
         }
         ui.KeyIn.Char { ch } => ch
-        ui.KeyIn.Hotkey { .. } => return .None
+        ui.KeyIn.Back | ui.KeyIn.Forward | ui.KeyIn.Hotkey { .. } => return .None
     }
     .Some(ui.KeyChord { key_code: code, mods: mb })
 }

@@ -649,7 +649,7 @@ namespace ui
 
 @budget(max_heap_allocs: 0)
 priv fn View.memo_claimable<Msg>(v: View<Msg>) -> bool {
-    !v.memo_uncached && !v.is_probe && v.request is .None && v.drag_request is .None && v.input_request is .None && !v.request_consumed && v.reply is .None
+    !v.memo_uncached && !v.is_probe && v.request is .None && v.drag_request is .None && v.input_request is .None && v.window_request is .None && !v.request_consumed && v.reply is .None
 }
 
 priv fn View.open_memo<Msg>(mut v: View<Msg>, parent: u32) -> Option<MemoGroup> {

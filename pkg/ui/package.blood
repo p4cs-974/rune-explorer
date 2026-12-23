@@ -33,6 +33,7 @@ Package {
             libs: [
                 "m",
                 "optional=wayland-client",
+                "optional=wayland-cursor",
                 "optional=xkbcommon",
                 "optional=xcb",
                 "optional=xcb-randr",

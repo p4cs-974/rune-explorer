@@ -26,6 +26,16 @@ pub const EV_COMMIT: u32 = 16u32
 pub const EV_A11Y_ACTION: u32 = 17u32
 /// Key released: `mods` = modifier bits, `a` = named `HOST_KEY_*` or lowercase unshifted scalar (0 if none), `b` = raw hardware key code.
 pub const EV_KEY_UP: u32 = 18u32
+/// File drag hover/drop events: `a`/`b` are the pointer in 1/16 logical points; paths come from
+/// `Window.file_drop_paths`.
+pub const EV_DROP_ENTER: u32 = 20u32
+pub const EV_DROP_MOVE: u32 = 21u32
+pub const EV_DROP_LEAVE: u32 = 22u32
+pub const EV_DROP_DROP: u32 = 23u32
+/// Desktop light/dark preference changed: `a` = 1 dark, 0 light.
+pub const EV_THEME_CHANGED: u32 = 24u32
+/// An outgoing file drag ended: `a` = `drag_outcome_raw(outcome)`.
+pub const EV_DRAG_END: u32 = 25u32
 /// `EV_COMMIT` `mods` bit set when active marked/preedit text preceded the commit.
 pub const COMMIT_COMPOSED: u32 = 1u32
 /// Auto-repeat flag on `EV_KEY`, `EV_TEXT`, and uncomposed `EV_COMMIT` (`UI_MOD_REPEAT` in `ui_host_abi.h`).
@@ -116,6 +126,9 @@ pub const HOST_KEY_HOME: i32 = 63273
 pub const HOST_KEY_END: i32 = 63275
 pub const HOST_KEY_PAGE_UP: i32 = 63276
 pub const HOST_KEY_PAGE_DOWN: i32 = 63277
+/// Mouse back/forward buttons arrive as key-like EV_KEY/EV_KEY_UP events.
+pub const HOST_KEY_BACK: i32 = 0xF730
+pub const HOST_KEY_FORWARD: i32 = 0xF731
 
 /// Reconstructs the 64-bit `ui.Id` packed into `EV_A11Y_ACTION`'s `(a, b)` low/high 32-bit halves.
 @budget(max_heap_allocs: 0)
@@ -514,6 +527,19 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) 
             ui.engine.A11Y_ACT_VOICE => .Some(ui.Input.Voice { id })
             _ => .None
         }
+    } else if ev.kind == ui.engine.EV_DROP_ENTER || ev.kind == ui.engine.EV_DROP_MOVE
+        || ev.kind == ui.engine.EV_DROP_LEAVE || ev.kind == ui.engine.EV_DROP_DROP {
+        let kind = if ev.kind == ui.engine.EV_DROP_ENTER { ui.DropKind.Enter }
+            else if ev.kind == ui.engine.EV_DROP_MOVE { ui.DropKind.Move }
+            else if ev.kind == ui.engine.EV_DROP_LEAVE { ui.DropKind.Leave }
+            else { ui.DropKind.Drop }
+        Option<ui.Input>.Some { value: ui.Input.Drop { event: ui.DropEvent {
+            kind, x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0, paths: []
+        } } }
+    } else if ev.kind == ui.engine.EV_THEME_CHANGED {
+        Option<ui.Input>.Some { value: ui.Input.Appearance { dark: ev.a != 0 } }
+    } else if ev.kind == ui.engine.EV_DRAG_END {
+        Option<ui.Input>.Some { value: ui.Input.DragOutEnd { outcome: ui.engine.drag_outcome_from_raw(ev.a) } }
     } else {
         Option<ui.Input>.None
     }
@@ -557,8 +583,127 @@ pub fn Window.event_input(sh: ui.Window, ev: ui.engine.HostEvent, pointer_x: f32
     if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
         let text = ui.field_ime_text(sh.core.host_handle(), ev)
         ev.ime_input(move text)
+    } else if ev.kind == ui.engine.EV_DROP_ENTER || ev.kind == ui.engine.EV_DROP_DROP {
+        let paths = sh.file_drop_paths()
+        let kind = if ev.kind == ui.engine.EV_DROP_ENTER { ui.DropKind.Enter } else { ui.DropKind.Drop }
+        Option<ui.Input>.Some { value: ui.Input.Drop { event: ui.DropEvent {
+            kind, x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0, paths: move paths
+        } } }
     } else {
         ev.input(pointer_x, pointer_y)
+    }
+}
+
+/// NUL-separated UTF-8 path list from `bytes`; malformed segments are skipped.
+priv fn decode_paths(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = bytes.len
+    if n == 0u64 { return out }
+    let at = 0u64
+    let done = false
+    while at < n && !done {
+        let end = std.bytes.find_byte(bytes, at, n, 0u8)
+        if end > at {
+            let part = try { std.bytes.to_str(bytes[at..end])? } catch { std.Malformed { .. } => "" }
+            if part.len > 0u64 { out.push(move part) }
+        }
+        if end >= n { done = true } else { at = end + 1u64 }
+    }
+    out
+}
+
+priv fn encode_paths(paths: [str]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(paths.len() * 64u64)
+    for i in 0..paths.len() {
+        if i > 0u64 { b.push_byte(0u8) }
+        b.push_str(paths[i])
+    }
+    b
+}
+
+priv fn host_read_nul_paths(host: u64) -> Vec<str> needs { ui.WindowHost } {
+    if host == 0u64 { return [] }
+    provide { std.mem.Arena } {
+        let empty: [u8] = std.slice.new<u8>(0, 0)
+        let n = ui.WindowHost.file_drop_paths(host, mut empty)
+        if n == 0u64 || n > 16777216u64 { return [] }
+        let out: [u8] = std.slice.new<u8>(n, 0)
+        if ui.WindowHost.file_drop_paths(host, mut out) != n { return [] }
+        ui.decode_paths(out[0u64..n])
+    }
+}
+
+/// Files of the file drag currently over the window (or just dropped): NUL-separated UTF-8
+/// paths from the host. Empty when no drag is active on this window.
+pub fn Window.file_drop_paths(sh: ui.Window) -> Vec<str> needs { ui.WindowHost } {
+    ui.host_read_nul_paths(sh.core.host_handle())
+}
+
+/// Reads the system clipboard's file list (Linux `x-special/gnome-copied-files` / `text/uri-list`,
+/// macOS pasteboard file URLs). Empty when no files are present.
+pub fn Window.clipboard_read_files(sh: ui.Window) -> Vec<str> needs { ui.WindowHost } {
+    let h = sh.core.host_handle()
+    if h == 0u64 { return [] }
+    provide { std.mem.Arena } {
+        let empty: [u8] = std.slice.new<u8>(0, 0)
+        let n = ui.WindowHost.clipboard_read_files(h, mut empty)
+        if n == 0u64 || n > 16777216u64 { return [] }
+        let out: [u8] = std.slice.new<u8>(n, 0)
+        if ui.WindowHost.clipboard_read_files(h, mut out) != n { return [] }
+        ui.decode_paths(out[0u64..n])
+    }
+}
+
+/// Writes `paths` to the system clipboard as files (copy, or move when `cut` is true).
+pub fn Window.clipboard_write_files(sh: ui.Window, paths: [str], cut: bool = false) -> bool needs { ui.WindowHost } {
+    let h = sh.core.host_handle()
+    if h == 0u64 || paths.len() == 0u64 { return false }
+    let bytes = ui.encode_paths(paths)
+    ui.WindowHost.clipboard_write_files(h, bytes.view_of(), ui.engine.shell_flag(cut)) == 1u64
+}
+
+/// Starts an outgoing OS file drag for `paths`; returns true when the session started. The drag's
+/// outcome arrives later as `EV_DRAG_END` / `Input.DragOutEnd`.
+pub fn Window.drag_out(sh: ui.Window, paths: [str], cut: bool = false) -> bool needs { ui.WindowHost } {
+    let h = sh.core.host_handle()
+    if h == 0u64 || paths.len() == 0u64 { return false }
+    let bytes = ui.encode_paths(paths)
+    ui.WindowHost.drag_out(h, bytes.view_of(), ui.engine.shell_flag(cut)) == 1u64
+}
+
+/// Desktop light/dark preference where the host can read it (`None` for headless/unknown).
+pub fn Window.system_dark(sh: ui.Window) -> Option<bool> needs { ui.WindowHost } {
+    let h = sh.core.host_handle()
+    if h == 0u64 { return Option<bool>.None }
+    match ui.WindowHost.system_dark(h) {
+        1 => Option<bool>.Some { value: true }
+        0 => Option<bool>.Some { value: false }
+        _ => Option<bool>.None
+    }
+}
+
+/// Desktop light/dark preference where the host can read it without a window (`None` when unknown).
+pub fn system_dark() -> Option<bool> needs { ui.WindowHost } {
+    match ui.WindowHost.system_dark(0u64) {
+        1 => Option<bool>.Some { value: true }
+        0 => Option<bool>.Some { value: false }
+        _ => Option<bool>.None
+    }
+}
+
+/// Desktop light/dark preference as a `Theme` without a window (`None` when unknown).
+pub fn system_theme() -> Option<ui.tokens.Theme> needs { ui.WindowHost } {
+    match ui.system_dark() {
+        .Some(dark) => if dark { Option<ui.tokens.Theme>.Some { value: ui.tokens.Theme.Dark } } else { Option<ui.tokens.Theme>.Some { value: ui.tokens.Theme.Light } }
+        .None => Option<ui.tokens.Theme>.None
+    }
+}
+
+/// Desktop light/dark preference as a `Theme` (`None` when unknown).
+pub fn Window.system_theme(sh: ui.Window) -> Option<ui.tokens.Theme> needs { ui.WindowHost } {
+    match sh.system_dark() {
+        .Some(dark) => if dark { Option<ui.tokens.Theme>.Some { value: ui.tokens.Theme.Dark } } else { Option<ui.tokens.Theme>.Some { value: ui.tokens.Theme.Light } }
+        .None => Option<ui.tokens.Theme>.None
     }
 }
 
@@ -1188,6 +1333,7 @@ pub fn mac_key(code: i32) -> ui.KeyIn {
         63272 => ui.KeyIn.Delete, 63273 => ui.KeyIn.Home,
         63275 => ui.KeyIn.End, 63276 => ui.KeyIn.PageUp,
         63277 => ui.KeyIn.PageDown,
+        0xF730 => ui.KeyIn.Back, 0xF731 => ui.KeyIn.Forward,
         _ => ui.KeyIn.Char { ch: code.to_u32() }
     }
 }

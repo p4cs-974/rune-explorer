@@ -27,6 +27,8 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #endif
 #include "../ui_host_table.h"
 #include "../ui_shell_core.h"
+#include <ctype.h>
+#include <strings.h>
 
 #ifndef UI_LINUX_SHELL_SEPARATE_TU
 #define UI_LINUX_SHELL_UNITY 1
@@ -212,6 +214,325 @@ static bool flush_quit_locked(LinuxShell *s) {
         return true;
     }
     return false;
+}
+
+UI_LINUX_INTERNAL void set_drop_paths(LinuxShell *s, const uint8_t *bytes, size_t len) {
+    if (!s) return;
+    uint8_t *dup = NULL;
+    if (bytes && len > 0u) {
+        if (len > 16u * 1024u * 1024u) len = 16u * 1024u * 1024u;
+        dup = (uint8_t *)malloc(len);
+        if (!dup) return;
+        memcpy(dup, bytes, len);
+    } else {
+        len = 0u;
+    }
+    pthread_mutex_lock(&s->mu);
+    free(s->drop_paths);
+    s->drop_paths = dup;
+    s->drop_paths_len = len;
+    pthread_mutex_unlock(&s->mu);
+}
+
+UI_LINUX_INTERNAL uint64_t file_drop_paths_copy(LinuxShell *s, uint8_t *out, uint64_t cap) {
+    if (!s) return 0uLL;
+    pthread_mutex_lock(&s->mu);
+    size_t len = s->drop_paths_len;
+    uint8_t *src = s->drop_paths;
+    if (!out || cap == 0uLL) {
+        pthread_mutex_unlock(&s->mu);
+        return (uint64_t)len;
+    }
+    if ((uint64_t)len > cap) {
+        pthread_mutex_unlock(&s->mu);
+        return 0uLL;
+    }
+    if (len > 0u && src) memcpy(out, src, len);
+    pthread_mutex_unlock(&s->mu);
+    return (uint64_t)len;
+}
+
+static void push(LinuxShell *s, HostEvent ev);
+
+static int uri_hex_val(uint8_t b) {
+    if (b >= '0' && b <= '9') return b - '0';
+    if (b >= 'a' && b <= 'f') return b - 'a' + 10;
+    if (b >= 'A' && b <= 'F') return b - 'A' + 10;
+    return -1;
+}
+
+UI_LINUX_INTERNAL void ui_parse_uri_list(const uint8_t *raw, size_t len, uint8_t **out, size_t *out_len) {
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0u;
+    if (!raw || len == 0u || !out || !out_len) return;
+    while (len > 0u && raw[len - 1u] == 0u) len--;
+    uint8_t *buf = NULL;
+    size_t blen = 0u, bcap = 0u;
+    size_t pos = 0u;
+    bool first_line = true;
+    while (pos < len) {
+        size_t end = pos;
+        while (end < len && raw[end] != '\n') end++;
+        size_t line_len = end - pos;
+        if (line_len > 0u && raw[pos + line_len - 1u] == '\r') line_len--;
+        const uint8_t *line = raw + pos;
+        pos = end < len ? end + 1u : len;
+        if (first_line) {
+            first_line = false;
+            if ((line_len == 4u && memcmp(line, "copy", 4u) == 0)
+                || (line_len == 3u && memcmp(line, "cut", 3u) == 0)) {
+                continue;
+            }
+        }
+        if (line_len == 0u || line[0] == '#') continue;
+        const uint8_t *path = line;
+        size_t plen = line_len;
+        if (line_len >= 7u && strncasecmp((const char *)line, "file://", 7u) == 0) {
+            const uint8_t *rest = line + 7u;
+            size_t rlen = line_len - 7u;
+            if (rlen > 0u && rest[0] == '/') {
+                path = rest;
+                plen = rlen;
+            } else if (rlen >= 10u && strncasecmp((const char *)rest, "localhost/", 10u) == 0) {
+                path = rest + 9u;
+                plen = rlen - 9u;
+            } else {
+                continue;
+            }
+        } else if (line_len == 0u || line[0] != '/') {
+            continue;
+        }
+        uint8_t *dec = (uint8_t *)malloc(plen + 1u);
+        if (!dec) continue;
+        size_t dn = 0u;
+        bool bad = false;
+        for (size_t i = 0; i < plen; i++) {
+            uint8_t c = path[i];
+            if (c == '%' && i + 2u < plen) {
+                int hi = uri_hex_val(path[i + 1u]);
+                int lo = uri_hex_val(path[i + 2u]);
+                if (hi >= 0 && lo >= 0) {
+                    c = (uint8_t)((hi << 4) | lo);
+                    i += 2u;
+                }
+            }
+            if (c == 0u) { bad = true; break; }
+            dec[dn++] = c;
+        }
+        if (bad || dn == 0u) { free(dec); continue; }
+        dec[dn] = '\0';
+        size_t need = blen + (blen > 0u ? 1u : 0u) + dn;
+        if (need > 16u * 1024u * 1024u) { free(dec); break; }
+        if (need > bcap) {
+            size_t ncap = bcap > 0u ? bcap * 2u : 1024u;
+            while (ncap < need) ncap *= 2u;
+            uint8_t *nb = (uint8_t *)realloc(buf, ncap);
+            if (!nb) { free(dec); break; }
+            buf = nb;
+            bcap = ncap;
+        }
+        if (blen > 0u) buf[blen++] = 0u;
+        memcpy(buf + blen, dec, dn);
+        blen += dn;
+        free(dec);
+    }
+    *out = buf;
+    *out_len = blen;
+}
+
+static bool uri_append(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *data, size_t n) {
+    if (n > 16u * 1024u * 1024u || *len > 16u * 1024u * 1024u - n) return false;
+    size_t need = *len + n;
+    if (need > *cap) {
+        size_t ncap = *cap > 0u ? *cap : 1024u;
+        while (ncap < need) ncap *= 2u;
+        uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
+        if (!nb) return false;
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, data, n);
+    *len += n;
+    return true;
+}
+
+UI_LINUX_INTERNAL bool ui_build_uri_payloads(const uint8_t *paths, size_t len, uint64_t cut,
+                                             uint8_t **uri_out, size_t *uri_len_out,
+                                             uint8_t **gnome_out, size_t *gnome_len_out) {
+    if (uri_out) *uri_out = NULL;
+    if (uri_len_out) *uri_len_out = 0u;
+    if (gnome_out) *gnome_out = NULL;
+    if (gnome_len_out) *gnome_len_out = 0u;
+    if (!paths || len == 0u || !uri_out || !uri_len_out || !gnome_out || !gnome_len_out) return false;
+    size_t ucap = 1024u, ulen = 0u, gcap = 1024u, glen = 0u;
+    uint8_t *u = (uint8_t *)malloc(ucap);
+    uint8_t *g = (uint8_t *)malloc(gcap);
+    if (!u || !g) { free(u); free(g); return false; }
+    bool ok = uri_append(&g, &glen, &gcap, (const uint8_t *)(cut != 0u ? "cut\n" : "copy\n"), strlen(cut != 0u ? "cut\n" : "copy\n"));
+    uint8_t *enc = NULL;
+    size_t enc_cap = 0u;
+    size_t pos = 0u, count = 0u;
+    while (ok && pos < len) {
+        size_t end = pos;
+        while (end < len && paths[end] != 0u) end++;
+        if (end > pos) {
+            size_t plen = end - pos;
+            size_t need = 7u + plen * 3u + 2u;
+            if (need > enc_cap) {
+                uint8_t *ne = (uint8_t *)realloc(enc, need);
+                if (!ne) { ok = false; break; }
+                enc = ne;
+                enc_cap = need;
+            }
+            static const char hex[] = "0123456789ABCDEF";
+            size_t elen = 0u;
+            memcpy(enc, "file://", 7u);
+            elen = 7u;
+            for (size_t i = 0; i < plen; i++) {
+                uint8_t c = paths[pos + i];
+                bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                    || c == '-' || c == '.' || c == '_' || c == '~' || c == '/';
+                if (safe) {
+                    enc[elen++] = c;
+                } else {
+                    enc[elen++] = '%';
+                    enc[elen++] = (uint8_t)hex[c >> 4];
+                    enc[elen++] = (uint8_t)hex[c & 15u];
+                }
+            }
+            ok = uri_append(&u, &ulen, &ucap, enc, elen) && uri_append(&u, &ulen, &ucap, (const uint8_t *)"\r\n", 2u)
+                && uri_append(&g, &glen, &gcap, enc, elen) && uri_append(&g, &glen, &gcap, (const uint8_t *)"\n", 1u);
+            count++;
+        }
+        if (end >= len) break;
+        pos = end + 1u;
+    }
+    free(enc);
+    if (!ok || count == 0u) { free(u); free(g); return false; }
+    *uri_out = u;
+    *uri_len_out = ulen;
+    *gnome_out = g;
+    *gnome_len_out = glen;
+    return true;
+}
+
+static int linux_read_file_theme(int *out) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    char base[1024];
+    if (xdg && xdg[0]) {
+        snprintf(base, sizeof(base), "%s", xdg);
+    } else if (home && home[0]) {
+        snprintf(base, sizeof(base), "%s/.config", home);
+    } else {
+        return 0;
+    }
+    const char *ini_paths[2];
+    char gtk4[1200], gtk3[1200];
+    snprintf(gtk4, sizeof(gtk4), "%s/gtk-4.0/settings.ini", base);
+    snprintf(gtk3, sizeof(gtk3), "%s/gtk-3.0/settings.ini", base);
+    ini_paths[0] = gtk4;
+    ini_paths[1] = gtk3;
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(ini_paths[i], "rb");
+        if (!f) continue;
+        char line[512];
+        int found = 0;
+        while (fgets(line, sizeof(line), f)) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncmp(p, "gtk-application-prefer-dark-theme", 33) == 0) {
+                char *eq = strchr(p, '=');
+                if (eq) {
+                    int v = atoi(eq + 1);
+                    found = v != 0 ? 1 : -1;
+                }
+            }
+        }
+        fclose(f);
+        if (found != 0) { *out = found > 0 ? 1 : 0; return 1; }
+    }
+    char kde[1200];
+    snprintf(kde, sizeof(kde), "%s/kdeglobals", base);
+    FILE *kf = fopen(kde, "rb");
+    if (kf) {
+        char line[512];
+        int found = 0;
+        while (fgets(line, sizeof(line), kf)) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncmp(p, "ColorScheme=", 12) == 0) {
+                char *v = p + 12;
+                for (char *q = v; *q; q++) {
+                    if (isupper((unsigned char)*q)) *q = (char)tolower((unsigned char)*q);
+                }
+                found = strstr(v, "dark") ? 1 : -1;
+            }
+        }
+        fclose(kf);
+        if (found != 0) { *out = found > 0 ? 1 : 0; return 1; }
+    }
+    return 0;
+}
+
+int linux_system_dark_read(void) {
+    const char *gtk = getenv("GTK_THEME");
+    if (gtk && gtk[0]) {
+        return (strstr(gtk, ":dark") || strstr(gtk, "-dark") || strstr(gtk, "Dark")) ? 1 : 0;
+    }
+    int file_theme = 0;
+    if (linux_read_file_theme(&file_theme)) return file_theme;
+    FILE *p = popen("gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null", "r");
+    if (!p) return -1;
+    char buf[128];
+    size_t n = fread(buf, 1, sizeof(buf) - 1u, p);
+    int rc = pclose(p);
+    buf[n] = '\0';
+    if (rc != 0 || n == 0u) return -1;
+    if (strstr(buf, "prefer-dark")) return 1;
+    if (strstr(buf, "prefer-light")) return 0;
+    if (strstr(buf, "default")) {
+        FILE *p2 = popen("gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null", "r");
+        if (!p2) return 0;
+        char b2[128];
+        size_t n2 = fread(b2, 1, sizeof(b2) - 1u, p2);
+        (void)pclose(p2);
+        b2[n2] = '\0';
+        return strstr(b2, "dark") || strstr(b2, "Dark") ? 1 : 0;
+    }
+    return -1;
+}
+
+static uint64_t g_theme_cache_ns = 0uLL;
+static int g_theme_cache_val = -1;
+static pthread_mutex_t g_theme_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int linux_system_dark_cached(void) {
+    uint64_t now = mono_ns();
+    pthread_mutex_lock(&g_theme_cache_mu);
+    if (g_theme_cache_ns == 0uLL || now - g_theme_cache_ns > 250000000uLL) {
+        g_theme_cache_val = linux_system_dark_read();
+        g_theme_cache_ns = now;
+    }
+    int v = g_theme_cache_val;
+    pthread_mutex_unlock(&g_theme_cache_mu);
+    return v;
+}
+
+UI_LINUX_INTERNAL void linux_theme_poll(LinuxShell *s) {
+    if (!s || s->kind == UI_SURFACE_HEADLESS) return;
+    uint64_t now = mono_ns();
+    if (s->theme_check_ns != 0uLL && now - s->theme_check_ns < 250000000uLL) return;
+    s->theme_check_ns = now;
+    int dark = linux_system_dark_cached();
+    if (dark < 0) return;
+    if (!s->theme_known) {
+        s->theme_known = true;
+        s->theme_dark = dark != 0;
+    } else if (s->theme_dark != (dark != 0)) {
+        s->theme_dark = dark != 0;
+        push(s, (HostEvent){ .kind = EV_THEME_CHANGED, .a = s->theme_dark ? 1 : 0, .t_ns = mono_ns() });
+    }
 }
 
 static void push(LinuxShell *s, HostEvent ev) {
@@ -887,6 +1208,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
         s->next_tick_ns = now + TICK_NS;
     }
+    linux_theme_poll(s);
     return drain_inbox(s, ev_buf, ev_cap);
 }
 
@@ -1093,6 +1415,9 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     ui_gpu_destroy(s->gpu);
     teardown_wayland(s);
     teardown_x11(s);
+    free(s->drop_paths);
+    s->drop_paths = NULL;
+    s->drop_paths_len = 0u;
     if (s->xkb_ctx) xkb_context_unref(s->xkb_ctx);
     if (s->wake_fds[0] >= 0) close(s->wake_fds[0]);
     if (s->wake_fds[1] >= 0) close(s->wake_fds[1]);
@@ -1258,7 +1583,9 @@ uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_
 uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || light > 1uLL) return 0u;
-    return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
+    s->theme_light = light != 0uLL;
+    if (s->kind == UI_SURFACE_XCB) x11_set_theme(s, s->theme_light);
+    return 1u;
 }
 
 uint64_t blood_ui_set_window_level(uint64_t host, uint64_t level) {
@@ -1313,7 +1640,10 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
     if (kind > UI_CURSOR_RESIZE_NS) return 0u;
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
-    return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
+    if (s->kind == UI_SURFACE_HEADLESS) return 1u;
+    if (s->kind == UI_SURFACE_XCB) return x11_set_cursor(s, kind);
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_set_cursor(s, kind);
+    return 0u;
 }
 
 uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects, uint64_t rects_len, uint64_t blocking_len) {
@@ -1652,6 +1982,43 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     return 0uLL;
 }
 
+uint64_t blood_ui_clipboard_read_files(uint64_t host, uint8_t *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead) return 0uLL;
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_read_files(s, out, cap);
+    if (s->kind == UI_SURFACE_XCB) return x11_clipboard_read_files(s, out, cap);
+    return 0uLL;
+}
+
+uint64_t blood_ui_clipboard_write_files(uint64_t host, const uint8_t *paths, uint64_t len, uint64_t cut) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || !paths || len == 0uLL || len > (16uLL * 1024uLL * 1024uLL)) return 0uLL;
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_write_files(s, paths, len, cut);
+    if (s->kind == UI_SURFACE_XCB) return x11_clipboard_write_files(s, paths, len, cut);
+    return 0uLL;
+}
+
+uint64_t blood_ui_file_drop_paths(uint64_t host, uint8_t *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead) return 0uLL;
+    return file_drop_paths_copy(s, out, cap);
+}
+
+uint64_t blood_ui_drag_out(uint64_t host, const uint8_t *paths, uint64_t len, uint64_t cut) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || !paths || len == 0uLL || len > (16uLL * 1024uLL * 1024uLL)) return 0uLL;
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_drag_out(s, paths, len, cut);
+    if (s->kind == UI_SURFACE_XCB) return x11_drag_out(s, paths, len, cut);
+    return 0uLL;
+}
+
+int64_t blood_ui_system_dark(uint64_t host) {
+    if (host == 0uLL) return (int64_t)linux_system_dark_cached();
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS) return -1;
+    return (int64_t)linux_system_dark_cached();
+}
+
 
 #else
 #include <errno.h>
@@ -1943,6 +2310,29 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     (void)host; (void)text; (void)len;
     errno = ENOSYS;
     return 0uLL;
+}
+uint64_t blood_ui_clipboard_read_files(uint64_t host, uint8_t *out, uint64_t cap) {
+    (void)host; (void)out; (void)cap;
+    errno = ENOSYS;
+    return 0uLL;
+}
+uint64_t blood_ui_clipboard_write_files(uint64_t host, const uint8_t *paths, uint64_t len, uint64_t cut) {
+    (void)host; (void)paths; (void)len; (void)cut;
+    errno = ENOSYS;
+    return 0uLL;
+}
+uint64_t blood_ui_file_drop_paths(uint64_t host, uint8_t *out, uint64_t cap) {
+    (void)host; (void)out; (void)cap;
+    return 0uLL;
+}
+uint64_t blood_ui_drag_out(uint64_t host, const uint8_t *paths, uint64_t len, uint64_t cut) {
+    (void)host; (void)paths; (void)len; (void)cut;
+    errno = ENOSYS;
+    return 0uLL;
+}
+int64_t blood_ui_system_dark(uint64_t host) {
+    (void)host;
+    return -1;
 }
 #endif
 
