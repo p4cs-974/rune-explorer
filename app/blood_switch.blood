@@ -1,0 +1,541 @@
+/// The Blood Tools setting: turning it on installs them, the Settings page updates them, and at
+/// most once a day opening a search or that page asks the tap whether there are newer builds. All
+/// of it happens on a background job, and none of it while the setting is off (ADR 0001).
+///
+/// This is the UI thread's side. It keeps the state the Settings page shows, asks for `Job.Blood`
+/// work through a `Tx`, and takes in the `app.blood_tools.News` those jobs send.
+namespace app.blood_switch
+
+/// How long a saved tap check stays fresh before the tap is asked again: one day, in seconds.
+pub const CHECK_EVERY: i64 = 24 * 60 * 60
+
+/// Whether `last` was saved less than a day before `now`, counting clock skew either way.
+pub fn is_fresh(last: app.blood_tools.Check, now: i64) -> bool {
+    let age: u64 = std.i64.unsigned_abs(now - last.at)
+    age < CHECK_EVERY.to_u64()
+}
+
+/// The Blood Tools as the app knows them. `newer`, `version` and `problem` are what the Settings
+/// page shows; `task` is the install or update running now.
+@derive(Eq, Show)
+pub struct Blood {
+    /// An install or update is running.
+    pub busy: bool = false
+    /// Whether the tap offers newer builds than those installed, once that is known.
+    pub newer: Option<bool> = .None
+    /// What is installed, as the Settings page shows it, once that is known.
+    pub version: Option<str> = .None
+    /// Why the last install or update failed.
+    pub problem: Option<str> = .None
+    /// The install or update job making `busy` true.
+    pub task: Option<app.TaskId> = .None
+}
+
+/// Nothing known and no job running.
+pub fn Blood.new() -> Blood { Blood {} }
+
+/// What taking in one news item changed, and what the state that owns settings and Panes still has
+/// to do.
+@derive(Eq, Show)
+pub struct Received {
+    /// The screen may show a difference.
+    pub changed: bool = false
+    /// Store this as the last check of the tap.
+    pub check: Option<app.blood_tools.Check> = .None
+    /// The tools changed while turned on: every Pane's search follows the setting again.
+    pub search_again: bool = false
+    /// Ask the tap whether there are newer builds now, after storing `check`.
+    pub check_again: bool = false
+}
+
+/// Clears what the last look showed when the setting changes. A job already running keeps going
+/// and finishes as usual.
+pub fn Blood.reset(mut b: Blood) {
+    b.newer = .None
+    b.problem = .None
+}
+
+/// Finds out what the Settings page shows about the tools: the version installed, and whether the
+/// tap offers newer builds, asking it at most once a day.
+pub fn Blood.request_look(
+    mut b: Blood,
+    enabled: bool,
+    last: Option<app.blood_tools.Check>,
+    now: i64,
+    mut tx: app.Tx
+) {
+    b.request_version(enabled, mut tx)
+    b.request_check_if_stale(enabled, last, now, mut tx)
+}
+
+/// Reads the version the installed tools report.
+pub fn Blood.request_version(mut b: Blood, enabled: bool, mut tx: app.Tx) {
+    if !enabled || b.busy { return }
+    let _ = tx.start(.Blood(.Version))
+}
+
+/// Installs the tools, or replaces them by what the tap has now. The button and turning the
+/// setting on both use this.
+pub fn Blood.request_update(mut b: Blood, enabled: bool, mut tx: app.Tx) {
+    if !enabled || b.busy { return }
+    b.busy = true
+    b.problem = .None
+    b.task = .Some(tx.start(.Blood(.Update)))
+}
+
+/// Asks the tap what it offers if the saved check is missing or at least a day old.
+pub fn Blood.request_check_if_stale(
+    mut b: Blood,
+    enabled: bool,
+    last: Option<app.blood_tools.Check>,
+    now: i64,
+    mut tx: app.Tx
+) {
+    if !enabled || b.busy { return }
+    let stale: bool = match last {
+        .Some(check) => !is_fresh(check, now),
+        .None => true,
+    }
+    if stale {
+        let _ = tx.start(.Blood(.Check))
+    }
+}
+
+/// Takes in what a Blood Tools job found out. `task` is the id the job's event carries.
+pub fn Blood.on_news(
+    mut b: Blood,
+    move news: app.blood_tools.News,
+    task: app.TaskId,
+    enabled: bool
+) -> Received {
+    match move news {
+        .Version { version } => {
+            if b.busy { return Received {} }
+            b.version = version
+            Received { changed: true }
+        }
+        .Checked { asked, newer } => {
+            if b.busy { return Received {} }
+            b.newer = if enabled { .Some(newer) } else { .None }
+            Received { changed: true, check: asked }
+        }
+        .Updated { problem, check, version } => {
+            if b.task != .Some(task) { return Received {} }
+            b.busy = false
+            b.task = .None
+            b.version = version
+            match problem {
+                .Some(why) => {
+                    b.problem = if enabled { .Some(why) } else { .None }
+                }
+                .None => {
+                    b.problem = .None
+                },
+            }
+            let saved: Option<app.blood_tools.Check> = check
+            if enabled && saved is .Some(_) {
+                // The update just put what the tap offered in place.
+                b.newer = .Some(false)
+            }
+            Received {
+                changed: true,
+                check: saved,
+                search_again: enabled,
+                check_again: enabled,
+            }
+        },
+    }
+}
+
+// Tests
+
+priv fn test_check(name: str, at: i64) -> app.blood_tools.Check {
+    app.blood_tools.Check {
+        at,
+        offered: app.blood_tools.Builds { bfd: name.clone(), bgrep: name.clone() },
+    }
+}
+
+priv fn test_task(n: u64) -> app.TaskId { app.TaskId { n } }
+
+priv fn test_start_task(tx: app.Tx, at: u64) -> app.TaskId {
+    match tx.effects[at] {
+        .Start { task, .. } => task,
+        _ => app.TaskId { n: 0 },
+    }
+}
+
+priv fn test_start_is_blood(tx: app.Tx, at: u64, expected: app.blood_tools.Task) -> bool {
+    match tx.effects[at] {
+        .Start { job: .Blood(kind), .. } => kind == expected,
+        _ => false,
+    }
+}
+
+test "starts with nothing known and no job running" {
+    let b = Blood.new()
+    assert !b.busy
+    assert b.newer == .None
+    assert b.version == .None
+    assert b.problem == .None
+    assert b.task == .None
+}
+
+test "requests start the right job once and stop while busy" {
+    let b = Blood.new()
+    let tx = app.Tx.new()
+    b.request_version(false, mut tx)
+    b.request_update(false, mut tx)
+    assert tx.effects.len() == 0
+
+    b.request_version(true, mut tx)
+    assert tx.effects.len() == 1
+    assert test_start_is_blood(tx, 0, .Version)
+    assert !b.busy && b.task == .None
+
+    b.problem = .Some("old")
+    b.request_update(true, mut tx)
+    assert tx.effects.len() == 2
+    assert test_start_is_blood(tx, 1, .Update)
+    let task = test_start_task(tx, 1)
+    assert b.busy
+    assert b.problem == .None
+    assert b.task == .Some(task)
+
+    b.request_version(true, mut tx)
+    b.request_update(true, mut tx)
+    b.request_check_if_stale(true, .None, 0, mut tx)
+    assert tx.effects.len() == 2
+    assert b.task == .Some(task)
+}
+
+test "a daily check runs only when the saved one is missing or a day old" {
+    let now: i64 = 10_000_000
+    let b = Blood.new()
+    let tx = app.Tx.new()
+
+    b.request_check_if_stale(false, .None, now, mut tx)
+    assert tx.effects.len() == 0
+
+    b.request_check_if_stale(true, .None, now, mut tx)
+    assert tx.effects.len() == 1
+    assert test_start_is_blood(tx, 0, .Check)
+
+    let fresh = test_check("one", now - CHECK_EVERY + 1)
+    b.request_check_if_stale(true, .Some(fresh), now, mut tx)
+    assert tx.effects.len() == 1
+
+    // A clock behind ours is still fresh.
+    let ahead = test_check("one", now + CHECK_EVERY - 1)
+    b.request_check_if_stale(true, .Some(ahead), now, mut tx)
+    assert tx.effects.len() == 1
+
+    let edge = test_check("one", now - CHECK_EVERY)
+    b.request_check_if_stale(true, .Some(edge), now, mut tx)
+    assert tx.effects.len() == 2
+    assert test_start_is_blood(tx, 1, .Check)
+
+    let old = test_check("one", now - CHECK_EVERY - 500)
+    b.request_check_if_stale(true, .Some(old), now, mut tx)
+    assert tx.effects.len() == 3
+
+    let ahead_edge = test_check("one", now + CHECK_EVERY)
+    b.request_check_if_stale(true, .Some(ahead_edge), now, mut tx)
+    assert tx.effects.len() == 4
+
+    let busy = Blood.new()
+    busy.busy = true
+    busy.request_check_if_stale(true, .None, now, mut tx)
+    assert tx.effects.len() == 4
+
+    assert is_fresh(test_check("one", now), now)
+    assert !is_fresh(test_check("one", now - CHECK_EVERY), now)
+}
+
+test "looking asks for the version and only a stale check" {
+    let now: i64 = 50_000
+    let b = Blood.new()
+    let tx = app.Tx.new()
+
+    b.request_look(false, .None, now, mut tx)
+    assert tx.effects.len() == 0
+
+    b.request_look(true, .None, now, mut tx)
+    assert tx.effects.len() == 2
+    assert test_start_is_blood(tx, 0, .Version)
+    assert test_start_is_blood(tx, 1, .Check)
+
+    let fresh = test_check("one", now)
+    b.request_look(true, .Some(fresh), now + 1, mut tx)
+    assert tx.effects.len() == 3
+    assert test_start_is_blood(tx, 2, .Version)
+
+    let busy = Blood.new()
+    busy.busy = true
+    busy.request_look(true, .None, now, mut tx)
+    assert tx.effects.len() == 3
+}
+
+test "version news is taken only when no install or update is running" {
+    let b = Blood.new()
+    let task = test_task(3)
+
+    let got = b.on_news(.Version { version: .Some("bfd 1, bgrep 1") }, task, true)
+    assert got.changed
+    assert got.check == .None
+    assert !got.search_again && !got.check_again
+    assert b.version == .Some("bfd 1, bgrep 1")
+
+    let cleared = b.on_news(.Version { version: .None }, task, true)
+    assert cleared.changed
+    assert b.version == .None
+
+    b.busy = true
+    let ignored = b.on_news(.Version { version: .Some("new") }, task, true)
+    assert !ignored.changed
+    assert b.version == .None
+}
+
+test "checked news updates newer and asks for the check to be stored" {
+    let b = Blood.new()
+    let task = test_task(4)
+
+    let got = b.on_news(.Checked { asked: .Some(test_check("two", 100)), newer: true }, task, true)
+    assert got.changed
+    assert !got.search_again && !got.check_again
+    assert b.newer == .Some(true)
+    assert got.check == .Some(test_check("two", 100))
+
+    let disabled = b.on_news(.Checked { asked: .None, newer: true }, task, false)
+    assert disabled.changed
+    assert disabled.check == .None
+    assert b.newer == .None
+
+    b.newer = .Some(false)
+    b.busy = true
+    let ignored = b.on_news(.Checked { asked: .Some(test_check("three", 200)), newer: true }, task, true)
+    assert !ignored.changed
+    assert ignored.check == .None
+    assert b.newer == .Some(false)
+}
+
+test "a finished update records the version, clears busy and asks to search and check" {
+    let b = Blood.new()
+    let tx = app.Tx.new()
+    b.request_update(true, mut tx)
+    let task = test_start_task(tx, 0)
+
+    let got = b.on_news(
+        .Updated {
+            problem: .None,
+            check: .Some(test_check("two", 500)),
+            version: .Some("bfd 2, bgrep 2"),
+        },
+        task,
+        true
+    )
+    assert got.changed && got.search_again && got.check_again
+    assert got.check == .Some(test_check("two", 500))
+    assert !b.busy && b.task == .None
+    assert b.version == .Some("bfd 2, bgrep 2")
+    assert b.problem == .None
+    assert b.newer == .Some(false)
+}
+
+test "a failed update keeps the problem only while the setting is on" {
+    let b = Blood.new()
+    let tx = app.Tx.new()
+    b.request_update(true, mut tx)
+    let task = test_start_task(tx, 0)
+    b.newer = .Some(true)
+
+    let got = b.on_news(
+        .Updated { problem: .Some("No network."), check: .None, version: .Some("bfd 1") },
+        task,
+        true
+    )
+    assert got.changed && got.search_again && got.check_again
+    assert got.check == .None
+    assert !b.busy && b.task == .None
+    assert b.problem == .Some("No network.")
+    assert b.newer == .Some(true)
+    assert b.version == .Some("bfd 1")
+
+    b.problem = .None
+    b.busy = true
+    b.task = .Some(test_task(77))
+    let off = b.on_news(
+        .Updated { problem: .Some("No network."), check: .None, version: .None },
+        test_task(77),
+        false
+    )
+    assert off.changed
+    assert !off.search_again && !off.check_again
+    assert off.check == .None
+    assert b.problem == .None
+    assert b.version == .None
+}
+
+test "a successful update while off stores its check without turning newer on" {
+    let b = Blood.new()
+    let tx = app.Tx.new()
+    b.request_update(true, mut tx)
+    let task = test_start_task(tx, 0)
+
+    let got = b.on_news(
+        .Updated {
+            problem: .None,
+            check: .Some(test_check("two", 500)),
+            version: .Some("bfd 2"),
+        },
+        task,
+        false
+    )
+    assert got.changed
+    assert !got.search_again && !got.check_again
+    assert got.check == .Some(test_check("two", 500))
+    assert !b.busy && b.task == .None
+    assert b.version == .Some("bfd 2")
+    assert b.newer == .None
+}
+
+test "news from a task that is not the running update is ignored" {
+    let b = Blood.new()
+    let tx = app.Tx.new()
+    b.request_update(true, mut tx)
+    let task = test_start_task(tx, 0)
+    let stale = test_task(task.n + 100)
+
+    let got = b.on_news(
+        .Updated {
+            problem: .None,
+            check: .Some(test_check("x", 1)),
+            version: .Some("x"),
+        },
+        stale,
+        true
+    )
+    assert !got.changed && !got.search_again && !got.check_again
+    assert got.check == .None
+    assert b.busy && b.task == .Some(task)
+    assert b.version == .None
+    assert b.newer == .None
+
+    let idle = Blood.new()
+    let late = idle.on_news(
+        .Updated {
+            problem: .Some("why"),
+            check: .None,
+            version: .Some("x"),
+        },
+        task,
+        true
+    )
+    assert !late.changed
+    assert !idle.busy && idle.task == .None
+    assert idle.version == .None && idle.problem == .None
+}
+
+test "version and checked news during an update are ignored" {
+    let b = Blood.new()
+    let tx = app.Tx.new()
+    b.request_update(true, mut tx)
+    let task = test_start_task(tx, 0)
+    b.version = .Some("old")
+    b.newer = .Some(true)
+
+    let version = b.on_news(.Version { version: .Some("stale") }, task, true)
+    let checked = b.on_news(.Checked { asked: .Some(test_check("two", 10)), newer: false }, task, true)
+    assert !version.changed && !checked.changed
+    assert checked.check == .None
+    assert b.version == .Some("old")
+    assert b.newer == .Some(true)
+    assert b.busy
+}
+
+test "resetting clears what an earlier look showed" {
+    let b = Blood.new()
+    b.newer = .Some(true)
+    b.problem = .Some("why")
+    b.version = .Some("bfd 1")
+    b.busy = true
+    b.task = .Some(test_task(5))
+
+    b.reset()
+    assert b.newer == .None
+    assert b.problem == .None
+    assert b.version == .Some("bfd 1")
+    assert b.busy && b.task == .Some(test_task(5))
+}
+
+test "installing, checking and updating follow the app's sequence" {
+    let now: i64 = 1_000_000
+    let b = Blood.new()
+    let tx = app.Tx.new()
+
+    // Turning the setting on starts an install.
+    b.request_update(true, mut tx)
+    assert tx.effects.len() == 1
+    assert test_start_is_blood(tx, 0, .Update)
+    let install = test_start_task(tx, 0)
+    assert b.busy
+
+    // While it runs, looking does nothing.
+    b.request_version(true, mut tx)
+    b.request_check_if_stale(true, .None, now, mut tx)
+    assert tx.effects.len() == 1
+
+    let failed = b.on_news(
+        .Updated { problem: .Some("No network."), check: .None, version: .None },
+        install,
+        true
+    )
+    assert b.problem == .Some("No network.")
+    assert failed.search_again && failed.check_again
+    assert !b.busy
+
+    // The failed install leaves no check behind, so looking asks the tap.
+    b.request_check_if_stale(true, .None, now, mut tx)
+    assert tx.effects.len() == 2
+    assert test_start_is_blood(tx, 1, .Check)
+
+    // A retry succeeds with the build it installed.
+    b.request_update(true, mut tx)
+    assert tx.effects.len() == 3
+    assert test_start_is_blood(tx, 2, .Update)
+    let retry = test_start_task(tx, 2)
+    let done = b.on_news(
+        .Updated {
+            problem: .None,
+            check: .Some(test_check("one", now)),
+            version: .Some("bfd 1, bgrep 1"),
+        },
+        retry,
+        true
+    )
+    assert !b.busy && b.task == .None
+    assert b.newer == .Some(false)
+    assert b.problem == .None
+    assert done.check == .Some(test_check("one", now))
+    assert done.search_again && done.check_again
+
+    // The freshly saved check keeps the next look off the network.
+    b.request_check_if_stale(true, .Some(test_check("one", now)), now + 50, mut tx)
+    assert tx.effects.len() == 3
+
+    // A check that finds a newer build updates what the page shows.
+    let found = b.on_news(
+        .Checked { asked: .Some(test_check("two", now + 100)), newer: true },
+        test_task(99),
+        true
+    )
+    assert found.changed
+    assert found.check == .Some(test_check("two", now + 100))
+    assert b.newer == .Some(true)
+
+    // A day later looking asks the tap again.
+    let later = now + 100 + CHECK_EVERY
+    b.request_check_if_stale(true, .Some(test_check("two", now + 100)), later, mut tx)
+    assert tx.effects.len() == 4
+    assert test_start_is_blood(tx, 3, .Check)
+}
