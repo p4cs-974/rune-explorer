@@ -409,7 +409,7 @@ fn shell(rt: Runtime, mut sh: ui.app.Shell<u64, app.ui_msg.UiMsg>) {
     sh.on_quit(.Quit)
 }
 
-fn draw(win_id: u64, rt: Runtime, mut v: ui.View<app.ui_msg.UiMsg>) {
+fn draw(win_id: u64, rt: Runtime, mut v: ui.View<app.ui_msg.UiMsg>) needs { app.World } {
     app.view.draw(win_id, rt.state, rt.dark, mut v)
 }
 
